@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Delegate, issue and independently verify private read-only provisioning media.
+"""Delegate, issue and independently verify private media or compact User Data.
 
 Inputs are single-link owner-only files. Sign the canonical delegation request
 offline, then give the operator only that signed delegation and the independently
@@ -24,6 +24,8 @@ from pathlib import Path
 MAGIC = b"ACTRIUM-CONFIG1\0"
 OFFSET = 1 << 20
 SIZE = 4 << 20
+USER_DATA_LIMIT = 32768
+BOOTSTRAP = "actrium.bootstrap/1"
 DELEGATION = "nahwa.provision.delegation/1"
 SEED = "nahwa.provision/1"
 SPKI = bytes.fromhex("302a300506032b6570032100")
@@ -236,8 +238,10 @@ def seed_policy(obj, permit, now):
     else:
         fields(net, "mac dns ntp")
         mac = net["mac"]
-        require(isinstance(mac, str) and re.fullmatch("[0-9a-f]{2}(?::[0-9a-f]{2}){5}", mac)
-                and not int(mac[:2], 16) & 1 and int(mac.replace(":", ""), 16) != 0)
+        # Only the boot program can resolve "auto" to a unique trusted NIC.
+        if mac != "auto":
+            require(isinstance(mac, str) and re.fullmatch("[0-9a-f]{2}(?::[0-9a-f]{2}){5}", mac)
+                    and not int(mac[:2], 16) & 1 and int(mac.replace(":", ""), 16) != 0)
         for name in ("dns", "ntp"):
             require(isinstance(net[name], str))
             ip = ipaddress.IPv4Address(net[name])
@@ -277,21 +281,49 @@ def check_permit(signed, release, now):
     return permit
 
 
-def verify(raw, release, now, *, rootfs=None, mode=None, service=None):
-    require(len(raw) == SIZE and raw[OFFSET:OFFSET + 16] == MAGIC)
-    a, b = struct.unpack_from("<II", raw, OFFSET + 16)
+def verify_frame(raw, release, now, *, padded, rootfs, mode, service):
+    require(len(raw) >= 24 and raw[:16] == MAGIC)
+    a, b = struct.unpack_from("<II", raw, 16)
     require(1 <= a <= 4096 and 1 <= b <= 65536)
-    start = OFFSET + 24
-    entry = start + a + 64
+    entry = 24 + a + 64
     end = entry + b + 64
-    # Rebuild the two GPT copies, CRCs, protective MBR and all padding.
-    require(raw == disk(raw[OFFSET:end], uuid.UUID(bytes_le=bytes(raw[568:584])),
-                        uuid.UUID(bytes_le=bytes(raw[1040:1056]))))
-    permit = check_permit(raw[start:entry], release, now)
+    if padded:
+        require(len(raw) == OFFSET and not any(raw[end:]))
+    else:
+        require(len(raw) == end)
+    permit = check_permit(raw[24:entry], release, now)
     require(all(expected is None or permit[key] == expected
                 for key, expected in (("rootfs", rootfs), ("mode", mode), ("service", service))))
     proof(raw[entry:end - 64], bytes.fromhex(permit["operator"]), raw[end - 64:end])
     seed_policy(parse(raw[entry:end - 64], 65536), permit, now)
+
+
+def verify(raw, release, now, *, rootfs=None, mode=None, service=None):
+    require(len(raw) == SIZE)
+    partition = raw[OFFSET:2 * OFFSET]
+    # Rebuild the two GPT copies, CRCs, protective MBR and unused sectors.
+    require(raw == disk(partition, uuid.UUID(bytes_le=bytes(raw[568:584])),
+                        uuid.UUID(bytes_le=bytes(raw[1040:1056]))))
+    verify_frame(partition, release, now, padded=True, rootfs=rootfs, mode=mode, service=service)
+
+
+def user_data(frame):
+    payload = base64.b64encode(frame).decode("ascii")
+    raw = canonical({"format": BOOTSTRAP, "payload": payload}).removesuffix(b"\n")
+    # Leave room for providers that also encode the complete JSON document.
+    require(len(raw) <= USER_DATA_LIMIT and len(base64.b64encode(raw)) <= USER_DATA_LIMIT)
+    return raw
+
+
+def verify_json(raw, release, now, *, rootfs=None, mode=None, service=None):
+    require(0 < len(raw) <= USER_DATA_LIMIT and raw.isascii())
+    obj = json.loads(raw.decode("ascii"), parse_float=reject, parse_constant=reject)
+    fields(obj, "format payload")
+    require(obj["format"] == BOOTSTRAP and isinstance(obj["payload"], str))
+    frame = base64.b64decode(obj["payload"], validate=True)
+    # Verify both encodings, including absent LF, key order and Base64 pad bits.
+    require(user_data(frame) == raw)
+    verify_frame(frame, release, now, padded=False, rootfs=rootfs, mode=mode, service=service)
 
 
 def delegate(request, release_key, now):
@@ -303,15 +335,20 @@ def delegate(request, release_key, now):
     return signed
 
 
-def issue(signed, body, release, operator_key, output, now):
+def issue(signed, body, release, operator_key, output, now, *, compact=False):
     permit = check_permit(signed, release, now)
     key = read(operator_key, 16384)
     require(public(key, private=True).hex() == permit["operator"])
     seed_policy(parse(body, 65536), permit, now)
     header = MAGIC + struct.pack("<II", len(signed) - 64, len(body))
-    image = disk(header + signed + body + proof(body, key), uuid.uuid4(), uuid.uuid4())
-    verify(image, release, now)
-    publish(output, image)
+    frame = header + signed + body + proof(body, key)
+    if compact:
+        data = user_data(frame)
+        verify_json(data, release, now)
+    else:
+        data = disk(frame, uuid.uuid4(), uuid.uuid4())
+        verify(data, release, now)
+    publish(output, data)
 
 
 def build_media(seed_dict, release_private_key_path, operator_private_key_path, output_path, *, now_ms=None):
@@ -334,15 +371,18 @@ class Parser(argparse.ArgumentParser):
 def main():
     parser = Parser(description=__doc__, allow_abbrev=False)
     subs = parser.add_subparsers(dest="command", required=True)
+    issue_args = ("delegation", "seed", "release-public", "operator-key", "output")
     for cmd, args in {
         "delegate": ("request", "release-key", "output"),
-        "issue": ("delegation", "seed", "release-public", "operator-key", "output"),
+        "issue": issue_args,
+        "issue-json": issue_args,
         "verify": ("media", "release-public"),
+        "verify-json": ("media", "release-public"),
     }.items():
         sub = subs.add_parser(cmd, allow_abbrev=False)
         for option in args:
             sub.add_argument("--" + option, type=Path, required=True)
-        if cmd == "verify":
+        if cmd in ("verify", "verify-json"):
             sub.add_argument("--rootfs", required=True)
             sub.add_argument("--mode", choices=("prepare", "enroll"))
             sub.add_argument("--service")
@@ -353,13 +393,15 @@ def main():
         print("Delegation signed.")
     else:
         release = public(read(args.release_public, 16384))
-        if args.command == "issue":
+        compact = args.command.endswith("-json")
+        if args.command in ("issue", "issue-json"):
             issue(read(args.delegation, 4160), read(args.seed, 65536), release,
-                  args.operator_key, args.output, now)
+                  args.operator_key, args.output, now, compact=compact)
             print("Provisioning media issued.")
         else:
-            verify(read(args.media, SIZE), release, now, rootfs=args.rootfs,
-                   mode=args.mode, service=args.service)
+            check, limit = (verify_json, USER_DATA_LIMIT) if compact else (verify, SIZE)
+            check(read(args.media, limit), release, now, rootfs=args.rootfs,
+                  mode=args.mode, service=args.service)
             print("Provisioning media verified.")
 
 

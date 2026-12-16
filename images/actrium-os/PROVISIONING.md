@@ -7,6 +7,41 @@ serial port carries status output only. Keep all provisioning inputs,
 data volumes and diagnostics private. A signed configuration disk can
 contain a live invitation in plaintext.
 
+## Signed instance user data
+
+A deployment can select the metadata provider at build time. Keep the
+provider's public protocol constants in a separate reviewed TOML file with
+three string fields, `address`, `ttl_header` and `token_header`. Map those
+values to `ACTRIUM_IMDS_IPV4`, `ACTRIUM_IMDS_TTL_HEADER` and
+`ACTRIUM_IMDS_TOKEN_HEADER` when compiling `nahwa-provision`. Pin that
+executable and specify the same file as `build.metadata_profile` in the
+private image recipe. This runs the extra isolated metadata boot cases.
+Without these build constants, only the signed configuration drive is supported.
+
+On an image with a single eligible uplink, a short-lived DHCP configuration
+permits a direct connection to the fixed metadata endpoint. A token request
+precedes user-data retrieval. The provisioner closes this route before
+applying the signed network policy. HTTP redirects, anonymous retrieval,
+unsigned scripts, conflicting boot sources and malformed replies are denied.
+A token-authenticated 404 indicates no user data. A VM with no physical
+interface can still verify its configuration disk. The OCI Guest receives
+only its own isolated loopback interface.
+
+Use the same delegation and operator signature described below. For a
+machine with one physical interface, the signed network field `mac` can
+be `auto`. Set `volume` to null for registration without workload storage.
+Use `issue-json` in place of `issue`, then `verify-json` in place of
+`verify` with the identical trust parameters. Paste the exact emitted
+single line as plain text. Do not encode it again. The tool bounds both
+the document and its transport Base64 representation to 32 KiB.
+It never runs user data as a script. Treat the whole file as a credential.
+
+Use one source per boot. Acquire an invitation immediately before boot
+and remove the sensitive user data through the authorized administration
+process after enrollment. A volatile registration needs new recovery
+material on a later cold boot. ASP binds its one-use invitation to the
+first accepted CSR. A locally restored disk cannot grant workload access.
+
 ## Boot disk, read-only configuration and optional service storage
 
 1. Independently [verify the OS release](dev/PRERELEASE.md#reverify-a-download)

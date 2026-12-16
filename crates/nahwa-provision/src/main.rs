@@ -2,7 +2,13 @@
 #[cfg(target_os = "linux")]
 mod boot;
 #[cfg(any(test, target_os = "linux"))]
+mod bootstrap;
+#[cfg(any(test, target_os = "linux"))]
+mod bootstrap_net;
+#[cfg(any(test, target_os = "linux"))]
 mod enrollment;
+#[cfg(any(test, target_os = "linux"))]
+mod metadata;
 #[cfg(any(test, target_os = "linux"))]
 mod network;
 #[cfg(any(test, target_os = "linux"))]

@@ -78,6 +78,86 @@ class MediaTests(unittest.TestCase):
         self.assertNotIn(b"packages.invalid", result.stdout + result.stderr)
         self.assertNotIn(b"unwanted.invalid", result.stdout + result.stderr)
         self.assertNotIn(b"BEGIN CERTIFICATE", result.stdout + result.stderr)
+        self.assertNotIn(b'"payload"', result.stdout + result.stderr)
+        self.assertNotIn(base64.b64encode(media.MAGIC).rstrip(b"=")[:20], result.stdout + result.stderr)
+
+    def test_user_data_uses_the_exact_signed_frame_with_auto_mac(self):
+        seed = deepcopy(self.seed)
+        gateway = ".".join(map(str, (10, 0, 0, 1)))
+        seed.update(mode="enroll", network=dict(mac="auto", ntp=gateway, dns=gateway), volume=None)
+        owner = seed["enrollment"]
+        owner["storage_bytes"] = 0
+        request = dict(format=media.DELEGATION, service=owner["service"], operator=owner["operator"],
+                       rootfs=seed["rootfs"], mode="enroll", expires_ms=seed["expires_ms"])
+        permit = media.delegate(media.canonical(request), self.release, self.now)
+        # Force two Base64 padding characters regardless of the generated certificate size.
+        length = 24 + len(permit) + len(media.canonical(seed)) + 64
+        seed["generation"] = 10 ** ((1 - length) % 3)
+        path = self.root / "user-data"
+        issue = ("issue-json", "--delegation", write(self.root / "permit", permit),
+                 "--seed", write(self.root / "seed", media.canonical(seed)),
+                 "--operator-key", self.operator, "--release-public", self.public, "--output", path)
+        self.cli(*issue)
+        self.cli(*issue, ok=False)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        raw = path.read_bytes()
+        self.assertTrue(raw.isascii() and not raw.endswith(b"\n"))
+        obj = json.loads(raw)
+        self.assertEqual(set(obj), {"format", "payload"})
+        self.assertEqual(obj["format"], "actrium.bootstrap/1")
+        data = base64.b64decode(obj["payload"], validate=True)
+        self.assertTrue(data.startswith(media.MAGIC))
+        first, second = struct.unpack_from("<II", data, 16)
+        self.assertEqual(len(data), 24 + first + second + 128)
+        public = bytes.fromhex(media.public_hex(self.release))
+        media.issue(permit, media.canonical(seed), public, self.operator, self.disk, self.now)
+        self.assertTrue(data == self.disk.read_bytes()[media.OFFSET:media.OFFSET + len(data)])
+        check = ("verify-json", "--media", path, "--release-public", self.public,
+                 "--rootfs", seed["rootfs"], "--service", owner["service"])
+        self.cli(*check, "--mode", "enroll")
+        self.cli(*check, "--mode", "prepare", ok=False)
+        encoded = obj["payload"]
+        self.assertTrue(encoded.endswith("=="))
+        # A non-zero pad bit decodes to the same signed bytes in permissive decoders.
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        alias = encoded[:-3] + alphabet[alphabet.index(encoded[-3]) + 1] + "=="
+        self.assertTrue(base64.b64decode(alias, validate=True) == data)
+        with self.assertRaises(ValueError):
+            media.verify_json(raw.replace(encoded.encode(), alias.encode()), public, self.now)
+        for when in (self.now - 1, seed["expires_ms"]):
+            with self.assertRaises(ValueError):
+                media.verify_json(raw, public, when)
+
+    def test_user_data_rejects_aliases_padding_and_signature_changes(self):
+        media.build_media(self.seed, self.release, self.operator, self.disk, now_ms=self.now)
+        partition = self.disk.read_bytes()[media.OFFSET:2 * media.OFFSET]
+        first, second = struct.unpack_from("<II", partition, 16)
+        data = partition[:24 + first + second + 128]
+        public = bytes.fromhex(media.public_hex(self.release))
+        raw = media.user_data(data)
+        media.verify_json(raw, public, self.now)
+        bad = [
+            raw + b"\n", b" " + raw, raw[:-1] + b',"extra":0}',
+            b'{"format":"actrium.bootstrap/1",' + raw[1:],
+            raw.replace(b"bootstrap/1", b"bootstrap/2"), raw.replace(b"bootstrap/", b"bootstrap\\/"),
+            raw[:-2] + b'="}', raw[:-2] + b'!"}', media.user_data(data + b"\0"),
+            media.user_data(data[:-1]), raw + bytes(32768),
+        ]
+        for position in (0, 16, 24 + first, len(data) - 1):
+            modified = bytearray(data)
+            modified[position] ^= 1
+            bad.append(media.user_data(modified))
+        for index, invalid in enumerate(bad):
+            with self.subTest(case=index), self.assertRaises(ValueError):
+                media.verify_json(invalid, public, self.now)
+
+    def test_user_data_reserves_space_for_transport_encoding(self):
+        overhead = len(media.user_data(b""))
+        maximum = ((24576 - overhead) // 4) * 3
+        self.assertLessEqual(len(base64.b64encode(media.user_data(bytes(maximum)))), 32768)
+        for size in (maximum + 1, 32768):
+            with self.assertRaises(ValueError):
+                media.user_data(bytes(size))
 
     def test_separate_signers_and_unattended_recovery(self):
         seed = deepcopy(self.seed)
@@ -275,6 +355,7 @@ class MediaTests(unittest.TestCase):
         network = dict(mac=":".join(["02"] + ["00"] * 5),
                        dns=address((10, 0, 0, 2)), ntp=address((10, 0, 0, 3)))
         for name, invalid in [
+            ("mac", "AUTO"), ("mac", "auto "), ("mac", ""), ("mac", None),
             ("mac", ":".join(["00"] * 6)), ("mac", ":".join(["ff"] * 6)),
             ("mac", network["mac"].replace("02", "AA")),
             ("ntp", "::1"), ("dns", address((127, 0, 0, 1))),

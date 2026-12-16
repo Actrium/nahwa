@@ -22,7 +22,7 @@ fn now() -> Result<u64> {
         .try_into()?)
 }
 
-fn config() -> Result<Option<Vec<u8>>> {
+pub(super) fn config() -> Result<Option<Vec<u8>>> {
     let settled = Command::new("/usr/bin/udevadm")
         .args(["settle", "--timeout=20"])
         .env_clear()
@@ -139,7 +139,11 @@ fn freshness(dir: &Path, generation: u64, digest: &[u8; 32]) -> Result<()> {
 
 fn provision(phase: &mut &'static str) -> Result<&'static str> {
     *phase = "media";
-    let Some(bytes) = config()? else {
+    let Some(bytes) = crate::bootstrap::select(
+        &crate::bootstrap::ConfigDriveProvider,
+        &crate::bootstrap::MetadataProvider,
+    )?
+    else {
         return Ok("unenrolled");
     };
     *phase = "authority";

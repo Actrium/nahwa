@@ -13,11 +13,14 @@ pub struct Network {
 
 impl Network {
     pub fn validate(&self) -> Result<()> {
-        let mac = self
-            .mac
-            .split(':')
-            .map(|v| u8::from_str_radix(v, 16))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mac = if self.mac == "auto" {
+            Vec::new()
+        } else {
+            self.mac
+                .split(':')
+                .map(|v| u8::from_str_radix(v, 16))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let permitted = |ip: Ipv4Addr| {
             !ip.is_unspecified()
                 && !ip.is_loopback()
@@ -27,15 +30,16 @@ impl Network {
                 && (1..224).contains(&ip.octets()[0])
         };
         ensure!(
-            mac.len() == 6
-                && mac[0] & 1 == 0
-                && mac.iter().any(|v| *v != 0)
-                && self.mac
-                    == mac
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<Vec<_>>()
-                        .join(":")
+            (self.mac == "auto"
+                || (mac.len() == 6
+                    && mac[0] & 1 == 0
+                    && mac.iter().any(|v| *v != 0)
+                    && self.mac
+                        == mac
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(":")))
                 && permitted(self.dns)
                 && permitted(self.ntp),
             "invalid uplink policy"
@@ -195,6 +199,24 @@ mod linux {
     impl Network {
         pub fn connect(&self) -> Result<()> {
             self.validate()?;
+            if self.mac == "auto" {
+                let mut address = None;
+                for item in fs::read_dir("/sys/class/net")? {
+                    let path = item?.path();
+                    if path.join("device").try_exists()? {
+                        ensure!(address.is_none(), "ambiguous uplink");
+                        address = Some(fs::read_to_string(path.join("address"))?.trim().to_owned());
+                    }
+                }
+                let mac = address.ok_or_else(|| anyhow::anyhow!("missing interface"))?;
+                ensure!(mac != "auto", "invalid interface");
+                return Network {
+                    mac,
+                    dns: self.dns,
+                    ntp: self.ntp,
+                }
+                .connect();
+            }
             let (_, index) = card(&self.mac)?;
             write(
                 CONFIG,

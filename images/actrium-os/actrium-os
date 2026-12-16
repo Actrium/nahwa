@@ -2,6 +2,8 @@
 """Build and qualify, or independently reverify, an offline Actrium OS prerelease."""
 
 import argparse
+import concurrent.futures
+import ipaddress
 import hashlib
 import json
 import os
@@ -41,7 +43,7 @@ def load(config, mode):
         data = tomllib.load(src)
     operation = mode if mode != "inspect" else ("build" if "build" in data else "verify")
     require(set(data) - {"digests"} == {"run", operation}, "expected run and one operation")
-    fields = {"run": (RUN, {"exclude_markers"}), "build": (INPUTS, {"jobs"}),
+    fields = {"run": (RUN, {"exclude_markers"}), "build": (INPUTS, {"jobs", "metadata_profile"}),
               "verify": ({"release", "release_sha256"}, set())}
     for section in ("run", operation):
         obj = data[section]
@@ -112,6 +114,8 @@ def inventory(config):
         pins["exclude_markers"] = digest(host["exclude_markers"])
     if "build" in config:
         b = config["build"]
+        if "metadata_profile" in b:
+            pins["metadata_profile"] = digest(b["metadata_profile"])
         seed = b["seed"]
         out = seed / "out"
         expected = {"distribution": BUILD["distribution"], "release": BUILD["release"],
@@ -158,7 +162,12 @@ def view(qa, state):
             "private mount namespace required")
     top = Path("/mnt")
     require(top.is_dir() and not top.is_symlink(), "missing sandbox view")
-    run("mount", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev,noexec", "tmpfs", top)
+    if state.name == "firmware":
+        run("mount", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev,noexec", "tmpfs", top)
+    require(os.path.ismount(top), "missing private mount")
+    top = top / state.name
+    top.mkdir()
+    top.chmod(0o755)
     for name, source in (("sdk", qa / "sdk"), ("inputs", qa / "inputs"),
                          ("tools", qa / "tools"), ("state", state)):
         target = top / name
@@ -196,7 +205,7 @@ def sandbox(qa, state, uid, gid):
     ]
 
 
-def boot(host, release, raw, signing_dir=None):
+def boot(host, release, raw, signing_dir=None, metadata_profile=None):
     """Enroll the UKI anchor in disposable variables and isolate each boot."""
     qa = host["work"] / "qemu"
     qa.mkdir(mode=0o700)
@@ -217,7 +226,10 @@ def boot(host, release, raw, signing_dir=None):
         folder = qa / path
         folder.mkdir()
         folder.chmod(0o755)
-    for name in ("boot.py", "prerelease.py", "stage.py", "build.py", "provision_probe.py"):
+    scripts = ["boot.py", "prerelease.py", "stage.py", "build.py", "provision_probe.py"]
+    if metadata_profile is not None:
+        scripts.append("metadata_probe.py")
+    for name in scripts:
         target = qa / "sdk/dev" / name
         shutil.copyfile(DEV / name, target)
         target.chmod(0o444)
@@ -259,19 +271,36 @@ def boot(host, release, raw, signing_dir=None):
         run(PYTHON, "-B", DEV / "provision_probe.py", "fixtures",
             "--readback", host["work"] / "readback", "--release", release,
             "--key", signing_dir / "dev.pem", "--output", payload / "provision")
+    # Construct all views on this thread. Each emulator sees exactly one
+    # writable directory and an independent network and PID namespace.
+    commands = []
+    if metadata_profile is not None:
+        profile = tomllib.loads(metadata_profile.read_text())
+        require(set(profile) == {"address", "ttl_header", "token_header"}, "unexpected protocol constants")
+        ip = str(ipaddress.IPv4Address(profile["address"]))
+        headers = [profile[k] for k in ("ttl_header", "token_header")]
+        require(all(re.fullmatch(r"[Xx]-[A-Za-z0-9-]{1,94}", v) for v in headers), "invalid metadata headers")
+        for case in ("no-volume", "prepare", "conflict", "no-token", "expired"):
+            commands.append([*isolated("metadata-" + case), PYTHON, "-B", "/sdk/dev/metadata_probe.py",
+                             "probe", "--case", case, "--ip", ip, "--ttl-header", headers[0],
+                             "--token-header", headers[1]])
     for case in (*SECURE, *DIRECT):
         options = ["--secure-vars", "/inputs/enrolled.fd"] if case in SECURE else []
         if case == "nvme":
             options.append("--qcow2")
-        run(*isolated(case), PYTHON, "-B", "/sdk/dev/boot.py", "--prerelease",
+        commands.append([*isolated(case), PYTHON, "-B", "/sdk/dev/boot.py", "--prerelease",
             "--case", case, "--release", "/inputs", "--ovmf", ovmf,
-            "--data-dir", "/tools/usr/share/qemu", "--work", "/state/run", *options)
+            "--data-dir", "/tools/usr/share/qemu", "--work", "/state/run", *options])
 
     if signing_dir is not None:
         for case in ("resume", "missing", "no-volume", "unformatted", "low-space", "bad-signature", "expired", "replaced", "occupied",
                      "wrong-authority", "wrong-root"):
-            run(*isolated("provision-" + case), PYTHON, "-B", "/sdk/dev/provision_probe.py",
-                "probe", "--case", case)
+            commands.append([*isolated("provision-" + case), PYTHON, "-B", "/sdk/dev/provision_probe.py",
+                "probe", "--case", case])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
+        futures = [workers.submit(run, *argv) for argv in commands]
+        for job in concurrent.futures.as_completed(futures):
+            job.result()
 
 
 def qualify(config, release, pin):
@@ -287,7 +316,7 @@ def qualify(config, release, pin):
              expected_release=pin, prerelease=True,
              needles=preview.markers(host.get("exclude_markers")))
     boot(host, release, work / preview.IMAGE if compact else raw,
-         config.get("build", {}).get("keys"))
+         config.get("build", {}).get("keys"), config.get("build", {}).get("metadata_profile"))
     if "build" in config:
         run(PYTHON, "-B", DEV / "export.py", *options, "--output", config["build"]["output"])
     print(f"Qualified signed prerelease {pin} in isolated QEMU. Native acceptance remains open.")
