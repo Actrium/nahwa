@@ -26,7 +26,7 @@ flowchart LR
 3. **Admit the runtime.** The collector binds the CPU quote, boot log and GPU report to a fresh challenge. The appraiser returns verified facts. Loran binds its decision to the Actor, measured launch, policy, deployment and lease. Only a current `runtime-admission` grant exposes read-only model ranges.
 4. **Authorize each session.** A separate `serve-session` challenge proves the peer's key and binds the encrypted channel to the admitted Guest. Expiry or revocation closes access. Teardown must drain the process group and remove private device nodes before reuse. Incomplete cleanup leaves the device quarantined.
 
-The signed ZIP64 `.actr` carries the OCI layer, workload userspace, model index and weights. The default archive budget is **512 GiB**. Disk space, extracted content and memory have independent limits. The launcher reads model ranges from the authenticated archive through FUSE. A Python inference engine brings its own interpreter and dependencies in the signed runtime layer. The host supplies the approved driver and leased devices. [Archive and launch contract](docs/rust-migration.md#large-artifacts-and-protected-launch)
+The signed ZIP64 `.actr` carries the OCI layer, workload userspace, model index and weights. Actrium caps the complete archive at **128 GiB** and expanded OCI layers at **256 GiB**. Nahwa applies tighter limits to the code, model and runtime. Disk and memory quotas remain independent. The launcher reads model ranges from the authenticated archive through FUSE. A Python inference engine brings its own interpreter and dependencies in the signed runtime layer. The host supplies the approved driver and leased devices. [Archive and launch contract](docs/rust-migration.md#large-artifacts-and-protected-launch)
 
 ## Admission policy
 
@@ -46,8 +46,8 @@ Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C
 ```sh
 export ACTRIUM="$PWD/../actrium-sdk"
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 1303a9fea098389eca70a85eb61d465444781f85
-git -C "$ACTRIUM" checkout --detach 1303a9fea098389eca70a85eb61d465444781f85
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 71901bdffe63be30247bcff5fb74c03621e6c0de
+git -C "$ACTRIUM" checkout --detach 71901bdffe63be30247bcff5fb74c03621e6c0de
 scripts/link-actrium.sh "$ACTRIUM"
 python3 -B crates/nahwa-collector/prepare.py
 cargo build --release --locked -p nahwa-runtime --no-default-features --features runtime

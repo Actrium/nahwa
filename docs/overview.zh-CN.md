@@ -40,7 +40,7 @@ Runtime 独立版本化，ASP Agent、Collector 与 Loran 继续保持各自的�
 
 ## 镜像和模型
 
-Actrium OS 提供不可变的基础系统、启动链和独立签名的 Runtime。工作负载使用存于本地 spool 的签名 ZIP64 `.actr` 包，文件默认上限为 512 GiB。包内包含 OCI 层、工作负载用户空间、模型索引和每份模型资源。启动器校验归档后经 FUSE 从原归档按范围只读提供获准的模型。工作负载自身携带 Python 或其他推理依赖。宿主只提供授权设备和批准的驱动库。[归档和启动契约](rust-migration.md#large-artifacts-and-protected-launch)
+Actrium OS 提供不可变的基础系统、启动链和独立签名的 Runtime。工作负载使用存于本地 spool 的签名 ZIP64 `.actr` 包，Actrium 对完整归档和 OCI 层解包分别设置 128 GiB 和 256 GiB 的上限。Nahwa 还对代码、模型和运行时分别设置更低的限额。包内包含 OCI 层、工作负载用户空间、模型索引和每份模型资源。启动器校验归档后经 FUSE 从原归档按范围只读提供获准的模型。工作负载自身携带 Python 或其他推理依赖。宿主只提供授权设备和批准的驱动库。[归档和启动契约](rust-migration.md#large-artifacts-and-protected-launch)
 
 发布候选的 QEMU 和磁盘回读验收覆盖明确的预发布范围。原生 CVM 支持和硬件结论由独立原生验收确认。[系统验收](qualification.md#phase-2-actrium-os-migration)
 

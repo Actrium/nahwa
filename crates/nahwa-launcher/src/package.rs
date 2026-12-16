@@ -2,7 +2,7 @@
 //! snapshot excludes model resources, which stay private until admission.
 use crate::spec::Workload;
 use actr_pack::{
-    ActrPackageManifest, compute_key_id,
+    ActrPackageManifest, MAX_ARCHIVE_BYTES, compute_key_id,
     egress::PRIVACY_CONTRACT_PATH,
     oci::{
         ACTR_RECEIVE, CONTAINER_PROFILE, DATA_READ_ONLY, GPU_CUDA, OCI_AMD64_PLATFORM,
@@ -29,6 +29,20 @@ const MODEL_LIMIT: u64 = 100 << 30;
 const CODE_LIMIT: u64 = 256 << 20;
 const RUNTIME_LIMIT: u64 = 32 << 30;
 const INDEX_LIMIT: u64 = 1 << 20;
+
+fn resource_limits(approved_size: u64) -> ResourceLimits {
+    let defaults = OciLimits::default();
+    let archive_bytes = approved_size.min(defaults.archive_bytes);
+    ResourceLimits {
+        oci: OciLimits {
+            archive_bytes,
+            unpacked_layer_bytes: CODE_LIMIT.min(defaults.unpacked_layer_bytes),
+        },
+        staging_bytes: CODE_LIMIT,
+        // ZIP STORE resources share the signed archive's byte budget.
+        resource_bytes: archive_bytes.min(MODEL_LIMIT + RUNTIME_LIMIT + INDEX_LIMIT),
+    }
+}
 
 mod runtime;
 use runtime::Runtime;
@@ -58,7 +72,7 @@ impl Expected<'_> {
         ensure!(
             a.actor_type == self.spec.service
                 && a.public_key.len() == 44
-                && (1..=OciLimits::default().archive_bytes).contains(&self.size),
+                && (1..=MAX_ARCHIVE_BYTES).contains(&self.size),
             "invalid approved artifact"
         );
         let bytes = STANDARD.decode(&a.public_key)?;
@@ -351,14 +365,7 @@ impl Package {
         let run_md = trusted_dir(run)?;
         ensure!(run.parent() == Some(root), "run outside deployment root");
         let (source, fd) = Source::open(root, digest, expected.size)?;
-        let limits = ResourceLimits {
-            oci: OciLimits {
-                archive_bytes: expected.size,
-                unpacked_layer_bytes: CODE_LIMIT,
-            },
-            staging_bytes: CODE_LIMIT,
-            resource_bytes: MODEL_LIMIT + RUNTIME_LIMIT + INDEX_LIMIT,
-        };
+        let limits = resource_limits(expected.size);
         let mut local = LocalPackage::verify(fd, &publisher, digest, limits, run, || {
             check().map_err(io::Error::other)
         })?;

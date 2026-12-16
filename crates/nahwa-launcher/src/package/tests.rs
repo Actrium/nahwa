@@ -137,10 +137,21 @@ fn requires_external_identity_and_resource_limits() -> Result<()> {
     let mut a = artifact();
     let (_, _, mut pins) = fixture(&a, &spec)?;
     pins.validate()?;
-    pins.size = 512u64 << 30;
-    pins.validate()?;
-    pins.size += 1;
-    assert!(pins.validate().is_err());
+    assert_eq!(MAX_ARCHIVE_BYTES, 128_u64 << 30);
+    assert_eq!(OciLimits::default().unpacked_layer_bytes, 256_u64 << 30);
+    for size in [MAX_ARCHIVE_BYTES - 1, MAX_ARCHIVE_BYTES] {
+        pins.size = size;
+        pins.validate()?;
+        let budget = resource_limits(size);
+        assert_eq!(budget.oci.archive_bytes, size);
+        assert_eq!(budget.oci.unpacked_layer_bytes, CODE_LIMIT);
+        assert_eq!(budget.staging_bytes, CODE_LIMIT);
+        assert!(budget.resource_bytes <= size);
+    }
+    for size in [0, MAX_ARCHIVE_BYTES + 1, u64::MAX] {
+        pins.size = size;
+        assert!(pins.validate().is_err());
+    }
     a.sha256 = "../other".into();
     assert!(fixture(&a, &spec)?.2.validate().is_err());
     a = artifact();
@@ -349,11 +360,7 @@ fn authenticates_an_independently_named_single_file_workload() -> Result<()> {
             File::open(&path).unwrap(),
             &key,
             digest,
-            ResourceLimits {
-                oci: limits,
-                staging_bytes: CODE_LIMIT,
-                resource_bytes: MODEL_LIMIT + RUNTIME_LIMIT + INDEX_LIMIT,
-            },
+            resource_limits(archive.size),
             dir,
             || Ok(()),
         )

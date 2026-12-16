@@ -4,13 +4,13 @@ Use the [migration plan](rust-migration.md) for ownership and the full qualifica
 
 ## Build prerequisites
 
-Use Rust 1.95 or newer, Cargo, protoc and separate Actrium and Nahwa source trees. Use a separate clean checkout of the public commit pinned in [runtime.toml](../images/actrium-os/runtime.toml). The protected-runtime interfaces are available in [the upstream draft](https://github.com/Actrium/actrium/pull/788). The selector checks the exact Git commit, tracked changes and untracked source before creating the ignored link. It never changes the selected checkout. Ordinary Actrium builds resolve no Nahwa dependency. Review ignored build inputs independently.
+Use Rust 1.95 or newer, Cargo, protoc and separate Actrium and Nahwa source trees. Use a separate clean checkout of the public commit pinned in [runtime.toml](../images/actrium-os/runtime.toml). The protected-runtime interfaces are available in [the upstream pull request](https://github.com/Actrium/actrium/pull/788). The selector checks the exact Git commit, tracked changes and untracked source before creating the ignored link. It never changes the selected checkout. Ordinary Actrium builds resolve no Nahwa dependency. Review ignored build inputs independently.
 
 ```sh
 # ACTRIUM names a new, empty destination outside the Nahwa checkout.
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 1303a9fea098389eca70a85eb61d465444781f85
-git -C "$ACTRIUM" checkout --detach 1303a9fea098389eca70a85eb61d465444781f85
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 71901bdffe63be30247bcff5fb74c03621e6c0de
+git -C "$ACTRIUM" checkout --detach 71901bdffe63be30247bcff5fb74c03621e6c0de
 scripts/link-actrium.sh "$ACTRIUM"
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -42,7 +42,7 @@ The trusted ASP launcher rechecks the signed deployment, host inventory and meas
 
 ## M4 · Local signed ZIP64 deployment
 
-The supported default archive limit is 512 GiB, with independent limits for staging, expanded content, memory and storage. Verification exercises a complete file-backed ZIP64 archive with the model and bundled runtime. The launcher stages the code and runtime and exposes the admitted model directly from verified resources through FUSE. Use the local spool for payload transfer. ASP carries the signed release and placement metadata. [Resource contract](rust-migration.md#resource-contract)
+The launcher inherits Actrium’s 128 GiB archive and 256 GiB expanded-layer ceilings. Staging, memory and storage quotas can further restrict a deployment. Verification exercises a complete file-backed ZIP64 archive with the model and bundled runtime. The launcher stages the code and runtime and exposes the admitted model directly from verified resources through FUSE. Use the local spool for payload transfer. ASP carries the signed release and placement metadata. [Resource contract](rust-migration.md#resource-contract)
 
 ## M5 · Appraisal and Loran
 

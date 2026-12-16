@@ -118,9 +118,10 @@ contains no package-signing key, user credentials or inference service.
 The GPT disk uses 512-byte sectors. The builder adds 2 MiB to the sum
 of four 4096-byte-aligned payload lengths for the GPT ends, rounds up
 to a whole GiB and applies a 20 GiB floor. The current builder caps the
-disk at 512 GiB. This budget is independent of the workload archive
-limit. The verifier recalculates the capacity from the signed partition
-lengths and compares it with the RAW file and QCOW2 header.
+disk at 512 GiB. Workload delivery has separate [limits](../../docs/rust-migration.md#resource-contract)
+of 128 GiB per archive and 256 GiB for expanded OCI layers. The verifier
+recalculates the capacity from the signed partition lengths and compares
+it with the RAW file and QCOW2 header.
 
 The first partition is a 128 MiB EFI System Partition containing
 `EFI/BOOT/BOOTX64.EFI`.
