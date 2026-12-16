@@ -158,7 +158,7 @@ fn allow_read(dir: &Path) -> Result<()> {
 fn prepare_image(package: &super::Package, image: &Path) -> Result<()> {
     use actr_protocol::signed_json;
     use serde_json::json;
-    package.local.package().extract_image_layout(image)?;
+    package.archive.package().extract_image_layout(image)?;
     let index = image.join("index.json");
     let mut metadata = signed_json::parse(&fs::read(&index)?)?;
     let blob = |desc: &serde_json::Value| -> Result<serde_json::Value> {
