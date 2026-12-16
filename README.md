@@ -83,6 +83,8 @@ The [signed first-boot configuration](images/actrium-os/PROVISIONING.md) delegat
 
 The builder checks the disk independently and runs isolated QEMU boots and tamper cases before exporting `actrium-os-0.1.0-alpha.2-x86_64.qcow2`, `verification.tar.gz` and `SHA256SUMS`. These checks cover the image and boot chain. Only a separate [native canary](images/actrium-os/PROVISIONING.md) can establish confidential boot and hardware evidence for that image. Reviewed binaries belong in [GitHub Releases](https://github.com/Actrium/nahwa/releases) after redistribution approval.
 
+For tag-triggered builds, signing and publication, see [GitHub Actions release setup](docs/github-release.md).
+
 ## Contributing and licensing
 
 Install the [local publication checks](CONTRIBUTING.md) before contributing. Keep environments, experiments, test data, logs and signing material outside Git. Report vulnerabilities through the [private disclosure process](SECURITY.md).

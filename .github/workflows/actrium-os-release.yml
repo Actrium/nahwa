@@ -1,0 +1,66 @@
+name: Actrium OS release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: os-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'Actrium/nahwa' && github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a matching version on main
+        run: python3 -IB scripts/os_release.py check
+      - name: Exercise release safeguards
+        run: python3 -IB scripts/test_os_release.py
+
+  release:
+    needs: validate
+    runs-on: ubuntu-24.04
+    environment: actrium-os-release
+    permissions:
+      contents: write
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release identity and runner prerequisites
+        run: |
+          python3 -IB scripts/os_release.py check
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev protobuf-compiler clang cmake nasm libclang-dev bubblewrap cryptsetup-bin squashfs-tools gdisk e2fsprogs fdisk dosfstools kmod cpio patchelf sbsigntool zstd
+          sudo unshare --mount --net --propagation private -- true
+          rustup toolchain install 1.99.0 --profile minimal
+      - name: Download and authenticate offline inputs
+        env:
+          GH_TOKEN: ${{ secrets.OS_INPUT_TOKEN }}
+          INPUT_REPO: ${{ secrets.OS_INPUT_REPO }}
+          INPUT_TAG: ${{ vars.OS_INPUT_TAG }}
+          INPUT_SHA256: ${{ vars.OS_INPUT_SHA256 }}
+        run: python3 -IB scripts/os_release.py inputs
+      - name: Compile pinned host roles from source
+        run: bash scripts/os_compile.sh
+      - name: Sign, read back, boot and export
+        env:
+          RELEASE_KEY: ${{ secrets.OS_RELEASE_KEY_B64 }}
+          UKI_KEY: ${{ secrets.OS_UKI_KEY_B64 }}
+          EXCLUSIONS: ${{ secrets.OS_EXCLUSIONS_B64 }}
+        run: python3 -IB scripts/os_release.py qualify
+      - name: Publish only verified release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -IB scripts/os_release.py publish
