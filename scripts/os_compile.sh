@@ -5,7 +5,7 @@ umask 077
 if [[ ${1:-} != --isolated ]]; then
     # Cargo build scripts can run arbitrary code. Give them a disposable
     # process tree, no sudo, no runner control files and no signing inputs.
-    host=${RUNNER_TEMP:?}/actrium-os
+    host=${OS_WORK:?}
     sandbox="$host/compiler"
     mkdir -m700 "$sandbox" "$sandbox/source" "$sandbox/actrium-os"
     git -c tar.umask=0022 archive HEAD | tar -xf - -C "$sandbox/source"

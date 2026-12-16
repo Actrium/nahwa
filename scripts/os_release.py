@@ -143,14 +143,24 @@ def sign_and_build(work):
         config.write_text("".join(
             f"[{group}]\n" + "".join(f"{k}={json.dumps(v, default=str)}\n" for k, v in obj.items())
             for group, obj in (("run", run), ("build", build))))
-        cli = OS / "actrium-os"
+        # The root-owned tools namespace also needs the repart definitions.
+        # Use the same reviewed sources outside the runner's private home.
+        cli = work / "assembler/actrium-os"
+        shutil.copytree(OS, cli.parent)
         with config.open("ab") as stream:
             stream.write(command("sudo", cli, "inspect", "--config", config))
         # build performs the signed disk readback and the complete QEMU suite
         # before the independent compact export. Do not publish partial trees.
         with (work / "qualification.log").open("xb") as log:
-            subprocess.run(["sudo", cli, "build", "--config", config], check=True,
-                           stdout=log, stderr=subprocess.STDOUT)
+            # Bubblewrap runs as root without DAC override. Keep keys private
+            # and give the signing UID ownership for the duration of the build.
+            owner = f"{os.getuid()}:{os.getgid()}"
+            try:
+                command("sudo", "chown", "-R", "0:0", keys)
+                subprocess.run(["sudo", cli, "build", "--config", config], check=True,
+                               stdout=log, stderr=subprocess.STDOUT)
+            finally:
+                command("sudo", "chown", "-R", owner, keys)
     command("sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}", work / "delivery")
 
 
@@ -271,9 +281,10 @@ def publish(work, tag, sha):
 
 def main():
     os.umask(0o077)
-    work = Path(os.environ["RUNNER_TEMP"]).resolve() / "actrium-os"
     tag, sha = check()
     action = sys.argv[1]
+    if action in ("qualify", "publish"):
+        work = Path(os.environ["OS_WORK"]).resolve(strict=True)
     if action == "qualify":
         sign_and_build(work)
     elif action == "publish":

@@ -222,8 +222,12 @@ def metadata_constants(directory, output):
 def main():
     os.umask(0o022)
     validate()
-    work = Path(os.environ["RUNNER_TEMP"]) / "actrium-os"
-    work.mkdir(mode=0o700)
+    # After unsharing, root lacks DAC override on the runner's private
+    # home. A separate search-only parent keeps those permissions intact.
+    work = Path(tempfile.mkdtemp(prefix="os-build-", dir="/var/tmp"))
+    work.chmod(0o711)
+    with Path(os.environ["GITHUB_ENV"]).open("a") as env:
+        print(f"OS_WORK={work}", file=env)
     data = work / "inputs"
     data.mkdir()
     cache = Cache(Path(os.environ["OS_CACHE"]))
