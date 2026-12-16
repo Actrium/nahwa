@@ -103,7 +103,7 @@ def volume(source, file, hashes, jobs):
     return info
 
 
-def archive(tree, dest):
+def archive(tree, dest, *, needles=None):
     names = sorted(path.relative_to(tree).as_posix() for path in tree.rglob("*"))
     for name in names:
         os.utime(tree / name, (EPOCH, EPOCH), follow_symlinks=False)
@@ -119,6 +119,9 @@ def archive(tree, dest):
         cwd=tree,
         stdout=subprocess.PIPE,
     ).stdout
+    if needles is not None:
+        # Check the bytes produced by cpio before signing the UKI.
+        preview.check_early(preview.init_entries(data), needles)
     dest.write_bytes(gzip.compress(data, compresslevel=6, mtime=0))
 
 
@@ -200,7 +203,7 @@ def parameters(root, runtime, manifest_digest):
     return "".join(f"{key}={value}\n" for key, value in values.items())
 
 
-def firmware(tools, keys, work, out, root, runtime, public):
+def firmware(tools, keys, work, out, root, runtime, public, *, needles=None):
     boot = out / "boot"
     boot.mkdir()
     init = work / "init"
@@ -211,7 +214,7 @@ def firmware(tools, keys, work, out, root, runtime, public):
     for filename in ("manifest.json", "manifest.sig"):
         install(out / "runtime" / filename, init / filename)
     save(init / "parameters", parameters(root, runtime, digest(init / "manifest.json")))
-    archive(init, boot / "initramfs.cpio.gz")
+    archive(init, boot / "initramfs.cpio.gz", needles=needles)
     save(boot / "cmdline.txt", command_line(root, runtime))
     in_tools(
         tools,
@@ -423,7 +426,10 @@ def build(args):
         },
     )
     sign(args.keys, rt / "manifest.json")
-    firmware(tools, args.keys, work, out, root, runtime, public)
+    firmware(
+        tools, args.keys, work, out, root, runtime, public,
+        needles=args.needles if args.prerelease else None,
+    )
     partitions = disk(tools, work, out, image, qcow)
     files = sorted(path for path in out.rglob("*") if path.is_file())
     sums = {str(p.relative_to(out)): digest(p) for p in files}

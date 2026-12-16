@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 import prerelease as preview
+from prerelease import SSH, check_early
 from stage import EPOCH, digest, require
 from verify import FILES, IMAGE, QCOW, canonical, init_entries
 from verify import verify as readback
@@ -22,15 +23,6 @@ METADATA = (FILES - {IMAGE, QCOW, "dev.pub"}) | {
 }
 
 
-SSH = re.compile(
-    rb"(?:sk-)?(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp\d+)"
-    rb"(?:-cert-v01)?(?:@openssh\.com)?\s+[A-Za-z0-9+/]{40,}"
-)
-EARLY_LIB = re.compile(r"(?:usr/)?(?:lib|lib64)(?:/x86_64-linux-gnu)?/[A-Za-z0-9_.+-]+\.so(?:\.[A-Za-z0-9_.+-]+)?")
-EARLY_FILES = {
-    "init", "parameters", "bin/busybox", "bin/veritysetup",
-    "modules.list", "manifest.json", "manifest.sig",
-}
 OS_COMPONENTS = {
     "actr-oci-supervisor": "opt/actr/bin/actr-oci-supervisor",
     "nahwa-asp-agent": "usr/local/bin/nahwa-asp-agent",
@@ -61,26 +53,6 @@ def check_metadata(value):
             and not re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", value)
             and not SSH.search(value.encode()),
             "unsafe publication metadata",
-        )
-
-
-def check_early(entries, needles):
-    """The compressed initramfs must receive the same exclusions as the OS."""
-    for name, (mode, payload) in entries.items():
-        require(not preview.contains(name.encode(), needles), "excluded initramfs path")
-        if stat.S_ISDIR(mode):
-            require(not payload, "unexpected directory data")
-            continue
-        require(
-            stat.S_ISREG(mode)
-            and (name in EARLY_FILES or re.fullmatch(r"modules/\d+\.ko", name)
-                 or EARLY_LIB.fullmatch(name)),
-            "unlisted early boot input",
-        )
-        require(
-            not preview.PRIVATE.search(payload) and not SSH.search(payload)
-            and not preview.contains(payload, needles),
-            "sensitive content in initramfs",
         )
 
 

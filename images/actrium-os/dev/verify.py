@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 import prerelease as preview
+from prerelease import init_entries
 from build import (
     GIB, IMAGE, MAX_CAPACITY, MIB, MIN_CAPACITY, QCOW, command_line, disk_capacity,
     parameters, verity_options,
@@ -260,54 +261,14 @@ def partitions(image, desc, work):
             require(digest(work / name) == item["sha256"], f"damaged partition {name}")
 
 
-def init_entries(data):
-    """Read only regular files and directories from our bounded newc format."""
-    pos = 0
-    entries = {}
-    while True:
-        header = data[pos : pos + 110]
-        require(
-            len(header) == 110
-            and header[:6] == b"070701"
-            and re.fullmatch(rb"[0-9A-Fa-f]+", header[6:]),
-            "invalid newc header",
-        )
-        fields = [int(header[i : i + 8], 16) for i in range(6, 110, 8)]
-        mode, size, namesize = fields[1], fields[6], fields[11]
-        start = pos + 110
-        name = data[start : start + namesize]
-        require(
-            2 <= namesize <= 4096
-            and len(name) == namesize
-            and name[-1:] == b"\0"
-            and b"\0" not in name[:-1],
-            "invalid initrd entry name",
-        )
-        name = name[:-1].decode("utf-8")
-        offset = (start + namesize + 3) & ~3
-        end = offset + size
-        require(end <= len(data), "truncated initrd")
-        pos = (end + 3) & ~3
-        if name == "TRAILER!!!":
-            require(size == 0 and not any(data[pos:]), "appended initrd data")
-            return entries
-        require(
-            len(entries) < 4096
-            and name not in entries
-            and all(component not in ("", ".", "..") for component in name.split("/"))
-            and fields[2:4] == [0, 0]
-            and (stat.S_ISREG(mode) or stat.S_ISDIR(mode)),
-            "invalid, repeated or untrusted initrd entry",
-        )
-        entries[name] = (mode, data[offset:end])
-
-
-def check_initrd(path, out, desc):
+def check_initrd(path, out, desc, *, needles=None):
     limit = 64 * 1024 * 1024
     with gzip.open(path, "rb") as stream:
         data = stream.read(limit + 1)
     require(len(data) <= limit, "oversized initramfs")
     entries = init_entries(data)
+    if needles is not None:
+        preview.check_early(entries, needles)
     for name in (
         "init",
         "bin/busybox",
@@ -342,7 +303,7 @@ def check_initrd(path, out, desc):
     )
 
 
-def check_boot(out, work, cert, desc):
+def check_boot(out, work, cert, desc, *, needles=None):
     boot = out / "boot"
     efi = work / "BOOTX64.EFI"
     run("mcopy", "-i", work / LABELS[0], "::/EFI/BOOT/BOOTX64.EFI", efi)
@@ -373,7 +334,7 @@ def check_boot(out, work, cert, desc):
         == command_line(desc["rootfs"], desc["runtime"]).encode(),
         "unexpected effective boot parameters",
     )
-    check_initrd(boot / "initramfs.cpio.gz", out, desc)
+    check_initrd(boot / "initramfs.cpio.gz", out, desc, needles=needles)
 
 
 def check_verity(data, hashes, info):
@@ -435,7 +396,7 @@ def _readback(out, key, cert, work, desc, raw_digest, qcow_only, prerelease, nee
         )
     run("qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2", image, out / desc["qcow2"])
     partitions(image, desc, work)
-    check_boot(out, work, cert, desc)
+    check_boot(out, work, cert, desc, needles=needles if prerelease else None)
     rt, tree, root = [work / label for label in LABELS[1:]]
     check_verity(root, root, desc["rootfs"])
     check_verity(rt, tree, desc["runtime"])

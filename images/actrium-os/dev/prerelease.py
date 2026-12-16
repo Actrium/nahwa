@@ -83,6 +83,17 @@ FORBIDDEN = (
 PRIVATE = re.compile(rb"(?:^|\n)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\r?\n")
 
 
+SSH = re.compile(
+    rb"(?:sk-)?(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-nistp\d+)"
+    rb"(?:-cert-v01)?(?:@openssh\.com)?\s+[A-Za-z0-9+/]{40,}"
+)
+EARLY_LIB = re.compile(r"(?:usr/)?(?:lib|lib64)(?:/x86_64-linux-gnu)?/[A-Za-z0-9_.+-]+\.so(?:\.[A-Za-z0-9_.+-]+)?")
+EARLY_FILES = {
+    "init", "parameters", "bin/busybox", "bin/veritysetup",
+    "modules.list", "manifest.json", "manifest.sig",
+}
+
+
 def normalize_accounts(tree, epoch):
     # systemd-sysusers uses the wall-clock day for new locked accounts. Keep
     # the OS measurement independent of the date of a Runtime-only rebuild.
@@ -264,6 +275,93 @@ def contains(chunk, needles):
     return HOME_ROOT in lower or any(s in lower for s in needles)
 
 
+def _check_system_content(raw, name, needles):
+    # The caller has already verified the exact source path and package digest.
+    # Only recognized Linux constants may contain the user-root marker.
+    lower = raw.lower()
+    if (user_root_in_system_file(raw, name) or PRIVATE.search(raw) or SSH.search(raw)
+            or any(s != HOME_ROOT and s in lower for s in needles)):
+        raise ValueError("excluded content in verified distribution file")
+
+
+def _require_early(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def init_entries(data):
+    """Read only regular files and directories from our bounded newc format."""
+    _require_early(len(data) <= 64 << 20, "oversized initramfs")
+    pos = 0
+    entries = {}
+    while True:
+        header = data[pos : pos + 110]
+        _require_early(
+            len(header) == 110
+            and header[:6] == b"070701"
+            and re.fullmatch(rb"[0-9A-Fa-f]+", header[6:]),
+            "invalid newc header",
+        )
+        fields = [int(header[i : i + 8], 16) for i in range(6, 110, 8)]
+        mode, size, namesize = fields[1], fields[6], fields[11]
+        start = pos + 110
+        name = data[start : start + namesize]
+        _require_early(
+            2 <= namesize <= 4096
+            and len(name) == namesize
+            and name[-1:] == b"\0"
+            and b"\0" not in name[:-1],
+            "invalid initrd entry name",
+        )
+        name = name[:-1].decode("utf-8")
+        offset = (start + namesize + 3) & ~3
+        end = offset + size
+        _require_early(end <= len(data), "truncated initrd")
+        pos = (end + 3) & ~3
+        if name == "TRAILER!!!":
+            _require_early(size == 0 and not any(data[pos:]), "appended initrd data")
+            return entries
+        _require_early(
+            len(entries) < 4096
+            and name not in entries
+            and all(component not in ("", ".", "..") for component in name.split("/"))
+            and fields[2:4] == [0, 0]
+            and (stat.S_ISDIR(mode) or (stat.S_ISREG(mode) and fields[4] == 1)),
+            "invalid, repeated or untrusted initrd entry",
+        )
+        entries[name] = (mode, data[offset:end])
+
+
+def check_early(entries, needles):
+    """The compressed initramfs must receive the same exclusions as the OS."""
+    for name, (mode, payload) in entries.items():
+        _require_early(not contains(name.encode(), needles), "excluded initramfs path")
+        if name == "lib/x86_64-linux-gnu/libselinux.so.1":
+            # veritysetup resolves this one usr-merged library under /lib.
+            # Never normalize other archive names or follow a link.
+            source = "usr/" + name
+            _require_early(
+                mode == 0o100755 and hashlib.sha256(payload).hexdigest() == SYSTEM_FILES[source],
+                "unexpected initramfs library mode or digest",
+            )
+            _check_system_content(payload, source, needles)
+            continue
+        if stat.S_ISDIR(mode):
+            _require_early(not payload, "unexpected directory data")
+            continue
+        _require_early(
+            stat.S_ISREG(mode)
+            and (name in EARLY_FILES or re.fullmatch(r"modules/\d+\.ko", name)
+                 or EARLY_LIB.fullmatch(name)),
+            "unlisted early boot input",
+        )
+        _require_early(
+            not PRIVATE.search(payload) and not SSH.search(payload)
+            and not contains(payload, needles),
+            "sensitive content in initramfs",
+        )
+
+
 def inspect(files, needles, *, system_root=None):
     """Scan both reconstructed payloads and plaintext delivery metadata, without logging matches."""
     for file in files:
@@ -272,11 +370,7 @@ def inspect(files, needles, *, system_root=None):
             if file.resolve(strict=True) != file.absolute():
                 raise ValueError("unexpected path for reviewed system library")
             raw = trusted_payload(file, SYSTEM_FILES[name])
-            # Only the path marker receives this exact-context exception.
-            # Continue to inspect the original bytes for every other exclusion.
-            if (user_root_in_system_file(raw, name) or PRIVATE.search(raw)
-                    or any(s != HOME_ROOT and s in raw.lower() for s in needles)):
-                raise ValueError("excluded content in verified distribution file")
+            _check_system_content(raw, name, needles)
             continue
         if file.is_symlink():
             chunks = (os.fsencode(os.readlink(file)),)

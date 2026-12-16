@@ -1,6 +1,7 @@
 """Checks for the final delivery boundary. All artifacts are synthetic."""
 
 import gzip
+import hashlib
 import json
 import os
 import tempfile
@@ -8,7 +9,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import build
 import export
+import verify
 import prerelease as preview
 
 
@@ -68,6 +71,60 @@ class ExportTests(unittest.TestCase):
             {"init": (0o100755, b"#!/bin/sh\n"), "modules/01.ko": (0o100644, b"abc")},
             (),
         )
+
+    def test_initrd_selinux_requires_exact_origin_mode_digest_and_context(self):
+        name = "lib/x86_64-linux-gnu/libselinux.so.1"
+        data = b"\0/contexts/users/\0/users/\0/seusers\0"
+        excluded = (preview.HOME_ROOT, b"restricted-host")
+        with patch.dict(preview.SYSTEM_FILES, {"usr/" + name: hashlib.sha256(data).hexdigest()}):
+            export.check_early({name: (0o100755, data)}, excluded)
+            for other, mode, value in (
+                ("usr/" + name, 0o100755, data),
+                (name + ".bak", 0o100755, data),
+                ("lib/libselinux.so.1", 0o100755, data),
+                (name, 0o120777, data),
+                (name, 0o40755, b""),
+                (name, 0o100777, data),
+                (name, 0o104755, data),
+                (name, 0o100644, data),
+                (name, 0o100755, b"replacement"),
+                (name, 0o100755, data + b"changed"),
+            ):
+                with self.subTest(path=other, mode=mode), self.assertRaises(ValueError):
+                    export.check_early({other: (mode, value)}, excluded)
+        for extra in (
+            b"/UsErs/hidden",
+            b"/prefix/contexts/users/\0",
+            b"RESTRICTED-HOST",
+            b"\n-----BEGIN " + b"PRIVATE KEY-----\n",
+            b"ssh-ed25519 " + b"Q" * 60,
+        ):
+            payload = data + extra
+            with patch.dict(preview.SYSTEM_FILES, {"usr/" + name: hashlib.sha256(payload).hexdigest()}):
+                with self.assertRaises(ValueError) as err:
+                    export.check_early({name: (0o100755, payload)}, excluded)
+                self.assertNotIn(extra.decode(), str(err.exception))
+
+    def test_build_and_readback_scan_the_actual_archive(self):
+        def entry(name, payload=b"", links=1):
+            fields = (1, 0o100755, 0, 0, links, 0, len(payload), 0, 0, 0, 0, len(name) + 1, 0)
+            header = b"070701" + b"".join(b"%08x" % value for value in fields) + name + b"\0"
+            return header + bytes(-len(header) % 4) + payload + bytes(-len(payload) % 4)
+
+        trailer = entry(b"TRAILER!!!")
+        unsafe = entry(b"init", b"restricted-host") + trailer
+        tree, path = self.base / "tree", self.base / "early.gz"
+        tree.mkdir()
+        with patch("build.run") as cpio:
+            cpio.return_value.stdout = unsafe
+            with self.assertRaisesRegex(ValueError, "sensitive"):
+                build.archive(tree, path, needles=(b"restricted-host",))
+        self.assertFalse(path.exists())
+        path.write_bytes(gzip.compress(unsafe))
+        with self.assertRaisesRegex(ValueError, "sensitive"):
+            verify.check_initrd(path, self.source, {}, needles=(b"restricted-host",))
+        with self.assertRaises(ValueError):
+            verify.init_entries(entry(b"init", b"boot", links=2) + trailer)
 
     def test_final_checks_require_approved_binaries_and_clean_payloads(self):
         def write(name, data):
