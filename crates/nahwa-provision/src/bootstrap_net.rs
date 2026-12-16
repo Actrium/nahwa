@@ -265,7 +265,7 @@ mod linux {
             .env_clear()
             .env("LC_ALL", "C")
             .env("PATH", "/usr/bin:/usr/sbin")
-            .args(["-k", "1", "5", tool])
+            .args(["-k", "2", if tool == SYSTEMCTL { "45" } else { "5" }, tool])
             .args(args)
             .stdin(Stdio::null())
             .output()?;
@@ -346,6 +346,7 @@ mod linux {
         nic: Card,
         profile: Input<'static>,
         gate: Input<'static>,
+        restore_ipv6: bool,
         armed: bool,
     }
 
@@ -372,7 +373,20 @@ mod linux {
                 format!("{} {}\n", nic.mac, nic.index).as_bytes(),
                 0,
             )?;
+            // An up Ethernet link automatically joins the IPv6 multicast
+            // route even with link-local addressing and RA disabled.
+            // Keep the bootstrap NIC IPv4-only until it is down again.
+            let sysctl = format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", nic.name);
+            let restore_ipv6 = match fs::read_to_string(&sysctl)?.trim() {
+                "0" => {
+                    fs::write(&sysctl, b"1\n")?;
+                    true
+                }
+                "1" => false,
+                _ => anyhow::bail!("unrecognized IPv6 interface state"),
+            };
             Ok(Self {
+                restore_ipv6,
                 nic,
                 profile,
                 gate,
@@ -470,6 +484,11 @@ mod linux {
 
         fn restrict(&mut self, lease: &Lease) -> Result<()> {
             self.stop_dhcp()?;
+            self.same_interface()?;
+            fs::write(
+                format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", self.nic.name),
+                b"1\n",
+            )?;
             self.clear(false)?;
             let name = &self.nic.name;
             let source = lease.source.to_string();
@@ -486,9 +505,9 @@ mod linux {
                     name,
                     "noprefixroute",
                     "valid_lft",
-                    "20",
+                    "60",
                     "preferred_lft",
-                    "20",
+                    "60",
                 ],
             )?;
             let dst = format!("{}/32", lease.endpoint);
@@ -548,6 +567,14 @@ mod linux {
             let cleared = self.clear(true);
             stopped?;
             cleared?;
+            if self.restore_ipv6 {
+                self.same_interface()?;
+                fs::write(
+                    format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", self.nic.name),
+                    b"0\n",
+                )?;
+                self.restore_ipv6 = false;
+            }
             self.armed = false;
             Ok(())
         }
