@@ -1,0 +1,24 @@
+[package]
+authors = ["Actr Contributors"]
+license = "Apache-2.0"
+repository = "https://github.com/Actrium/nahwa"
+name = "nahwa-collector"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace]
+resolver = "3"
+exclude = ["upstream/dstack"]
+
+[dependencies]
+anyhow = "1"
+nahwa-evidence = { path = "../nahwa-evidence" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "process"] }
+tdx-attest = { path = "upstream/dstack/tdx-attest" }
+cc-eventlog = { path = "upstream/dstack/cc-eventlog" }
+lspci = { path = "upstream/dstack/lspci" }
+nvattest = { path = "upstream/dstack/nvattest" }

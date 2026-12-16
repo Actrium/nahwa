@@ -1,0 +1,2 @@
+tmpfs /var tmpfs rw,nosuid,nodev,size=1G,nr_inodes=65536,mode=0755 0 0
+tmpfs /tmp tmpfs rw,nosuid,nodev,size=512M,nr_inodes=32768,mode=1777 0 0

@@ -1,0 +1,45 @@
+[package]
+name = "nahwa-runtime"
+version = "0.1.0-rc.1"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "actr"
+path = "src/main.rs"
+
+[features]
+default = ["runtime"]
+runtime = [
+    "dep:actr-framework", "dep:actr-hyper", "dep:actr-config", "dep:actr-pack", "dep:actr-service-compat",
+    "dep:actr-protocol", "dep:async-trait", "dep:base64", "dep:ed25519-dalek", "dep:hex", "dep:libc",
+    "dep:reqwest", "dep:serde_json", "dep:toml", "dep:uuid",
+]
+operator = ["dep:nahwa-operator"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tokio = { workspace = true, features = ["full"] }
+nahwa-operator = { path = "../../crates/nahwa-operator", optional = true }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+actr-framework = { workspace = true, optional = true }
+actr-hyper = { workspace = true, features = ["external-oci"], optional = true }
+actr-config = { workspace = true, optional = true }
+actr-pack = { workspace = true, optional = true }
+actr-service-compat = { workspace = true, optional = true }
+actr-protocol = { workspace = true, features = ["oci-ipc"], optional = true }
+async-trait = { version = "0.1", optional = true }
+base64 = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+reqwest = { version="0.12", default-features=false, features=["rustls-tls-native-roots","stream"], optional = true }
+serde_json = { workspace = true, optional = true }
+toml = { version = "1", optional = true }
+uuid = { workspace = true, optional = true }

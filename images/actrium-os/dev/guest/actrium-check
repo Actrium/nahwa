@@ -1,0 +1,94 @@
+#!/bin/sh
+# Check the local boot boundary only. Nothing here grants a Loran admission.
+set -eu
+grep -qx ID=actrium-os /etc/os-release
+grep -qx ID_LIKE=ubuntu /etc/os-release
+grep -qx VERSION_CODENAME=noble /etc/os-release
+grep -qx VERSION_ID=24.04 /etc/os-release
+test "$(uname -r)" = 6.8.0-151-generic
+for target in / /opt/actr/runtime; do
+    test "$(findmnt -n -o FSTYPE -T "$target")" = squashfs
+    findmnt -n -o OPTIONS -T "$target" | tr ',' '\n' | grep -qx ro
+done
+for device in actrium-root actrium-runtime; do
+    dmsetup status "$device" | grep -Eq '^[0-9]+ [0-9]+ verity V$'
+done
+for controller in cpu memory pids; do
+    grep -qw "$controller" /sys/fs/cgroup/cgroup.controllers
+done
+for user in asp-agent asp-service asp-launcher asp-sandbox; do
+    test "$(id -u "$user")" -ne 0
+done
+# Require both built-in devices and the selected, signed OverlayFS module.
+for node in /dev/fuse /dev/loop-control; do
+    test -c "$node" && test ! -L "$node" || exit 1
+done
+test "$(stat -c '%u:%t:%T' /dev/fuse)" = 0:a:e5
+test "$(stat -c '%u:%t:%T' /dev/loop-control)" = 0:a:ed
+for fs in fuse overlay squashfs; do
+    grep -qw "$fs" /proc/filesystems
+done
+for tool in systemctl systemd-run nsenter timeout ip mount umount unshare findmnt mktemp; do
+    test -x "/usr/bin/$tool"
+done
+test "$(readlink -f /usr/sbin/ip)" = /usr/bin/ip
+/usr/sbin/ip -j link show lo >/dev/null
+lib=/usr/lib/x86_64-linux-gnu
+for name in libcuda.so.1 libnvidia-ml.so.1 libnvidia-ptxjitcompiler.so.1 \
+    libnvidia-nvvm.so.4 libnvidia-gpucomp.so.580.178.04 libnvidia-allocator.so.1 \
+    libnvidia-pkcs11-openssl3.so.580.178.04; do
+    test -f "$lib/$name"
+    test "$(readlink -f "$lib/$name")" = "$lib/${name%%.so.*}.so.580.178.04"
+done
+# Probe a private, lower-only overlay. It never mounts the external data disk.
+unshare --mount --propagation private -- /bin/sh -eu -c '
+    work=$(mktemp -d /run/actrium/overlay.XXXXXX)
+    mkdir "$work/links" "$work/view"
+    ln -s /run/driver "$work/links/driver-test"
+    mount -n -t overlay overlay -o "ro,nodev,nosuid,lowerdir=$work/links:/usr/lib/x86_64-linux-gnu" "$work/view"
+    test "$(findmnt -n -M "$work/view" -o FSTYPE)" = overlay
+    findmnt -n -M "$work/view" -o OPTIONS | tr "," "\n" | grep -qx ro
+    test "$(readlink "$work/view/driver-test")" = /run/driver
+    test -f "$work/view/libcuda.so.1"
+    umount -n "$work/view"
+    rm "$work/links/driver-test"
+    rmdir "$work/links" "$work/view" "$work"
+'
+test -e /usr/local/libexec/nahwa-collector
+test -x /opt/actr/bin/actr-oci-supervisor
+test -x /usr/bin/nvattest
+test -x /usr/bin/nvidia-ctk
+test -x /usr/bin/nvidia-smi
+test "$(modinfo -F version nvidia)" = 580.178.04
+test "$(modinfo -F version nvidia_uvm)" = 580.178.04
+visudo -c >/dev/null
+test ! -e /etc/actrium/operator.pub
+test ! -e /etc/asp/agent.toml
+if grep -qx VARIANT_ID=oci_gpu_preview /etc/os-release; then
+    test ! -e /usr/sbin/sshd
+    channel=prerelease
+else
+    channel=dev
+fi
+for mode in run broker workload; do
+    /usr/local/bin/nahwa-asp-agent "$mode" --help >/dev/null
+done
+runtime=/opt/actr/runtime/bin/actr
+test "$(readlink /usr/local/bin/actr)" = "$runtime"
+"$runtime" version
+relay=$("$runtime" oci managed-relay --help)
+for option in --directory --ipc --guest-uid --deployment; do
+    printf '%s\n' "$relay" | grep -Eq "(^|[[:space:]])$option([[:space:]]|$)"
+done
+/opt/actr/bin/syd-oci --version | grep 'version 3.60.0'
+/usr/bin/umoci --version
+/usr/bin/bwrap --version
+if grep -qw tdx_guest /proc/cpuinfo; then
+    modprobe tdx_guest
+    test -c /dev/tdx_guest
+    test -d /sys/kernel/config/tsm/report
+    echo "ACTRIUM_TDX_INTERFACE_PRESENT"
+else
+    echo "ACTRIUM_NO_TDX"
+fi
+echo "ACTRIUM_OS_READY $channel admission=none"

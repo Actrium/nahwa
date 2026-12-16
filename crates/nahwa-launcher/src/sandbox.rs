@@ -1,0 +1,1036 @@
+//! Lifecycle of a single OS-owned Syd supervisor. The caller retains the
+//! private device guard and controls admission, the Guest socket and leases.
+
+use serde_json::Value;
+use std::path::PathBuf;
+
+pub struct Pins {
+    pub entry: [u8; 32],
+    pub syd: [u8; 32],
+    pub supervisor: [u8; 32],
+    pub jit_guard: [u8; 32],
+    pub policy: [u8; 32],
+}
+
+/// Paths, policy and digests come from the approved host deployment.
+/// The bundle builder supplies the independent pre-Syd configuration.
+pub struct Launch {
+    pub entry: String,
+    pub runtime_dir: String,
+    pub run: PathBuf,
+    pub tools: PathBuf,
+    pub policy: PathBuf,
+    pub unit: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub approved: Value,
+    pub pins: Pins,
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::Sandbox;
+
+#[cfg(any(target_os = "linux", test))]
+mod checks {
+    use actr_protocol::signed_json;
+    use anyhow::{Result, ensure};
+    use serde_json::{Value, json};
+
+    pub(super) fn cgroup(unit: &str) -> Result<String> {
+        ensure!(
+            unit.starts_with("nahwa-")
+                && (7..=128).contains(&unit.len())
+                && unit.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+            "invalid sandbox unit"
+        );
+        Ok(format!("/system.slice/{unit}.service/guest"))
+    }
+
+    pub(super) fn expected(
+        config: &Value,
+        group: &str,
+        policy: &str,
+        entry: &str,
+        runtime_dir: &str,
+    ) -> Result<Value> {
+        ensure!(
+            config.pointer("/linux/cgroupsPath") == Some(&Value::String(group.to_owned()))
+                && config.pointer("/process/args") == Some(&json!([entry]))
+                && config.pointer("/root/readonly") == Some(&Value::Bool(true))
+                && config.get("annotations").is_none()
+                && policy == crate::bundle::policy(entry, runtime_dir)?
+                && config.pointer("/process/env")
+                    == Some(&json!(crate::bundle::environment(runtime_dir)?)),
+            "invalid pre-launch OCI configuration"
+        );
+        let mut expected = config.clone();
+        expected["annotations"] = json!({"org.exherbo.syd.config":policy});
+        Ok(expected)
+    }
+
+    pub(super) fn applied(raw: &[u8], expected: &Value) -> Result<()> {
+        ensure!(
+            signed_json::parse(raw)? == *expected,
+            "Syd configuration differs from authorized inputs"
+        );
+        Ok(())
+    }
+
+    pub(super) fn loopback(raw: &[u8], require_up: bool) -> Result<()> {
+        let links = signed_json::parse(raw)?;
+        let Some([link]) = links.as_array().map(Vec::as_slice) else {
+            anyhow::bail!("expected one isolated network interface")
+        };
+        let Some(flags) = link["flags"].as_array() else {
+            anyhow::bail!("no interface flags")
+        };
+        ensure!(
+            link["ifname"] == "lo"
+                && flags.iter().any(|s| s == "LOOPBACK")
+                && (!require_up || flags.iter().any(|s| s == "UP")),
+            "unexpected Guest network"
+        );
+        Ok(())
+    }
+
+    pub(super) fn process(status: &str, uid: u32, gid: u32) -> Result<u32> {
+        let mut parent = None;
+        for (key, id) in [("Uid:", uid), ("Gid:", gid)] {
+            let mut fields = status.lines().filter_map(|s| s.strip_prefix(key));
+            ensure!(
+                fields
+                    .next()
+                    .is_some_and(|v| v.split_whitespace().eq([id.to_string().as_str(); 4]))
+                    && fields.next().is_none(),
+                "sandbox process credentials changed"
+            );
+        }
+        for line in status.lines() {
+            if let Some(raw) = line.strip_prefix("PPid:") {
+                ensure!(parent.is_none(), "duplicate process parent");
+                parent = Some(raw.trim().parse::<u32>()?);
+            }
+        }
+        parent.ok_or_else(|| anyhow::anyhow!("missing process parent"))
+    }
+
+    pub(super) fn stopped(raw: &[u8]) -> Result<()> {
+        ensure!(
+            signed_json::parse(raw)? == json!({"code":0,"signal":null,"oom_killed":false}),
+            "unclean Guest exit"
+        );
+        Ok(())
+    }
+
+    pub(super) fn isolated(status: &str) -> Result<()> {
+        for (field, value) in [
+            ("NoNewPrivs:", "1"),
+            ("Seccomp:", "2"),
+            ("CapEff:", "0000000000000000"),
+        ] {
+            let mut entries = status.lines().filter_map(|line| line.strip_prefix(field));
+            ensure!(
+                entries.next().map(str::trim) == Some(value) && entries.next().is_none(),
+                "Guest privilege check failed: {field}"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{Launch, checks};
+    use actr_protocol::{signed_json, verifier::hash_bytes};
+    use anyhow::{Context, Result, bail, ensure};
+    use nahwa_gpu::device::PrivateDevices;
+    use nahwa_integrity::tree::trusted_file_digest;
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        fs::{Mode, OFlags, fchmod, fchown, open},
+        process::{Gid, Pid, PidfdFlags, Uid, pidfd_open},
+    };
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::{self, File, OpenOptions, Permissions},
+        io::{ErrorKind, Read, Write},
+        os::{
+            fd::{AsRawFd, OwnedFd},
+            unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown},
+        },
+        path::{Path, PathBuf},
+        process::{Child, Command, ExitStatus, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const CONFIG_LIMIT: u64 = 1024 * 1024;
+    const POLICY_LIMIT: u64 = 128 * 1024;
+
+    fn sealed_image(file: &File) -> bool {
+        use rustix::fs::{SealFlags, fcntl_get_seals};
+        let mandatory = SealFlags::SEAL | SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE;
+        fcntl_get_seals(file).is_ok_and(|mask| mask.contains(mandatory))
+    }
+    #[cfg(test)]
+    #[test]
+    fn only_a_complete_seal_is_immutable() {
+        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+        let f = File::from(memfd_create("guest-test", MemfdFlags::ALLOW_SEALING).unwrap());
+        assert!(!sealed_image(&f));
+        fcntl_add_seals(&f, SealFlags::SHRINK | SealFlags::GROW).unwrap();
+        assert!(!sealed_image(&f));
+        fcntl_add_seals(&f, SealFlags::WRITE | SealFlags::SEAL).unwrap();
+        assert!(sealed_image(&f));
+        assert!(!sealed_image(&tempfile::tempfile().unwrap()));
+    }
+
+    fn bounded(file: &File, limit: u64) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= limit, "oversized sandbox metadata");
+        Ok(bytes)
+    }
+
+    fn metadata_file(path: &Path) -> Result<File> {
+        let file = File::from(open(
+            path,
+            OFlags::CLOEXEC | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
+        let md = file.metadata()?;
+        ensure!(
+            md.is_file() && md.nlink() == 1,
+            "unexpected bundle metadata type"
+        );
+        Ok(file)
+    }
+
+    fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+        bounded(&metadata_file(path)?, limit)
+    }
+
+    fn new_file(path: &Path, bytes: &[u8], mode: u32) -> Result<File> {
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .mode(0o600)
+            .write(true)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.set_permissions(Permissions::from_mode(mode))?;
+        Ok(f)
+    }
+
+    fn change(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
+        chown(path, Some(uid), Some(gid))?;
+        fs::set_permissions(path, Permissions::from_mode(mode))?;
+        Ok(())
+    }
+
+    fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
+        let m = path.symlink_metadata()?;
+        ensure!(
+            m.is_dir() && m.uid() == uid && m.gid() == gid && m.mode() & 0o7777 == mode,
+            "unexpected ownership or permissions on {}",
+            path.display()
+        );
+        Ok(())
+    }
+
+    fn trusted_path(path: &Path) -> Result<()> {
+        let text = path.to_str().context("invalid sandbox path")?;
+        ensure!(
+            text.starts_with("/data/")
+                && text[6..]
+                    .split('/')
+                    .all(|part| !matches!(part, "" | "." | "..")
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))),
+            "sandbox input outside a dedicated data directory"
+        );
+        for ancestor in path.ancestors() {
+            let m = ancestor.symlink_metadata()?;
+            ensure!(
+                m.uid() == 0 && m.mode() & 0o022 == 0 && !m.is_symlink(),
+                "untrusted sandbox input: {}",
+                ancestor.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn proc_path(pid: u32, file: &str) -> PathBuf {
+        PathBuf::from(format!("/proc/{pid}/{file}"))
+    }
+    fn cgroup_file(cg: &str, name: &str) -> PathBuf {
+        PathBuf::from(format!("/sys/fs/cgroup{cg}/{name}"))
+    }
+    fn check_member(pid: u32, cg: &str) -> Result<()> {
+        ensure!(
+            fs::read_to_string(proc_path(pid, "cgroup"))? == format!("0::{cg}\n"),
+            "unexpected cgroup membership"
+        );
+        Ok(())
+    }
+
+    fn read_pid(path: &Path) -> Result<u32> {
+        let raw = read(path, 16)?;
+        let pid = std::str::from_utf8(&raw)?.parse::<u32>()?;
+        ensure!(
+            pid > 1 && pid.to_string().as_bytes() == raw,
+            "invalid init PID"
+        );
+        Ok(pid)
+    }
+
+    struct Process {
+        pid: u32,
+        fd: OwnedFd,
+    }
+    impl Process {
+        fn pin(pid: u32) -> Result<Self> {
+            ensure!(pid > 1, "invalid process ID");
+            let raw = Pid::from_raw(i32::try_from(pid)?).context("invalid process ID")?;
+            let process = Self {
+                pid,
+                fd: pidfd_open(raw, PidfdFlags::empty())?,
+            };
+            process.running()?;
+            Ok(process)
+        }
+        fn exited(&self) -> Result<bool> {
+            let mut pollfds = [PollFd::new(&self.fd, PollFlags::IN)];
+            poll(
+                &mut pollfds,
+                Some(&Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                }),
+            )?;
+            let flags = pollfds[0].revents();
+            ensure!(
+                !flags.intersects(PollFlags::ERR | PollFlags::NVAL),
+                "invalid process handle"
+            );
+            Ok(flags.intersects(PollFlags::IN | PollFlags::HUP))
+        }
+        fn running(&self) -> Result<()> {
+            ensure!(!self.exited()?, "sandbox process terminated");
+            Ok(())
+        }
+        fn executable(&self, digest: [u8; 32]) -> Result<()> {
+            self.executable_for(digest, None)
+        }
+        fn executable_for(&self, digest: [u8; 32], sealed_owner: Option<u32>) -> Result<()> {
+            self.running()?;
+            let mut executable = File::open(proc_path(self.pid, "exe"))?;
+            let m = executable.metadata()?;
+            // Syd re-executes its exact image from a sealed anonymous file.
+            // Reject ordinary files owned by the sandbox, or a partial seal.
+            let immutable = m.uid() == 0 && m.mode() & 0o022 == 0 && m.nlink() == 1;
+            let sealed = sealed_owner.is_some_and(|uid| uid == m.uid())
+                && m.nlink() == 0
+                && sealed_image(&executable);
+            ensure!(
+                m.is_file() && (immutable || sealed) && (1..=512 << 20).contains(&m.len()),
+                "untrusted live executable"
+            );
+            let mut h = Sha256::new();
+            let size = std::io::copy(&mut (&mut executable).take(m.len() + 1), &mut h)?;
+            ensure!(
+                size == m.len() && h.finalize()[..] == digest,
+                "live executable changed"
+            );
+            self.running()
+        }
+    }
+
+    impl Launch {
+        fn validate_directories(&self) -> Result<()> {
+            directory(&self.run.join("trusted"), 0, self.gid, 0o750)?;
+            directory(&self.run.join("volume"), 0, self.gid, 0o750)?;
+            directory(&self.run.join("rootless"), self.uid, self.gid, 0o700)
+        }
+        fn check_tools(&self) -> Result<()> {
+            for (tool, digest) in [
+                ("syd-oci", self.pins.syd),
+                ("actr-oci-supervisor", self.pins.supervisor),
+                ("jit-guard", self.pins.jit_guard),
+            ] {
+                let path = self.tools.join(tool);
+                ensure!(trusted_file_digest(&path, 0)? == digest, "changed {tool}");
+            }
+            Ok(())
+        }
+
+        fn prepare(&self, group: &str) -> Result<serde_json::Value> {
+            ensure!(
+                (1..u32::MAX).contains(&self.uid) && (1..u32::MAX).contains(&self.gid),
+                "a dedicated unprivileged identity is required"
+            );
+            trusted_path(&self.run)?;
+            trusted_path(&self.tools)?;
+            trusted_path(&self.policy)?;
+            self.validate_directories()?;
+            self.check_tools()?;
+            let policy = read(&self.policy, POLICY_LIMIT)?;
+            ensure!(
+                hash_bytes(&policy) == self.pins.policy,
+                "changed Syd policy"
+            );
+            let expected = checks::expected(
+                &self.approved,
+                group,
+                std::str::from_utf8(&policy)?,
+                &self.entry,
+                &self.runtime_dir,
+            )?;
+            let bundle = self.run.join("bundle");
+            let rootfs = bundle.join("rootfs");
+            let entry = rootfs.join(
+                self.entry
+                    .strip_prefix('/')
+                    .context("relative application path")?,
+            );
+            trusted_path(&entry)?;
+            ensure!(
+                self.approved["root"]["path"].as_str() == rootfs.to_str()
+                    && trusted_file_digest(&entry, 0)? == self.pins.entry,
+                "wrong approved Guest entry or rootfs"
+            );
+            let initial = metadata_file(&bundle.join("config.json"))?;
+            let owner = initial.metadata()?.uid();
+            ensure!(owner == 0 || owner == self.uid, "wrong OCI config owner");
+            checks::applied(&bounded(&initial, CONFIG_LIMIT)?, &self.approved)?;
+            let policy_dir = self.run.join("policy/syd/oci");
+            trusted_path(&policy_dir)?;
+            new_file(&policy_dir.join("default.syd-3"), &policy, 0o644)?;
+            // Prepare the supervisor's private inputs before making the bundle
+            // sticky and group writable. Do not reuse state from a prior run.
+            for child in ["state", "run"] {
+                let target = bundle.join(child);
+                fs::create_dir(&target)?;
+                change(&target, self.uid, self.gid, 0o700)?;
+            }
+            let owner_lock = bundle.join("owner.lock");
+            new_file(&owner_lock, b"", 0o644)?;
+            for part in ["config", "config/syd", "config/syd/oci"] {
+                let target = bundle.join(part);
+                fs::create_dir(&target)?;
+                fs::set_permissions(&target, Permissions::from_mode(0o755))?;
+            }
+            new_file(&bundle.join("config/syd/oci/default.syd-3"), &policy, 0o644)?;
+            let record = json!({
+                "runtime":self.tools.join("syd-oci"), "bundle":bundle, "instance":self.unit,
+                "image_lock":owner_lock, "cgroup":format!("/sys/fs/cgroup{group}")
+            });
+            new_file(
+                &bundle.join("launch.json"),
+                &serde_json::to_vec(&record)?,
+                0o644,
+            )?;
+            for item in [
+                "stopped",
+                "init-exit",
+                "init.pid",
+                "guest.stdout",
+                "guest.stderr",
+            ] {
+                ensure!(
+                    bundle
+                        .join(item)
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == ErrorKind::NotFound),
+                    "preexisting supervisor output"
+                );
+            }
+            fchmod(&initial, Mode::RUSR | Mode::WUSR)?;
+            fchown(
+                &initial,
+                Some(Uid::from_raw(self.uid)),
+                Some(Gid::from_raw(self.gid)),
+            )?;
+            change(&bundle, 0, self.gid, 0o1770)?;
+            Ok(expected)
+        }
+    }
+
+    fn command(path: &str) -> Command {
+        let mut command = Command::new(path);
+        command
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn spawn(spec: &Launch, marker: &str, devices: &PrivateDevices) -> Result<Child> {
+        let mut cmd = command("/usr/bin/systemd-run");
+        cmd.args([
+            "--quiet",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "--expand-environment=no",
+        ])
+        .arg(format!("--unit={}", spec.unit))
+        .arg(format!("--description={marker}"))
+        .arg(format!("--uid={}", spec.uid))
+        .arg(format!("--gid={}", spec.gid))
+        .arg(format!("--working-directory={}", spec.run.display()));
+        for p in [
+            "KillMode=control-group",
+            "TimeoutStopSec=12s",
+            "UMask=0027",
+            "Delegate=cpu memory pids",
+            "DelegateSubgroup=supervisor",
+            "TasksMax=1400",
+            "LimitMEMLOCK=8G",
+            "LimitNOFILE=65536:65536",
+            "PrivateNetwork=yes",
+            "SystemCallFilter=~move_pages migrate_pages set_mempolicy set_mempolicy_home_node mbind",
+            "SystemCallErrorNumber=EPERM",
+            "RestrictRealtime=yes",
+            "LimitCORE=0",
+            "CoredumpFilter=0x0",
+            "NoNewPrivileges=yes",
+        ] {
+            cmd.args(["-p", p]);
+        }
+        for p in devices.properties()? {
+            cmd.arg("-p").arg(p);
+        }
+        for var in ["HOME", "XDG_RUNTIME_DIR", "TMPDIR"] {
+            cmd.arg(format!("--setenv={var}={}/rootless", spec.run.display()));
+        }
+        cmd.arg(format!(
+            "--setenv=XDG_CONFIG_HOME={}/policy",
+            spec.run.display()
+        ))
+        .args(["--setenv=SYD_LOG=warn", "--setenv=SYD_LOG_FD=2"]);
+        // DelegateSubgroup puts the helper below the unit cgroup. The script
+        // is a fixed bootstrap with positional arguments, never task text.
+        cmd.args([
+            "--",
+            "/bin/sh",
+            "-ec",
+            r#"echo "+cpu +memory +pids" > "$1/cgroup.subtree_control"; shift; exec "$@""#,
+            "launch",
+        ])
+        .arg(format!("/sys/fs/cgroup/system.slice/{}.service", spec.unit))
+        .arg(spec.tools.join("jit-guard"))
+        .arg(spec.tools.join("actr-oci-supervisor"))
+        .arg(spec.run.join("bundle/launch.json"))
+        .stdin(Stdio::piped())
+        .stdout(new_file(&spec.run.join("supervisor.events"), b"", 0o600)?)
+        .stderr(new_file(&spec.run.join("supervisor.stderr"), b"", 0o600)?);
+        cmd.spawn().context("spawn systemd supervisor")
+    }
+
+    fn network(init: &Process, supervisor: &Process) -> Result<u64> {
+        let ns = File::open(proc_path(init.pid, "ns/net"))?;
+        let id = ns.metadata()?.ino();
+        ensure!(
+            id != fs::metadata("/proc/self/ns/net")?.ino()
+                && id != fs::metadata(proc_path(supervisor.pid, "ns/net"))?.ino(),
+            "refusing shared network namespace"
+        );
+        // Point at the launcher's still-open fd. The child does not inherit a
+        // privileged namespace handle and no launcher thread calls setns.
+        let target = format!("--net=/proc/{}/fd/{}", std::process::id(), ns.as_raw_fd());
+        let ip = |args: &[&str]| -> Result<Vec<u8>> {
+            init.running()?;
+            supervisor.running()?;
+            let out = command("/usr/bin/timeout")
+                .args([
+                    "-k",
+                    "1",
+                    "3",
+                    "/usr/bin/nsenter",
+                    &target,
+                    "--",
+                    "/usr/sbin/ip",
+                ])
+                .args(args)
+                .output()?;
+            ensure!(
+                out.status.success() && out.stdout.len() <= 65536,
+                "network namespace inspection failed"
+            );
+            Ok(out.stdout)
+        };
+        checks::loopback(&ip(&["-j", "link", "show"])?, false)?;
+        ip(&["link", "set", "dev", "lo", "up"])?;
+        checks::loopback(&ip(&["-j", "link", "show"])?, true)?;
+        ensure!(
+            id == fs::metadata(proc_path(init.pid, "ns/net"))?.ino(),
+            "Guest changed network"
+        );
+        Ok(id)
+    }
+
+    fn member(pid: u32, spec: &Launch, group: &str) -> Result<u32> {
+        check_member(pid, group)?;
+        checks::process(
+            &fs::read_to_string(proc_path(pid, "status"))?,
+            spec.uid,
+            spec.gid,
+        )
+    }
+
+    struct Running {
+        init: Process,
+        supervisor: Process,
+        network: u64,
+    }
+    struct Writer {
+        process: Process,
+        namespaces: [u64; 6],
+        config: [u8; 32],
+    }
+
+    fn namespaces(writer: u32, supervisor: u32) -> Result<[u64; 6]> {
+        let mut ids = [0; 6];
+        for (id, ns) in ids
+            .iter_mut()
+            .zip(["user", "mnt", "net", "pid", "ipc", "uts"])
+        {
+            let path = format!("ns/{ns}");
+            *id = fs::metadata(proc_path(writer, &path))?.ino();
+            ensure!(
+                *id != fs::metadata(proc_path(supervisor, &path))?.ino()
+                    && *id != fs::metadata(proc_path(std::process::id(), &path))?.ino(),
+                "shared Guest namespace: {ns}"
+            );
+        }
+        Ok(ids)
+    }
+
+    /// Keep this guard, its IO pipe and the device guard until shutdown.
+    /// Only a successful explicit shutdown can contribute to a clean lease.
+    pub struct Sandbox {
+        spec: Launch,
+        group: String,
+        expected: serde_json::Value,
+        marker: String,
+        client: Child,
+        running: Option<Running>,
+        writer: Option<Writer>,
+        closed: bool,
+    }
+
+    impl Sandbox {
+        pub fn start(spec: Launch, devices: &PrivateDevices) -> Result<Self> {
+            let group = checks::cgroup(&spec.unit)?;
+            let expected = spec.prepare(&group)?;
+            let mut nonce = [0; 16];
+            File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+            let marker = format!("nahwa-{}", hex::encode(nonce));
+            let client = spawn(&spec, &marker, devices)?;
+            let mut guard = Self {
+                spec,
+                group,
+                expected,
+                marker,
+                client,
+                running: None,
+                writer: None,
+                closed: false,
+            };
+            guard.bootstrap()?;
+            Ok(guard)
+        }
+
+        fn bootstrap(&mut self) -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let events = self.spec.run.join("supervisor.events");
+            loop {
+                ensure!(
+                    self.client.try_wait()?.is_none(),
+                    "supervisor stopped during startup"
+                );
+                let raw = read(&events, 4096)?;
+                if raw.ends_with(b"\n") {
+                    let event = signed_json::parse(&raw)?;
+                    let pid = read_pid(&self.spec.run.join("bundle/init.pid"))?;
+                    ensure!(
+                        event == json!({"event":"running","pid":pid}),
+                        "mismatched supervisor startup"
+                    );
+                    let init = Process::pin(pid)?;
+                    member(pid, &self.spec, &self.group)?;
+                    let parent_group =
+                        format!("/system.slice/{}.service/supervisor", self.spec.unit);
+                    let pids = fs::read_to_string(cgroup_file(&parent_group, "cgroup.procs"))?;
+                    let mut pids = pids.split_whitespace();
+                    let supervisor =
+                        Process::pin(pids.next().context("no live supervisor")?.parse()?)?;
+                    ensure!(pids.next().is_none(), "multiple supervisors");
+                    member(supervisor.pid, &self.spec, &parent_group)?;
+                    supervisor.executable(self.spec.pins.supervisor)?;
+                    let network = network(&init, &supervisor)?;
+                    self.running = Some(Running {
+                        init,
+                        supervisor,
+                        network,
+                    });
+                    return Ok(());
+                }
+                ensure!(Instant::now() < deadline, "supervisor startup timed out");
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        /// Attach only the authenticated writer of the Guest hello and its
+        /// kernel-reported socket opener. Syd may proxy the initial connect.
+        pub fn bind(&mut self, pid: u32, opener: u32, devices: &PrivateDevices) -> Result<()> {
+            ensure!(
+                !self.closed && self.writer.is_none(),
+                "sandbox already bound or closed"
+            );
+            let running = self.running.as_ref().context("missing supervisor")?;
+            ensure!(
+                running.init.pid == opener,
+                "socket opener differs from Syd init"
+            );
+            let process = Process::pin(pid)?;
+            let path = self.spec.run.join("bundle/config.json");
+            let file = metadata_file(&path)?;
+            // Syd annotates config.json during create. Remove write access
+            // before checking the applied bytes and pinning their digest.
+            fchown(&file, Some(Uid::ROOT), Some(Gid::ROOT))?;
+            fchmod(&file, Mode::RUSR)?;
+            let raw = bounded(&file, CONFIG_LIMIT)?;
+            checks::applied(&raw, &self.expected)?;
+            self.writer = Some(Writer {
+                process,
+                namespaces: namespaces(pid, running.supervisor.pid)?,
+                config: hash_bytes(&raw),
+            });
+            self.live(devices)
+        }
+
+        pub fn pid(&self) -> u32 {
+            self.writer.as_ref().map_or(0, |w| w.process.pid)
+        }
+        pub fn network(&self) -> u64 {
+            self.running.as_ref().map_or(0, |r| r.network)
+        }
+        pub fn cgroup(&self) -> &str {
+            &self.group
+        }
+
+        pub fn live(&mut self, devices: &PrivateDevices) -> Result<()> {
+            ensure!(
+                !self.closed && self.client.try_wait()?.is_none(),
+                "supervisor unavailable"
+            );
+            let writer = self.writer.as_ref().context("unauthenticated Guest")?;
+            let active = self.running.as_ref().context("missing supervisor")?;
+            let bundle = self.spec.run.join("bundle");
+            let init = active.init.pid;
+            ensure!(
+                read_pid(&bundle.join("init.pid"))? == init,
+                "Syd init changed"
+            );
+            active.supervisor.executable(self.spec.pins.supervisor)?;
+            member(
+                active.supervisor.pid,
+                &self.spec,
+                &format!("/system.slice/{}.service/supervisor", self.spec.unit),
+            )?;
+            active.init.running()?;
+            if self.pid() != init {
+                active
+                    .init
+                    .executable_for(self.spec.pins.syd, Some(self.spec.uid))
+                    .context("verify sealed sandbox init")?;
+            }
+            let mut ancestor = self.pid();
+            for _ in 0..64 {
+                let parent = member(ancestor, &self.spec, &self.group)?;
+                if ancestor == init {
+                    break;
+                }
+                ensure!(
+                    parent > 1 && parent != ancestor,
+                    "Guest does not descend from container init"
+                );
+                ancestor = parent;
+            }
+            ensure!(ancestor == init, "invalid Guest ancestry");
+            writer
+                .process
+                .executable(self.spec.pins.entry)
+                .context("verify live Guest executable")?;
+            checks::isolated(&fs::read_to_string(proc_path(self.pid(), "status"))?)?;
+            ensure!(
+                writer.namespaces == namespaces(self.pid(), active.supervisor.pid)?,
+                "Guest namespace identity changed"
+            );
+            devices.check_process(self.pid(), &self.group, active.network)?;
+            self.spec.validate_directories()?;
+            let config = metadata_file(&bundle.join("config.json"))?;
+            ensure!(
+                config.metadata()?.uid() == 0
+                    && config.metadata()?.mode() & 0o7777 == 0o400
+                    && hash_bytes(&bounded(&config, CONFIG_LIMIT)?) == writer.config,
+                "applied OCI config changed"
+            );
+            for path in [
+                self.spec.run.join("policy/syd/oci/default.syd-3"),
+                bundle.join("config/syd/oci/default.syd-3"),
+            ] {
+                ensure!(
+                    hash_bytes(&read(&path, POLICY_LIMIT)?) == self.spec.pins.policy,
+                    "applied Syd policy changed"
+                );
+            }
+            active.init.running()?;
+            active.supervisor.running()?;
+            writer.process.running()
+        }
+
+        fn wait(&mut self, seconds: u64) -> Result<Option<ExitStatus>> {
+            let limit = Instant::now() + Duration::from_secs(seconds);
+            while Instant::now() < limit {
+                if let Some(status) = self.client.try_wait()? {
+                    return Ok(Some(status));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Ok(self.client.try_wait()?)
+        }
+
+        fn stop_owned(&self) -> Result<()> {
+            // Never stop another launch that reused a collected unit name.
+            let unit = format!("{}.service", self.spec.unit);
+            let out = command("/usr/bin/timeout")
+                .args([
+                    "5",
+                    "/usr/bin/systemctl",
+                    "show",
+                    "--value",
+                    "--property=Description",
+                    &unit,
+                ])
+                .output()?;
+            ensure!(
+                out.status.success() && out.stdout == format!("{}\n", self.marker).as_bytes(),
+                "unverified supervisor unit"
+            );
+            let stop = command("/usr/bin/timeout")
+                .args(["18", "/usr/bin/systemctl", "stop", &unit])
+                .status()?;
+            ensure!(stop.success(), "failed to stop supervisor unit");
+            Ok(())
+        }
+
+        fn finish(&mut self, grace: bool) -> Result<()> {
+            let early = if grace { self.wait(10)? } else { None };
+            // EOF transfers teardown to the OS subreaper, including orphaned
+            // Guest processes. The systemd unit is the last-resort fence.
+            drop(self.client.stdin.take());
+            let status = match early {
+                Some(status) => status,
+                None => match self.wait(18)? {
+                    Some(status) => status,
+                    None => {
+                        let result = self.stop_owned();
+                        if self.wait(3)?.is_none() {
+                            let _ = self.client.kill();
+                            let _ = self.client.wait();
+                        }
+                        result?;
+                        bail!("supervisor cleanup timed out");
+                    }
+                },
+            };
+            ensure!(status.success(), "supervisor exit was unsuccessful");
+            let active = self.running.as_ref().context("missing supervisor state")?;
+            ensure!(
+                active.supervisor.exited()? && active.init.exited()?,
+                "sandbox process still alive"
+            );
+            if let Some(w) = &self.writer {
+                ensure!(w.process.exited()?, "Guest still alive");
+            }
+            let group = format!("/system.slice/{}.service", self.spec.unit);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match fs::read_to_string(cgroup_file(&group, "cgroup.events")) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => break,
+                    Ok(s) if s.lines().any(|l| l == "populated 0") => break,
+                    Ok(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                    _ => bail!("cannot confirm drained supervisor cgroup"),
+                }
+            }
+            let bundle = self.spec.run.join("bundle");
+            ensure!(
+                read(&bundle.join("stopped"), 1)?.is_empty(),
+                "invalid supervisor stopped marker"
+            );
+            let raw = read(&bundle.join("init-exit"), 2048)?;
+            checks::stopped(&raw)?;
+            let events = read(&self.spec.run.join("supervisor.events"), 4096)?;
+            let first = events
+                .split(|c| *c == b'\n')
+                .next()
+                .context("no supervisor events")?;
+            ensure!(
+                signed_json::parse(first)? == json!({"event":"running","pid":active.init.pid}),
+                "invalid running event"
+            );
+            let rest = &events[first.len()..];
+            ensure!(
+                signed_json::parse(rest)?
+                    == json!({"event":"exited","code":0,"signal":null,"oom_killed":false}),
+                "missing verified supervisor exit"
+            );
+            Ok(())
+        }
+
+        /// Call after revoking the Guest session and requesting a clean exit.
+        pub fn shutdown(&mut self) -> Result<()> {
+            ensure!(!self.closed, "sandbox already closed");
+            self.closed = true;
+            self.finish(true)
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            if !self.closed {
+                let _ = self.finish(false);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checks::*;
+    use serde_json::json;
+
+    #[test]
+    fn confine_unit_to_one_guest_cgroup() {
+        assert_eq!(
+            cgroup("nahwa-q4-123").unwrap(),
+            "/system.slice/nahwa-q4-123.service/guest"
+        );
+        for s in [
+            "systemd",
+            "nahwa-",
+            "nahwa-../../init",
+            "nahwa-a.service",
+            "nahwa-%i",
+            "nahwa-\\x00",
+            "nahwa-$$",
+            "nahwa-x@a",
+        ] {
+            assert!(cgroup(s).is_err());
+        }
+    }
+
+    #[test]
+    fn only_exact_syd_annotation_is_added() {
+        let cg = cgroup("nahwa-test").unwrap();
+        let entry = "/app/service";
+        let runtime = "/opt/engine";
+        let policy = crate::bundle::policy(entry, runtime).unwrap();
+        let config = json!({"root":{"readonly":true},"process":{"args":[entry],"env":crate::bundle::environment(runtime).unwrap()},"linux":{"cgroupsPath":cg}});
+        let allowed = expected(&config, &cg, &policy, entry, runtime).unwrap();
+        applied(&serde_json::to_vec(&allowed).unwrap(), &allowed).unwrap();
+        assert!(expected(&allowed, &cg, &policy, entry, runtime).is_err());
+        assert!(expected(&config, &cg, "lock:off\n", entry, runtime).is_err());
+        assert!(expected(&config, "/other", &policy, entry, runtime).is_err());
+        let alternate = crate::bundle::policy("/app/other", runtime).unwrap();
+        assert!(expected(&config, &cg, &alternate, entry, runtime).is_err());
+        assert!(expected(&config, &cg, &policy, "/app/other", runtime).is_err());
+        assert!(
+            expected(
+                &config,
+                &cg,
+                &policy.replace("/app/service", "/app/*"),
+                entry,
+                runtime
+            )
+            .is_err()
+        );
+        assert!(expected(&config, &cg, &policy, entry, "/opt/different").is_err());
+        let mut injected = config.clone();
+        injected["process"]["env"] = json!(["LD_LIBRARY_PATH=/tmp"]);
+        assert!(expected(&injected, &cg, &policy, entry, runtime).is_err());
+        for injected in [
+            "LD_PRELOAD=/tmp/payload.so",
+            "LD_LIBRARY_PATH=relative:/run/driver",
+            "LD_LIBRARY_PATH=/usr/lib:/run/driver",
+        ] {
+            let mut extra = config.clone();
+            extra["process"]["env"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(injected));
+            assert!(expected(&extra, &cg, &policy, entry, runtime).is_err());
+        }
+        let mut changed = allowed.clone();
+        changed["annotations"]["org.exherbo.syd.config"] = json!("lock:on");
+        assert!(applied(&serde_json::to_vec(&changed).unwrap(), &allowed).is_err());
+        changed = allowed.clone();
+        changed["linux"]["devices"] = json!([]);
+        assert!(applied(&serde_json::to_vec(&changed).unwrap(), &allowed).is_err());
+        assert!(applied(br#"{"x":0,"x":1}"#, &json!({"x":1})).is_err());
+    }
+
+    #[test]
+    fn only_loopback_and_no_other_link() {
+        let lo = br#"[{"ifname":"lo","flags":["LOOPBACK","UP"]}]"#;
+        let down = br#"[{"ifname":"lo","flags":["LOOPBACK"]}]"#;
+        loopback(lo, true).unwrap();
+        loopback(down, false).unwrap();
+        assert!(loopback(down, true).is_err());
+        for raw in [
+            r#"[]"#,
+            r#"[{"ifname":"eth0","flags":["LOOPBACK","UP"]}]"#,
+            r#"[{"ifname":"lo","flags":["LOOPBACK","UP"]},{"ifname":"eth0"}]"#,
+            r#"[{"ifname":"lo","flags":["UP"]}]"#,
+            r#"[{"ifname":"eth0","ifname":"lo","flags":["LOOPBACK","UP"]}]"#,
+        ] {
+            assert!(loopback(raw.as_bytes(), false).is_err());
+        }
+    }
+
+    #[test]
+    fn require_all_process_credentials_and_unique_parent() {
+        let status = "Uid:\t995 995 995 995\nGid:\t970 970 970 970\nPPid:\t777\n";
+        assert_eq!(process(status, 995, 970).unwrap(), 777);
+        assert!(process(&status.replace("995 995", "995 0"), 995, 970).is_err());
+        assert!(process(status, 995, 971).is_err());
+        assert!(process(&format!("{status}PPid: 1\n"), 995, 970).is_err());
+    }
+
+    #[test]
+    fn guest_privileges_require_seccomp_and_empty_capabilities() {
+        let status = "NoNewPrivs:\t1\nSeccomp:\t2\nCapEff:\t0000000000000000\n";
+        isolated(status).unwrap();
+        assert!(isolated(&status.replace("0000", "0001")).is_err());
+        assert!(isolated(&status.replace("Seccomp:\t2", "Seccomp:\t0")).is_err());
+        assert!(isolated(&format!("{status}NoNewPrivs:\t1\n")).is_err());
+    }
+
+    #[test]
+    fn a_stop_marker_cannot_hide_a_failed_exit() {
+        stopped(br#"{"signal":null,"code":0,"oom_killed":false}"#).unwrap();
+        for raw in [
+            r#"{"signal":null,"code":0,"oom_killed":true}"#,
+            r#"{"signal":9,"code":null,"oom_killed":false}"#,
+            r#"{"signal":null,"code":1,"oom_killed":false}"#,
+            r#"{"signal":null,"code":0,"code":0,"oom_killed":false}"#,
+        ] {
+            assert!(stopped(raw.as_bytes()).is_err());
+        }
+    }
+}

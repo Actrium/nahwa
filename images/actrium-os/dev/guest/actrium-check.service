@@ -1,0 +1,15 @@
+[Unit]
+Description=Check Actrium OS boot and runtime prerequisites
+After=systemd-modules-load.service systemd-udev-trigger.service sys-kernel-config.mount
+Wants=sys-kernel-config.mount
+Before=asp-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/actrium-check
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

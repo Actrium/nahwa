@@ -1,0 +1,17 @@
+[package]
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+name = "nahwa-integrity"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,248 @@
+"""Synthetic source inventory and rejection cases. No network or real build records."""
+import io
+import json
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+from pathlib import Path
+
+import rust_sources as rs
+
+
+def archive(items):
+    out = io.BytesIO()
+    with tarfile.open(mode="w:gz", fileobj=out) as tar:
+        for name, raw in items:
+            info = tarfile.TarInfo(name)
+            if raw is None:
+                info.type = tarfile.SYMTYPE
+                info.linkname = "outside"
+                tar.addfile(info)
+            else:
+                info.size = len(raw)
+                tar.addfile(info, io.BytesIO(raw))
+    return out.getvalue()
+
+
+class SourceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.package = "example-0.1.0"
+        self.files = [
+            (self.package + "/Cargo.toml", b'[package]\nname="example"\nversion="0.1.0"\nlicense="MIT"\n'),
+            (self.package + "/LICENSE", b"license text"),
+            (self.package + "/docs/NOTICE.md", b"notice"),
+            (self.package + "/src/lib.rs", b"pub fn example() {}"),
+        ]
+        self.data = archive(self.files)
+        self.blob = self.root / (self.package + ".crate")
+        self.blob.write_bytes(self.data)
+        self.lock = f'''version=4
+[[package]]
+name="example"
+version="0.1.0"
+source="{rs.REGISTRY}"
+checksum="{rs.sha(self.data)}"
+[[package]]
+name="tool"
+version="1.0.0"
+'''.encode()
+        self.artifacts = [
+            dict(reason="compiler-artifact", package_id=f"{rs.REGISTRY}#example@0.1.0",
+                 target=dict(kind=["lib"], name="example"), features=["default"]),
+            dict(reason="compiler-artifact", package_id="path+file:///builder/tool#1.0.0",
+                 target=dict(kind=["bin"], name="tool"), features=["release"],
+                 executable="/builder/target/release/tool"),
+            dict(reason="build-finished", success=True),
+        ]
+
+    def trace(self, rows):
+        trace = self.root / "build.jsonl"
+        trace.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return rs.active(trace, rs.locked(self.lock), {"tool": "tool"})
+
+    def test_selected_packages_only_and_no_local_paths(self):
+        result = self.trace(self.artifacts)
+        self.assertEqual(set(result), {"example-0.1.0", "tool-1.0.0"})
+        self.assertNotIn("/builder", json.dumps(result))
+        self.assertIn("default", result[self.package])
+
+    def test_incomplete_and_unrecognized_graphs(self):
+        first, tool, done = self.artifacts
+        for rows in [
+            [first, tool], [first, done], [tool, done], [first, tool, done, done],
+            [first, tool, dict(done, success=False)],
+            [dict(first, package_id="git+https://example.org/a#example@0.1.0"), tool, done],
+            [dict(first, package_id="path+file:///builder/example#0.1.0"), tool, done],
+            [dict(first, package_id=rs.REGISTRY + "#example@0.1.1"), tool, done],
+            [first, dict(tool, executable=None), done],
+        ]:
+            with self.subTest(count=len(rows)), self.assertRaises(ValueError):
+                self.trace(rows)
+
+    def test_reject_non_registry_sources_and_missing_or_conflicting_checksums(self):
+        for raw in [
+            self.lock.replace(rs.REGISTRY.encode(), b"registry+https://other.example"),
+            self.lock.replace(b"checksum=", b"missing="),
+            self.lock + self.lock[self.lock.index(b"[[package]]"):],
+        ]:
+            with self.assertRaises(ValueError):
+                rs.locked(raw)
+
+    def test_crate_identity_notices_and_immutable_payload(self):
+        output = self.root / "out"
+        output.mkdir()
+        meta = rs.package(self.root, self.package, rs.sha(self.data), output)
+        self.assertEqual(meta["license"], "MIT")
+        self.assertEqual(len(meta["notices"]), 2)
+        self.assertEqual((output / "registry" / self.blob.name).read_bytes(), self.data)
+        self.assertEqual((output / "notices" / self.package / "docs/NOTICE.md").read_bytes(),
+                         b"notice")
+        for raw in [
+            self.data + b"changed",
+            archive(self.files + [("outside/LICENSE", b"extra")]),
+            archive(self.files + [(self.package + "/../key", b"x")]),
+            archive(self.files + [(self.package + "/src/link", None)]),
+            archive(self.files + [self.files[1]]),
+            archive([(self.files[0][0], self.files[0][1].replace(b"example", b"different"))]),
+        ]:
+            with self.subTest(length=len(raw)), self.assertRaises(ValueError):
+                self.blob.write_bytes(raw)
+                pin = rs.sha(self.data) if raw.startswith(self.data) else rs.sha(raw)
+                rs.package(self.root, self.package, pin, None)
+
+    def test_missing_notices_and_link_substitution(self):
+        raw = archive(self.files[:1])
+        self.blob.write_bytes(raw)
+        self.assertEqual(rs.package(self.root, self.package, rs.sha(raw), None)["notices"], {})
+        self.blob.rename(self.root / "real")
+        self.blob.symlink_to("real")
+        with self.assertRaises(ValueError):
+            rs.package(self.root, self.package, rs.sha(raw), None)
+
+    def test_dsc_requires_every_exact_source_part(self):
+        files = {"libseccomp_2.6.0.orig.tar.gz": b"upstream",
+                 "libseccomp_2.6.0-1.debian.tar.xz": b"packaging"}
+        dsc = "Format: 3.0 (quilt)\nSource: libseccomp\nVersion: 2.6.0-1\nChecksums-Sha256:\n"
+        for name, data in files.items():
+            dsc += f" {rs.sha(data)} {len(data)} {name}\n"
+        self.assertEqual(rs.source_parts(dsc.encode(), "2.6.0-1", files), set(files))
+        for invalid in [dsc.replace("2.6.0-1", "2.6.0-2"), dsc.replace("libseccomp_", "../"),
+                        dsc.replace(" 8 ", " 2 "), dsc.replace(rs.sha(b"upstream"), "a" * 64),
+                        dsc.replace("Checksums-Sha256:", "Files:")]:
+            with self.assertRaises(ValueError):
+                rs.source_parts(invalid.encode(), "2.6.0-1", files)
+
+
+    def test_requires_pinned_tar_commit_and_complete_project(self):
+        revision = "a" * 40
+        summary = {"actrium": revision, "locks": {"actrium": rs.sha(self.lock)}}
+        def public_source(commit):
+            out = io.BytesIO()
+            with tarfile.open(mode="w:gz", fileobj=out, format=tarfile.PAX_FORMAT,
+                              pax_headers={"comment": commit}) as tar:
+                for p in ("Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md",
+                          "crates/actr-hyper/src/bin/actr_oci_supervisor.rs",
+                          "crates/asp-agent/src/lib.rs"):
+                    data = self.lock if p == "Cargo.lock" else b"example"
+                    info = tarfile.TarInfo("actrium/" + p)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            return out.getvalue()
+        source = public_source(revision)
+        self.assertIn("LICENSE", rs.project_source(source, "actrium", summary))
+        for invalid in [public_source("b" * 40), archive([("actrium/LICENSE", b"some")])]:
+            with self.assertRaises(ValueError):
+                rs.project_source(invalid, "actrium", summary)
+        summary["locks"]["actrium"] = "b" * 64
+        with self.assertRaises(ValueError):
+            rs.project_source(source, "actrium", summary)
+
+    def test_patched_sandbox_is_explicit_and_other_changes_fail(self):
+        names = {binary for bins in rs.BINS.values() for binary in bins} | {"libseccomp.so.2"}
+        digest = "1" * 64
+        item = {"source_pins": {n: digest for n in names}, "runtime": digest,
+                "os": {key: digest for key in ("opt/actr/bin/actr-oci-supervisor",
+                       "usr/local/bin/nahwa-asp-agent", "usr/local/libexec/jit-guard",
+                       "usr/local/libexec/nahwa-collector", "opt/actr/lib/libseccomp.so.2",
+                       "opt/actr/bin/syd-oci")}}
+        item["os"]["opt/actr/bin/syd-oci"] = "2" * 64
+        self.assertEqual(rs.verify_inputs(rs.canonical(item))["installed"]["syd-oci"], "2" * 64)
+        item["os"]["opt/actr/lib/libseccomp.so.2"] = "2" * 64
+        with self.assertRaises(ValueError):
+            rs.verify_inputs(rs.canonical(item))
+        del item["source_pins"]["jit-guard"]
+        with self.assertRaises(ValueError):
+            rs.verify_inputs(rs.canonical(item))
+
+    def test_all_image_jobs_select_only_pinned_registry_members(self):
+        (self.root / "images/actrium-os").mkdir(parents=True)
+        (self.root / "images/actrium-os/runtime.toml").write_text(
+            'actrium_revision="' + "a"*40 + '"\ndstack_revision="' + "b"*40
+            + '"\ntarget="x86_64-unknown-linux-gnu"\n[sandbox]\nsyd_version="1.0.0"\n')
+        lock = self.lock
+        for binaries in rs.BINS.values():
+            for name in sorted(set(binaries.values())):
+                lock += f'\n[[package]]\nname="{name}"\nversion="1.0.0"\n'.encode()
+        (self.root / "Cargo.lock").write_bytes(lock)
+        (self.root / "crates/nahwa-collector").mkdir(parents=True)
+        (self.root / "crates/nahwa-collector/Cargo.lock").write_bytes(lock)
+        for role, binaries in rs.BINS.items():
+            rows = [self.artifacts[0]]
+            for name, pkg in binaries.items():
+                rows.append(dict(reason="compiler-artifact", package_id=f"path+file:///pkg#{pkg}@1.0.0",
+                                 target=dict(kind=["bin"], name=name), executable="fixture",
+                                 features=["oci", "log", "launcher", "runtime", "oci-engine"]))
+            rows.append(self.artifacts[-1])
+            (self.root / (role+".jsonl")).write_text("".join(json.dumps(r)+"\n" for r in rows))
+        syd = archive([
+            ("syd-1.0.0/Cargo.toml", b'[package]\nname="syd"\nversion="1.0.0"\nlicense="GPL-3.0-only"\n'),
+            ("syd-1.0.0/Cargo.lock", lock),
+            ("syd-1.0.0/COPYING", b"license"),
+        ])
+        (self.root / "syd-1.0.0.crate").write_bytes(syd)
+        (self.root / "unselected.crate").write_bytes(b"unused")
+        args = SimpleNamespace(nahwa=self.root, actrium=self.root, cache=self.root, records=self.root,
+                               syd_sha256=rs.sha(syd), syd_deps=None)
+        output = self.root / "inventory"
+        report = rs.inventory(args, output)
+        self.assertEqual(set(report["builds"]), set(rs.BINS))
+        self.assertFalse(report["redistribution_approved"])
+        self.assertEqual(report["needs_notices"], [])
+        self.assertEqual(len(list((output/"registry").iterdir())), 2)
+        runtime = self.root / "runtime.jsonl"
+        runtime.write_text(runtime.read_text().replace('"runtime"', '"operator"'))
+        with self.assertRaises(ValueError):
+            rs.inventory(args)
+
+    def test_atomic_staging_and_no_overwrite(self):
+        approval = self.root / "approval.toml"
+        inputs = self.root / "inputs.json"
+        inputs.write_bytes(b"{}")
+        approval.write_text('inputs_sha256="' + rs.sha(b"{}") + '"\n')
+        args = SimpleNamespace(syd_deps=None, output=self.root / "review", materials=self.root,
+                               approval_sha256=rs.sha(approval.read_bytes()), inputs=inputs)
+        with patch.object(rs, "inventory", return_value={}), patch.object(rs, "verify_inputs", return_value={}):
+            with patch.object(rs, "supplement", side_effect=ValueError("missing")):
+                with self.assertRaises(ValueError):
+                    rs.prepare(args)
+                self.assertFalse(args.output.exists())
+            with patch.object(rs, "supplement"):
+                rs.prepare(args)
+            self.assertTrue((args.output / "PRIVATE-REVIEW-ONLY").is_file())
+            with self.assertRaises(ValueError):
+                rs.prepare(args)
+
+    def test_reject_path_or_secret_in_recipe(self):
+        for value in [b"token=synthetic", b"/home/operator", b"password: synthetic",
+                      b"https://user@demo.example/path", b"data\0"]:
+            with self.assertRaises(ValueError):
+                rs.checked_text(value)
+        rs.checked_text(b"cargo build --release --locked")
+
+if __name__ == "__main__":
+    unittest.main()

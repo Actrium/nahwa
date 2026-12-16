@@ -1,0 +1,15 @@
+[Unit]
+Description=Probe the assigned H20 on a TDX guest
+Requires=actrium-check.service
+After=actrium-check.service
+ConditionPathExists=/dev/tdx_guest
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/actrium-h20
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

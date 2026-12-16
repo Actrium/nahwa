@@ -1,0 +1,139 @@
+# Production target. dev/ builds an explicit public-only UEFI test variant.
+# check-mkosi.py validates the two unextended userspace seeds.
+format = "nahwa.actrium-os.runtime/2"
+name = "Actrium OS"
+os_version = "0.1.0-rc.1"
+id = "actrium-os"
+target = "x86_64-unknown-linux-gnu"
+workload_profile = "actr.container/1"
+host_profile = "actr.oci-host/1"
+ipc = "actr.oci-ipc/1"
+actrium_revision = "1303a9fea098389eca70a85eb61d465444781f85"
+dstack_revision = "5c93a28b3ee73f0da5c74686d4d80425afcf78bf"
+
+[build]
+distribution = "ubuntu"
+release = "noble"
+version = "24.04"
+kernel = "6.8.0-151-generic"
+source_date_epoch = 1797349373
+architecture = "x86-64"
+# Pin the signed Noble archive for both trees. Requalify before production.
+snapshot = "20261215T000000Z"
+mkosi_version = "26"
+mkosi_revision = "84af20892b61c8e177e391f997ded8b4cb5514f2"
+
+[profiles]
+# Select one qualified CPU platform in addition to the image profile.
+cpu_platforms = ["tdx", "sev-snp"]
+oci = ["base", "launcher", "sandbox", "asp", "nahwa"]
+oci_h20 = ["base", "launcher", "sandbox", "asp", "nahwa", "nvidia"]
+
+[base]
+init = "systemd"
+elf_interpreter = "/lib64/ld-linux-x86-64.so.2"
+unpack_library_dirs = ["/usr/lib", "/usr/lib64"]
+# Extend this lower bound with the exact release's ELF and runtime-loaded dependencies.
+sonames = ["libc.so.6", "libm.so.6", "libgcc_s.so.1", "libcap.so.2", "libseccomp.so.2"]
+services = ["udev", "network", "dns", "time-sync"]
+runtime_data = ["ca-certificates", "nsswitch", "resolver-config", "timezone-data"]
+cgroup_v2_controllers = ["cpu", "memory", "pids"]
+namespaces = ["user", "mount", "pid", "network", "ipc", "uts"]
+kernel_interfaces = ["seccomp-user-notification", "landlock", "unix-sockets", "procfs", "sysfs", "tmpfs", "dm-verity", "squashfs", "loop", "overlayfs", "fuse"]
+
+[base.mounts]
+# Lock the qualified Noble kernel build, including built-in filesystems.
+kernel_config = ["CONFIG_BLK_DEV_LOOP=y", "CONFIG_FUSE_FS=y", "CONFIG_OVERLAY_FS=m"]
+module = "kernel/fs/overlayfs/overlay.ko.zst"
+commands = [
+  "/usr/bin/systemctl", "/usr/bin/systemd-run", "/usr/bin/nsenter",
+  "/usr/bin/timeout", "/usr/bin/ip", "/usr/bin/mount", "/usr/bin/umount",
+  "/usr/bin/unshare", "/usr/bin/findmnt", "/usr/bin/mktemp",
+  "/usr/bin/bwrap", "/usr/bin/umoci",
+]
+
+# Deployment input mounted outside the immutable OS. Never merge into the seed.
+[runtime_bundle]
+version = "0.1.0-rc.1"
+package = "nahwa-runtime"
+name = "actr"
+default_features = false
+features = ["runtime"]
+mount = "/opt/actr/runtime"
+entry = "bin/actr"
+artifacts = ["runtime.squashfs", "runtime.verity", "manifest.json", "manifest.sig"]
+require_approved_pair = true
+require_fresh_admission = true
+
+[launcher]
+mode = "nahwa-asp-agent workload"
+account = "asp-launcher"
+hyper_account = "asp-service"
+sandbox_account = "asp-sandbox"
+binaries = [
+  { package = "actr-hyper", name = "actr-oci-supervisor", features = ["oci-engine"], path = "/opt/actr/bin/actr-oci-supervisor" },
+  { package = "nahwa-asp-agent", name = "nahwa-asp-agent", features = ["launcher"], path = "/usr/local/bin/nahwa-asp-agent" },
+]
+
+[sandbox]
+syd_oci = "/opt/actr/bin/syd-oci"
+syd_version = "3.60.0"
+syd_default_features = false
+syd_features = ["oci", "log"]
+libseccomp_minimum = "2.6.0"
+syd_libseccomp = "/opt/actr/lib/libseccomp.so.2"
+umoci = "/usr/bin/umoci"
+umoci_baseline = "0.4.7"
+bubblewrap = "/usr/bin/bwrap"
+policy_dir = "/etc/actr"
+required_systemd_settings = ["Delegate=yes", "PrivateTmp=no", "ReadWritePaths=/var/lib/asp-oci"]
+
+[asp]
+backend = "vm"
+accounts = ["asp-agent", "asp-launcher", "asp-service", "asp-sandbox"]
+# Baseline templates only. Protected builds must supply isolated units and users.
+require_isolated_units = true
+source_dir = "crates/asp-agent/deploy/systemd"
+files = [
+  { source = "asp-agent.service", path = "/etc/systemd/system/asp-agent.service", mode = "0644" },
+  { source = "asp-workload@.service", path = "/etc/systemd/system/asp-workload@.service", mode = "0644" },
+  { source = "asp-workload-cleanup@.service", path = "/etc/systemd/system/asp-workload-cleanup@.service", mode = "0644" },
+  { source = "asp-workload-control", path = "/usr/local/libexec/asp-vm-workload-control", mode = "0755" },
+  { source = "asp-workload.sudoers", path = "/etc/sudoers.d/asp-workload", mode = "0440" },
+  { source = "asp.sysusers", path = "/etc/sysusers.d/asp.conf", mode = "0644" },
+]
+helper_executables = [
+  "/bin/sh", "/usr/bin/systemctl", "/usr/bin/sudo", "/usr/sbin/runuser",
+  "/usr/bin/setpriv", "/usr/bin/tr", "/usr/bin/id", "/usr/bin/install",
+  "/usr/bin/rm", "/usr/bin/stat", "/usr/bin/dd", "/usr/bin/sed",
+  "/usr/bin/head", "/usr/bin/env",
+]
+
+[nahwa]
+# The measured launcher invokes the collector. Loran hosts the appraisal library.
+collector = "nahwa-collector"
+access = "launcher-only"
+require_measured_collector = true
+model_visibility = "public"
+attestation_purposes = ["runtime-admission", "serve-session"]
+require_model_manifest = true
+
+[nvidia]
+driver = "580.178.04"
+mode = "single-gpu-cc"
+gpu_count = 1
+exclusive = true
+kernel_modules = ["nvidia", "nvidia_uvm"]
+# These are the seven driver entries mounted alongside nvidia-smi.
+driver_sonames = [
+  "libcuda.so.1", "libnvidia-ml.so.1", "libnvidia-ptxjitcompiler.so.1",
+  "libnvidia-nvvm.so.4", "libnvidia-gpucomp.so.580.178.04",
+  "libnvidia-allocator.so.1", "libnvidia-pkcs11-openssl3.so.580.178.04",
+]
+tools = ["nvidia-ctk", "nvidia-smi", "/usr/bin/nvattest"]
+require_device_binding_for_private_data = true
+
+[boundary]
+workload_owned = ["actr-oci-entry", "cuda-application", "libcudart", "frameworks", "application-libraries", "python-runtime", "jit-toolchain", "model-weights"]
+external_services = ["loran-verifier", "loran-signer"]
+never_embed = ["realm-private-keys", "enrollment-invitations", "model-keys", "user-data", "model-weights"]

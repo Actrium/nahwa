@@ -1,0 +1,104 @@
+#!/bin/busybox sh
+# This is PID 1 in the UKI's initramfs. There is no recovery shell.
+set -efu
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+phase=initialization
+fail() {
+    echo "ACTRIUM_BOOT_REJECTED $phase"
+    while :; do sleep 3600; done
+}
+trap fail EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs -o mode=0755,nosuid,nodev,size=256M tmpfs /run
+
+phase=parameters
+. /parameters
+: "${root_hash:?}" "${root_size:?}" "${root_salt:?}"
+: "${runtime_hash:?}" "${runtime_size:?}" "${runtime_salt:?}" "${manifest_sha:?}"
+# Check unique, canonical parameters against the values inside the UKI.
+for name in rootfs_hash rootfs_size runtime_hash runtime_size; do
+    case "$name" in
+        rootfs_hash) expected=$root_hash ;;
+        rootfs_size) expected=$root_size ;;
+        runtime_hash) expected=$runtime_hash ;;
+        runtime_size) expected=$runtime_size ;;
+    esac
+    count=0
+    for word in $(cat /proc/cmdline); do
+        case "$word" in
+            "actrium.$name="*)
+                [ "$word" = "actrium.$name=$expected" ] || fail
+                count=$((count+1))
+                ;;
+        esac
+    done
+    [ "$count" -eq 1 ] || fail
+done
+phase=modules
+while read -r module; do insmod "$module"; done </modules.list
+
+phase=partitions
+# Discover GPT names using the kernel. Never touch a filesystem on any other disk.
+find_partition() {
+    found=
+    for meta in /sys/class/block/*/uevent; do
+        grep -qx "PARTNAME=$1" "$meta" || continue
+        [ -z "$found" ] || return 1
+        found=$(sed -n 's/^DEVNAME=//p' "$meta")
+    done
+    [ -n "$found" ] && [ -b "/dev/$found" ] && echo "/dev/$found"
+}
+set +f
+tries=0
+while :; do
+    if root=$(find_partition actrium-rootfs) &&
+       runtime=$(find_partition actrium-runtime) &&
+       tree=$(find_partition actrium-rt-hash); then break; fi
+    tries=$((tries+1))
+    [ "$tries" -lt 30 ] || fail
+    sleep 1
+done
+parent() { dirname "$(readlink -f "/sys/class/block/${1##*/}")"; }
+[ "$(parent "$root")" = "$(parent "$runtime")" ] || fail
+[ "$(parent "$root")" = "$(parent "$tree")" ] || fail
+check_size() {
+    [ "$2" -gt 0 ] && [ $(( $2 % 4096 )) -eq 0 ] || fail
+    sectors=$(cat "/sys/class/block/${1##*/}/size")
+    [ $((sectors * 512)) -ge "$2" ] || fail
+}
+check_size "$root" "$root_size"
+check_size "$runtime" "$runtime_size"
+open_volume() {
+    veritysetup open "$1" "$2" "$3" "$4" --no-superblock --format=1 --hash=sha256 \
+        --data-block-size=4096 --hash-block-size=4096 --data-blocks=$(( $5 / 4096 )) \
+        --hash-offset="$6" --salt="$7" --panic-on-corruption
+}
+phase="root-integrity"
+open_volume "$root" actrium-root "$root" "$root_hash" "$root_size" "$root_size" "$root_salt"
+mount -t squashfs -o ro /dev/mapper/actrium-root /newroot
+phase="empty-data-mountpoint"
+[ -d /newroot/data ] && [ ! -L /newroot/data ] || fail
+[ "$(stat -c '%u:%g:%a' /newroot/data)" = 0:0:711 ] || fail
+entries=$(ls -A /newroot/data)
+[ -z "$entries" ] || fail
+phase="runtime-integrity"
+open_volume "$runtime" actrium-runtime "$tree" "$runtime_hash" "$runtime_size" 0 "$runtime_salt"
+mount -t squashfs -o ro,nosuid,nodev /dev/mapper/actrium-runtime /newroot/opt/actr/runtime
+phase="runtime-signature"
+mkdir /run/actrium
+cp /manifest.json /manifest.sig /run/actrium/
+mount -o move /dev /newroot/dev
+mount -o move /sys /newroot/sys
+mount -o move /proc /newroot/proc
+mount -o move /run /newroot/run
+chroot /newroot /usr/bin/openssl pkeyutl -verify -pubin -inkey /etc/actrium/runtime.pub \
+    -rawin -in /run/actrium/manifest.json -sigfile /run/actrium/manifest.sig
+# The release assembler authenticates these exact manifest bytes and both verity roots.
+[ "$(sha256sum /newroot/run/actrium/manifest.json | cut -d' ' -f1)" = "$manifest_sha" ] || fail
+phase="switch-root"
+echo "ACTRIUM_VERITY_OK"
+exec switch_root /newroot /sbin/init

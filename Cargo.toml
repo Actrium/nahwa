@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/nahwa-operator",
+    "bins/nahwa-asp-agent",
+    "bins/nahwa-loran",
+    "bins/actr",
+    "crates/nahwa-appraiser",
+    "crates/nahwa-attestation",
+    "crates/nahwa-evidence",
+    "crates/nahwa-gpu",
+    "crates/nahwa-integrity",
+    "crates/nahwa-launcher",
+]
+# Keep Cargo from resolving dstack members against the enclosing workspace.
+exclude = ["crates/nahwa-collector", ".local/actrium"]
+
+[workspace.package]
+authors = ["Actr Contributors"]
+license = "Apache-2.0"
+repository = "https://github.com/Actrium/nahwa"
+edition = "2024"
+rust-version = "1.95"
+
+[workspace.dependencies]
+actr-config = { version = "=0.13.0", path = ".local/actrium/crates/actr-config" }
+actr-hyper = { version = "=0.13.0", path = ".local/actrium/crates/actr-hyper" }
+actr-framework = { version = "=0.13.0", path = ".local/actrium/crates/actr-framework" }
+actr-service-compat = { version = "=0.13.0", path = ".local/actrium/crates/actr-service-compat" }
+actr-protocol = { version = "=0.13.0", path = ".local/actrium/crates/actr-protocol" }
+actr-pack = { version = "=0.13.0", path = ".local/actrium/crates/actr-pack" }
+asp-protocol = { version = "=0.13.0", path = ".local/actrium/crates/asp-protocol" }
+asp-agent = { version = "=0.13.0", path = ".local/actrium/crates/asp-agent" }
+loran-asp = { version = "=0.13.0", path = ".local/actrium/crates/loran-asp" }
+loran-server = { version = "=0.13.0", path = ".local/actrium/crates/loran-server", default-features = false, features = ["compute-verifier"] }
+loran-issuer = { version = "=0.13.0", path = ".local/actrium/crates/loran-issuer" }
+loran-signer = { version = "=0.13.0", path = ".local/actrium/crates/loran-signer" }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite"] }
+axum = "0.8"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4", "serde"] }
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "3"
+libc = "0.2"
+rustix = { version = "1.1", features = ["fs", "process"] }
+tempfile = "3"
+anyhow = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "io-util"] }
+
+[profile.dev]
+debug = 0

@@ -1,0 +1,511 @@
+"""Stage the trusted, public-only development inputs in a fresh Ubuntu 24.04 tree."""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tomllib
+from pathlib import Path
+
+import prerelease as preview
+
+HERE = Path(__file__).resolve().parent
+SPEC = tomllib.loads((HERE.parent / "runtime.toml").read_text())
+BUILD = SPEC["build"]
+KERNEL = BUILD["kernel"]
+DRIVER = SPEC["nvidia"]["driver"]
+EPOCH = BUILD["source_date_epoch"]
+BASE = {
+    key: BUILD[key]
+    for key in ("distribution", "release", "version", "architecture", "kernel")
+}
+OS_RELEASE = (
+    'NAME="Actrium OS"\nPRETTY_NAME="Actrium OS (Ubuntu 24.04 LTS, H20 development)"\n'
+    "ID=actrium-os\nID_LIKE=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\n"
+    "UBUNTU_CODENAME=noble\nIMAGE_ID=actrium-os\nVARIANT_ID=oci_h20_dev\n"
+)
+SYD_SECCOMP = SPEC["sandbox"]["syd_libseccomp"]
+LIB = "usr/lib/x86_64-linux-gnu"
+LOADER = SPEC["base"]["elf_interpreter"]
+MOUNTS = SPEC["base"]["mounts"]
+MODULES = f"usr/lib/modules/{KERNEL}"
+MOUNT_INPUTS = (f"{MODULES}/config", f"{MODULES}/{MOUNTS['module']}")
+COMMANDS = tuple(path.removeprefix("/") for path in MOUNTS["commands"])
+DRIVER_NAMES = tuple(SPEC["nvidia"]["driver_sonames"])
+DRIVER_MOUNTS = ("usr/bin/nvidia-smi", *(f"{LIB}/{name}" for name in DRIVER_NAMES))
+EARLY = "virtio_pci virtio_blk virtio_scsi sd_mod nvme dm_verity squashfs virtio_rng"
+LATE = (
+    "evdev autofs4 binfmt_misc virtio_net virtio_balloon button efivarfs configfs tdx_guest tsm "
+    "vmw_vsock_virtio_transport drm ecdh_generic ecdsa_generic sha384 sha512_generic "
+    "aesni_intel gcm cmac ext4 vfat nls_cp437 nls_iso8859_1 nls_utf8 loop overlay"
+)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def output(*args):
+    return run(*args, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def save(path, text, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    require(not path.is_symlink(), f"unexpected link at {path}")
+    path.write_text(text)
+    path.chmod(mode)
+
+
+def document(path, obj):
+    save(path, json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n")
+
+
+def install(src, dst, mode=0o644):
+    require(src.is_file() and src.stat().st_size, f"missing input {src}")
+    require(not os.path.lexists(dst), f"component collision at {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dst)
+    dst.chmod(mode)
+
+
+def loader_files(root, binary):
+    """Ask the target loader, in its own root. Never use the builder's ldd."""
+    result = output("chroot", root, LOADER, "--list", binary)
+    require("not found" not in result, f"missing ELF dependency of {binary}")
+    return set(re.findall(r"(?:=> |^\s*)(/[^ ]+) \(", result, flags=re.MULTILINE))
+
+
+def module_paths(tools, names):
+    seen = set()
+    for name in names.split():
+        result = output(
+            "modprobe",
+            "-C",
+            "/dev/null",
+            "-d",
+            tools,
+            "-S",
+            KERNEL,
+            "--show-depends",
+            name,
+        )
+        for line in result.splitlines():
+            if line.startswith("builtin "):
+                continue
+            op, raw, *_ = line.split()
+            path = Path(raw)
+            require(
+                op == "insmod" and path.is_relative_to(tools / "lib/modules" / KERNEL),
+                f"unexpected dependency {line}",
+            )
+            if path not in seen:
+                seen.add(path)
+                yield path
+
+
+def check_mount_config(config):
+    for flag in MOUNTS["kernel_config"]:
+        require(flag in config, f"unexpected mount configuration, expected {flag}")
+
+
+def kernel(tree, tools, drivers, keys):
+    config = (tools / f"boot/config-{KERNEL}").read_text().splitlines()
+    check_mount_config(config)
+    for key in (
+        "INTEL_TDX_GUEST",
+        "TDX_GUEST_DRIVER",
+        "TSM_REPORTS",
+        "EFI_STUB",
+        "SECURITY_LANDLOCK",
+        "SECCOMP_FILTER",
+        "USER_NS",
+        "CGROUPS",
+        "CGROUP_PIDS",
+        "MEMCG",
+        "DM_VERITY",
+        "SQUASHFS",
+        "SQUASHFS_ZSTD",
+        "BLK_DEV_NVME",
+    ):
+        require(
+            any(f"CONFIG_{key}={v}" in config for v in "ym"), f"missing CONFIG_{key}"
+        )
+    dest = tree / "usr/lib/modules" / KERNEL
+    for name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
+        install(tools / "lib/modules" / KERNEL / name, dest / name)
+    for file in module_paths(tools, EARLY + " " + LATE):
+        install(file, dest / file.relative_to(tools / "lib/modules" / KERNEL))
+    for name in ("nvidia", "nvidia-uvm"):
+        src = drivers / f"{name}.ko"
+        require(
+            output("modinfo", "-F", "version", src) == DRIVER
+            and output("modinfo", "-F", "license", src) == "Dual MIT/GPL"
+            and output("modinfo", "-F", "vermagic", src).split()[0] == KERNEL,
+            f"unmatched {name} module",
+        )
+        mod = dest / "updates" / src.name
+        install(src, mod)
+        run("strip", "--strip-debug", mod)
+        signer = tools / f"usr/src/linux-headers-{KERNEL}/scripts/sign-file"
+        run(signer, "sha256", keys / "uki.key", keys / "uki.crt", mod)
+        require(output("modinfo", "-F", "signer", mod), "module signing failed")
+    install(tools / f"boot/config-{KERNEL}", dest / "config")
+
+
+def driver_file(name):
+    stem, suffix = name.split(".so.")
+    require(
+        re.fullmatch(r"lib[a-z0-9-]+", stem) and suffix in {"1", "4", DRIVER},
+        "invalid driver library",
+    )
+    return f"{stem}.so.{DRIVER}"
+
+
+def driver_payloads():
+    # The management tools additionally require the configuration library.
+    payloads = [driver_file(name) for name in DRIVER_NAMES]
+    require(len(set(payloads)) == len(payloads) == 7, "expected seven driver libraries")
+    return [*payloads, f"libnvidia-cfg.so.{DRIVER}"]
+
+
+def nvidia(tree, system, tools):
+    for name in ("gsp_ga10x.bin", "gsp_tu10x.bin"):
+        rel = Path("usr/lib/firmware/nvidia") / DRIVER / name
+        install(system / rel, tree / rel)
+    for name in ("nvidia-smi", "nvidia-modprobe"):
+        install(system / "usr/bin" / name, tree / "usr/bin" / name, 0o755)
+    for file in driver_payloads():
+        install(system / LIB / file, tree / LIB / file)
+    # ldconfig creates the runtime SONAME links.
+    install(tools / "nvat" / LIB / "libnvat.so.2", tree / LIB / "libnvat.so.2")
+    install(tools / "nvat/usr/bin/nvattest", tree / "usr/bin/nvattest", 0o755)
+    for name in ("nvidia-ctk", "nvidia-cdi-hook"):
+        install(tools / "cdi/usr/bin" / name, tree / "usr/bin" / name, 0o755)
+    save(
+        tree / "etc/modprobe.d/actrium-h20.conf",
+        "softdep nvidia pre: ecdsa_generic ecdh_generic\n"
+        'options nvidia NVreg_RegistryDwords="RmEnableProtectedPcie=0x1" NVreg_DeviceFileMode=0600\n',
+    )
+
+
+def normalize_account_dates(tree):
+    preview.normalize_accounts(tree, EPOCH)
+
+
+def application(tree, runtime, args):
+    files = {
+        "actr-oci-supervisor": "opt/actr/bin/actr-oci-supervisor",
+        "syd-oci": "opt/actr/bin/syd-oci",
+        "nahwa-asp-agent": "usr/local/bin/nahwa-asp-agent",
+        "nahwa-collector": "usr/local/libexec/nahwa-collector",
+        "jit-guard": "usr/local/libexec/jit-guard",
+    }
+    pins = json.loads(args.pins.read_text())
+    require(
+        set(pins) == {*files, "actr", "libseccomp.so.2"},
+        "unexpected executable or Syd library pin set",
+    )
+    for name in pins:
+        require(digest(args.tools / name) == pins[name], f"unapproved {name} binary")
+    for name, dest in files.items():
+        install(args.tools / name, tree / dest, 0o755)
+    # Keep Noble's system libseccomp intact. Syd needs the approved 2.6 ABI.
+    install(args.tools / "libseccomp.so.2", tree / SYD_SECCOMP[1:])
+    run(
+        "patchelf",
+        "--set-rpath",
+        str(Path(SYD_SECCOMP).parent),
+        tree / files["syd-oci"],
+    )
+    # Service enrollment and authorization policies are external provisioning inputs.
+    install(
+        args.actrium / SPEC["asp"]["source_dir"] / "asp.sysusers",
+        tree / "etc/sysusers.d/asp.conf",
+    )
+    (tree / "opt/actr/runtime").mkdir()
+    (tree / "usr/local/bin/actr").symlink_to("/opt/actr/runtime/bin/actr")
+    install(args.tools / "actr", runtime / "bin/actr", 0o755)
+    return [
+        *files.values(),
+        SYD_SECCOMP[1:],
+        *COMMANDS,
+        *DRIVER_MOUNTS,
+        "usr/bin/nvidia-modprobe",
+        "usr/bin/nvattest",
+        "usr/bin/nvidia-ctk",
+        "usr/bin/nvidia-cdi-hook",
+        "usr/sbin/veritysetup",
+    ]
+
+
+def provision(tree, keys, *, prerelease):
+    """Stage approved public components for mkosi's ExtraTrees processing."""
+    require(not os.path.lexists(keys / "operator.pub"), "unexpected operator key")
+    (tree / "etc/actrium").mkdir(exist_ok=True)
+    if not prerelease:
+        install(
+            HERE / "guest/20-uplink.network",
+            tree / "etc/systemd/network/20-uplink.network",
+        )
+    for service in ("actrium-check", "actrium-h20"):
+        install(HERE / "guest" / service, tree / "usr/local/libexec" / service, 0o755)
+        filename = f"{service}.service"
+        install(HERE / "guest" / filename, tree / "etc/systemd/system" / filename)
+    run(
+        "openssl",
+        "pkey",
+        "-in",
+        keys / "dev.pem",
+        "-pubout",
+        "-out",
+        tree / "etc/actrium/runtime.pub",
+    )
+
+
+def launcher_inputs(tree):
+    """Verify the same host contract before signing and on independent readback."""
+    data = tree / "data"
+    require(
+        data.is_dir() and not data.is_symlink() and not any(data.iterdir())
+        and stat.S_IMODE(data.stat().st_mode) == 0o711
+        and data.stat().st_uid == os.geteuid(),
+        "expected a private, empty data mountpoint",
+    )
+    # Never resolve the image's absolute /bin/ip link against the builder.
+    ip = tree / "usr/sbin/ip"
+    alias = tree / "bin"
+    require(
+        ip.is_symlink() and ip.readlink() == Path("/bin/ip")
+        and alias.is_symlink() and alias.readlink() in (Path("usr/bin"), Path("/usr/bin")),
+        "unexpected iproute2 link in target root",
+    )
+    files = [*MOUNT_INPUTS, *COMMANDS, DRIVER_MOUNTS[0]]
+    for name in DRIVER_NAMES:
+        file = driver_file(name)
+        if name != file:
+            link = tree / LIB / name
+            require(
+                link.is_symlink() and link.readlink() == Path(file),
+                f"unapproved driver link: {name}",
+            )
+        files.append(f"{LIB}/{file}")
+    for rel in files:
+        path = tree / rel
+        md = path.lstat()
+        require(
+            stat.S_ISREG(md.st_mode) and md.st_size > 0
+            and path.parent.resolve(strict=True) == tree.resolve(strict=True) / Path(rel).parent
+            and md.st_mode & 0o022 == 0,
+            f"unexpected launcher component: {rel}",
+        )
+        if rel in COMMANDS or rel == DRIVER_MOUNTS[0]:
+            require(md.st_mode & 0o111, f"non-executable host tool: {rel}")
+        if rel == DRIVER_MOUNTS[0] or rel.startswith(f"{LIB}/"):
+            require(md.st_nlink == 1 and md.st_mode & 0o6000 == 0, f"unsafe driver: {rel}")
+    check_mount_config((tree / MOUNT_INPUTS[0]).read_text().splitlines())
+
+
+def verify_system(tree, prerelease):
+    expected = preview.OS_RELEASE if prerelease else OS_RELEASE
+    require(
+        (tree / "usr/lib/os-release").read_text() == expected,
+        "mkosi finalize did not set the image identity",
+    )
+    list(module_paths(tree, "nvidia nvidia_uvm"))
+    run("chroot", tree, "/usr/sbin/ldconfig")
+    launcher_inputs(tree)
+    require(
+        SYD_SECCOMP in loader_files(tree, "/opt/actr/bin/syd-oci"),
+        "wrong Syd libseccomp",
+    )
+    run("chroot", tree, "/usr/sbin/visudo", "-c")
+    for path in SPEC["asp"]["helper_executables"]:
+        require((tree / path[1:]).is_file(), f"missing ASP helper {path}")
+    require(not list((tree / "root/.ssh").glob("*")), "seed contains SSH credentials")
+    require(
+        not any(
+            (tree / path).exists()
+            for path in (
+                "usr/bin/docker",
+                "usr/bin/gcc",
+                "usr/bin/containerd",
+                "etc/asp/agent.toml",
+                "opt/actr/runtime/bin/actr",
+            )
+        ),
+        "unexpected root input",
+    )
+
+
+def initramfs(root, tools, init):
+    for directory in ("bin", "dev", "sys", "proc", "run", "newroot", "modules", "tmp"):
+        (init / directory).mkdir(parents=True)
+    install(root / "usr/bin/busybox", init / "bin/busybox", 0o755)
+    install(HERE / "init", init / "init", 0o755)
+    program = "/usr/sbin/veritysetup"
+    install(root / program[1:], init / "bin/veritysetup", 0o755)
+    for path in sorted(loader_files(root, program) | {LOADER}):
+        src = (root / path[1:]).resolve(strict=True)
+        require(src.is_relative_to(root), "ELF dependency outside root")
+        install(src, init / path[1:], 0o755)
+    loader_files(init, "/bin/veritysetup")
+    modules = []
+    for idx, src in enumerate(module_paths(tools, EARLY)):
+        dest = f"/modules/{idx:02}.ko"
+        require(src.name.endswith(".ko.zst"), f"unsupported early module format {src}")
+        with (init / dest[1:]).open("xb") as fd:
+            run("zstd", "-qdc", src, stdout=fd)
+        modules.append(dest)
+    save(init / "modules.list", "\n".join(modules) + "\n")
+
+
+def check_runtime(tree, runtime):
+    """Verify the selected command surface with the actual target loader before signing."""
+    sandbox = [
+        "bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--ro-bind",
+        tree,
+        "/",
+        "--ro-bind",
+        runtime,
+        "/opt/actr/runtime",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/usr/sbin",
+        "--cap-drop",
+        "ALL",
+        "--uid",
+        "65534",
+        "--gid",
+        "65534",
+        "--",
+    ]
+    for command, flags in {
+        "run": {"--root", "--config"},
+        "broker": {"--root", "--service"},
+        "workload": {"--root", "--deployment"},
+    }.items():
+        help_text = output(*sandbox, "/usr/local/bin/nahwa-asp-agent", command, "--help")
+        require(flags <= set(help_text.split()), "missing protected ASP command")
+    entry = "/opt/actr/runtime/bin/actr"
+    relay = output(*sandbox, entry, "oci", "managed-relay", "--help")
+    require(
+        {"--directory", "--ipc", "--guest-uid", "--deployment"} <= set(relay.split()),
+        "missing managed relay command or required options",
+    )
+    run(*sandbox, entry, "version")
+
+
+def check_seed(seed, tools):
+    """Check the package inventory before any seed tool or module is executed."""
+    manifest = json.loads(seed.with_suffix(".manifest").read_text())
+    config = manifest["config"]
+    require(
+        config["name"] == SPEC["id"]
+        and config["output_format"] == "tar"
+        and {"systemd", "umoci", "libseccomp2", "bubblewrap"}.issubset(
+            {pkg["name"] for pkg in manifest["packages"]}
+        )
+        and all(pkg["architecture"] in {"amd64", "all"} for pkg in manifest["packages"]),
+        "unexpected guest seed or package architecture",
+    )
+    builder = json.loads(tools.with_name("mkosi.tools.manifest").read_text())
+    for record in (config, builder):
+        for field in ("distribution", "architecture", "release"):
+            require(record[field] == BUILD[field], f"unexpected seed {field}")
+    require(
+        builder["snapshot"] == BUILD["snapshot"]
+        and (tools / f"boot/vmlinuz-{KERNEL}").is_file()
+        and (tools / f"usr/src/linux-headers-{KERNEL}/scripts/sign-file").is_file(),
+        "mismatched tools tree",
+    )
+
+
+def assemble(args, work, project, seed, tools):
+    """Let mkosi own the root, package-free layering and system configuration."""
+    version = output("mkosi", "--version").split()
+    require(version[:2] == ["mkosi", BUILD["mkosi_version"]], "wrong mkosi version")
+    for name in ("out", "workspace", "cache", "packages", "tmp"):
+        (work / name).mkdir(mode=0o700)
+    profile = "prerelease" if args.prerelease else "development"
+    run(
+        "mkosi",
+        "--directory", project,
+        "--profile", profile,
+        "--base-tree", seed,
+        "--tools-tree", tools,
+        "--source-date-epoch", str(EPOCH),
+        "--output-directory", work / "out",
+        "--workspace-directory", work / "workspace",
+        "--cache-directory", work / "cache",
+        "--package-cache-directory", work / "packages",
+        "build",
+        cwd=project,
+        env={**os.environ, "TMPDIR": str(work / "tmp"), "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    root = work / "out/root"
+    require(root.is_dir() and not root.is_symlink(), "missing mkosi root")
+    root.rename(work / "root")
+
+
+def stage(args, work):
+    tree = work / "root"
+    runtime = work / "runtime"
+    tools = args.seed / "config/mkosi.tools"
+    seed = args.seed / "out/actrium-os-oci-h20-seed.tar"
+    check_seed(seed, tools)
+    # mkosi mounts only this fresh project as its source. Neither the host
+    # credentials nor the private signing directory are visible to hooks.
+    project = work / "project"
+    shutil.copytree(HERE.parent / "mkosi/assembly", project)
+    install(HERE / "prerelease.py", project / "prerelease.py")
+    install(HERE.parent / "runtime.toml", project / "runtime.toml")
+    save(project / "os-release", preview.OS_RELEASE if args.prerelease else OS_RELEASE)
+    extra = project / "mkosi.extra"
+    kernel(extra, tools, args.modules, args.keys)
+    nvidia(extra, args.nvidia, args.tools)
+    binaries = application(extra, runtime, args)
+    provision(extra, args.keys, prerelease=args.prerelease)
+    assemble(args, work, project, seed, tools)
+    verify_system(tree, args.prerelease)
+    for binary in binaries:
+        loader_files(tree, "/" + binary)
+    check_runtime(tree, runtime)
+    if args.prerelease:
+        preview.verify_catalog(tree)
+        preview.check_tree(tree, runtime, args.needles)
+    initramfs(tree, tools, work / "init")
+    return {
+        "seed": digest(seed),
+        "kernel": KERNEL,
+        "driver": DRIVER,
+        "os": {path: digest(tree / path) for path in [*binaries, *MOUNT_INPUTS]},
+        "runtime": digest(runtime / "bin/actr"),
+        "source_pins": json.loads(args.pins.read_text()),
+    }

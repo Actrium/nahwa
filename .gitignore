@@ -1,0 +1,8 @@
+/target/
+/.local/
+__pycache__/
+*.pyc
+/lab/
+/plan.md
+/images/actrium-os/.local/
+/.ruff_cache/

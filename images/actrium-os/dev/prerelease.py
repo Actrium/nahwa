@@ -1,0 +1,362 @@
+"""Checks specific to the unenrolled image. All destructive work is on a new staging tree."""
+
+import hashlib
+import os
+import re
+import shutil
+import stat
+import tomllib
+from pathlib import Path
+
+def versions():
+    here = Path(__file__).resolve().parent
+    source = here / "runtime.toml" if (here / "runtime.toml").is_file() else here.parent / "runtime.toml"
+    spec = tomllib.loads(source.read_text())
+    values = spec["os_version"], spec["runtime_bundle"]["version"]
+    for value in values:
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?", value):
+            raise ValueError("invalid release version")
+    return values
+
+
+OS_VERSION, RUNTIME_VERSION = versions()
+IMAGE = f"actrium-os-{OS_VERSION}-x86_64.raw"
+QCOW = IMAGE.removesuffix(".raw") + ".qcow2"
+PUBLIC = "release.pub"
+FORMAT = "nahwa.uefi.preview/1"
+RUNTIME = "nahwa.runtime.preview/1"
+OS_RELEASE = (
+    'NAME="Actrium OS"\nPRETTY_NAME="Actrium OS (Ubuntu 24.04 LTS, prerelease)"\n'
+    "ID=actrium-os\nID_LIKE=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\n"
+    "UBUNTU_CODENAME=noble\nIMAGE_ID=actrium-os\nVARIANT_ID=oci_gpu_preview\n"
+)
+MASKED = (
+    "actrium-dev-ssh.service",
+    "asp-agent.service",
+    "asp-workload@.service",
+    "debug-shell.service",
+    "emergency.service",
+    "rescue.service",
+    "systemd-networkd.service",
+    "systemd-networkd.socket",
+    "systemd-resolved.service",
+    "systemd-timesyncd.service",
+    "ssh@.service",
+    "sshd.service",
+    "sshd.socket",
+)
+OMIT = (
+    "etc/ssh",
+    "etc/shadow-",
+    "etc/gshadow-",
+    "usr/lib/credstore",
+    "usr/lib/systemd/system/ssh.socket",
+    "usr/lib/systemd/system/ssh.service",
+    "usr/lib/systemd/system/ssh@.service",
+    "usr/lib/systemd/system-generators/sshd-socket-generator",
+    "usr/lib/systemd/system-preset/80-mkosi-ssh.preset",
+    "etc/systemd/system/ssh.service.requires",
+    "etc/apt/sources.list",
+    "etc/apt/sources.list.d",
+    "etc/apt/auth.conf",
+    "etc/apt/auth.conf.d",
+    "usr/sbin/sshd",
+    "usr/lib/openssh",
+    "var/lib/apt/lists",
+    "var/cache",
+    "var/log",
+    "var/lib/systemd/random-seed",
+    "var/lib/systemd/credential.secret",
+    "var/lib/dbus/machine-id",
+)
+FORBIDDEN = (
+    "etc/actrium/operator.pub",
+    "etc/actrium/sshd_config",
+    "etc/asp/agent.toml",
+    "etc/sudoers.d/asp-workload",
+    "usr/local/bin/asp-agent",
+    "usr/local/libexec/actrium-dev-ssh",
+    "usr/local/libexec/asp-vm-workload-control",
+    "var/lib/asp-agent",
+    "var/lib/asp-oci",
+)
+PRIVATE = re.compile(rb"(?:^|\n)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----\r?\n")
+
+
+def normalize_accounts(tree, epoch):
+    # systemd-sysusers uses the wall-clock day for new locked accounts. Keep
+    # the OS measurement independent of the date of a Runtime-only rebuild.
+    def require(condition, message):
+        if not condition:
+            raise ValueError(message)
+
+    shadow = tree / "etc/shadow"
+    require(shadow.is_file() and not shadow.is_symlink(), "unexpected shadow file")
+    pending = {"asp-agent", "asp-service", "asp-launcher", "asp-sandbox"}
+    lines = []
+    for line in shadow.read_text().splitlines():
+        fields = line.split(":")
+        if fields[0].startswith("asp-"):
+            require(
+                len(fields) == 9
+                and fields[0] in pending
+                and fields[1].startswith(("!", "*")),
+                "unexpected or unlocked ASP account",
+            )
+            pending.remove(fields[0])
+            fields[2] = str(epoch // 86400)
+        lines.append(":".join(fields))
+    require(not pending, "missing ASP account")
+    shadow.write_text("\n".join(lines) + "\n")
+
+
+def check_keys(keys):
+    for name in ("dev.pem", "uki.key", "uki.crt"):
+        md = (keys / name).lstat()
+        if not stat.S_ISREG(md.st_mode) or not md.st_size or md.st_nlink != 1:
+            raise ValueError("expected independent regular signing inputs")
+        if name != "uki.crt" and md.st_mode & 0o077:
+            raise ValueError("unprotected signing key")
+    if os.path.lexists(keys / "operator.pub"):
+        raise ValueError("prerelease forbids an SSH operator key")
+
+
+def masks(tree):
+    for rel in OMIT:
+        file = tree / rel
+        if not file.parent.resolve().is_relative_to(tree.resolve()):
+            raise ValueError("staging path leaves the image")
+        if file.is_symlink() or file.is_file():
+            file.unlink()
+        elif file.is_dir():
+            shutil.rmtree(file)
+    for rel in ("run", "tmp", "root", "home"):
+        path = tree / rel
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError("invalid volatile directory")
+        for entry in path.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                entry.unlink()
+            else:
+                shutil.rmtree(entry)
+    for name in MASKED:
+        path = tree / "etc/systemd/system" / name
+        if path.is_symlink():
+            path.unlink()
+        path.symlink_to("/dev/null")
+
+
+# Exact Noble amd64 package payloads. Update together with the offline
+# snapshot. These are distribution file checksums, never deployment records.
+SYSTEM_FILES = {
+    "usr/lib/x86_64-linux-gnu/libsystemd.so.0.38.0":
+        "b5a4dfe246bfe8a13a465791369e754cd90e6e2bfcc86f69f874e884e2b1e64a",
+    "usr/lib/systemd/systemd-logind":
+        "aad1ff380ec85f55dd7e43ffd8a5c02ae89fe5dbfec714bcd8dea5cd6882cbc3",
+    "usr/lib/x86_64-linux-gnu/systemd/libsystemd-shared-255.so":
+        "ca3e4300337aae298c8f131abd04b8de4bd79b7efef0c13580ae8ac252220eb2",
+    "usr/lib/x86_64-linux-gnu/libselinux.so.1":
+        "0ec0843463f90e227b0e138e1f379774f50b5514bd7f5dbd4c8a87aca0aa6670",
+}
+# These optional display-name catalogs are excluded before generation.
+TRIM = {
+    "usr/share/misc/pci.ids":
+        "eaa7099ae3cfc8a58cf5f8dcd1aafd323e2ad9263908051aa2d1fbd722a0800b",
+    "usr/lib/udev/hwdb.d/20-OUI.hwdb":
+        "4e2bd58ce14d8edf1b92402b211783fe785f72e9296fd461fc7feb044b9e8d33",
+}
+HWDB_TOOL = "0aa4a47b506dd9efe2e41306adc15cf25078b7058f4e28c2493d528aaee9f09a"
+HWDB_INPUTS = "029df403453be6714481de11c4a1f71eec97fe3a739be198f8805d6ac14e9fb5"
+HWDB_RESULT = "efec3d6513eae534e338c1458b79f69a103ddcafaf38be13afedafb0aea64f2d"
+HOME_ROOT = b"/users/"
+
+
+def trusted_payload(path, expected):
+    before = path.lstat()
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+            or before.st_mode & 0o022 or not 0 < before.st_size <= 16 << 20):
+        raise ValueError("distribution input type or size mismatch")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read(before.st_size + 1)
+        after = os.fstat(stream.fileno())
+    if (not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns
+            or not os.path.samestat(after, path.lstat())
+            or len(raw) != before.st_size or hashlib.sha256(raw).hexdigest() != expected):
+        raise ValueError("distribution content digest mismatch")
+    return raw
+
+
+def check_database_inputs(root):
+    directory = root / "usr/lib/udev/hwdb.d"
+    if directory.resolve(strict=True) != directory.absolute():
+        raise ValueError("unexpected hardware input alias")
+    digest = hashlib.sha256()
+    for item in sorted(directory.iterdir()):
+        md = item.lstat()
+        if (not stat.S_ISREG(md.st_mode) or md.st_nlink != 1 or md.st_mode & 0o022
+                or md.st_size > 8 << 20 or not item.name.endswith(".hwdb")):
+            raise ValueError("unexpected hardware input type")
+        digest.update(item.name.encode("utf-8") + b"\0" + hashlib.sha256(item.read_bytes()).digest())
+    if digest.hexdigest() != HWDB_INPUTS:
+        raise ValueError("unexpected hardware input inventory")
+
+
+def rebuild_database(root, compiler):
+    """Operate only on a private assembly. Never alter the seed or host OS."""
+    if root != Path("/buildroot"):
+        raise ValueError("unexpected assembly scope")
+    trusted_payload(compiler, HWDB_TOOL)
+    for name, expected in TRIM.items():
+        path = root / name
+        if path.resolve(strict=True) != path.absolute():
+            raise ValueError("unexpected lookup table alias")
+        trusted_payload(path, expected)
+    for name in TRIM:
+        (root / name).unlink()
+    check_database_inputs(root)
+    (root / "usr/lib/udev/hwdb.bin").unlink(missing_ok=True)
+    import subprocess
+    subprocess.run([compiler, "--usr", "--root=/buildroot", "update"], check=True)
+    verify_catalog(root)
+
+
+def verify_catalog(root):
+    if any(os.path.lexists(root / name) for name in TRIM):
+        raise ValueError("unapproved hardware display table")
+    check_database_inputs(root)
+    trusted_payload(root / "usr/lib/udev/hwdb.bin", HWDB_RESULT)
+    trusted_payload(root / "usr/bin/systemd-hwdb", HWDB_TOOL)
+    for name, expected in SYSTEM_FILES.items():
+        path = root / name
+        if path.resolve(strict=True) != path.absolute():
+            raise ValueError("unexpected system library alias")
+        trusted_payload(path, expected)
+
+
+def user_root_in_system_file(raw, name):
+    """Recognize only exact Linux constants, one occurrence at a time."""
+    if name.endswith("libselinux.so.1"):
+        contexts = (b"\0/contexts/users/\0", b"\0/users/\0/seusers\0")
+    else:
+        contexts = (b"\0/run/systemd/users/\0", b"\0/run/systemd/users/%u\0",
+                    b" /run/systemd/users/%s as UID.\0")
+    for match in re.finditer(HOME_ROOT, raw, flags=re.IGNORECASE):
+        if not any(raw.startswith(token, match.start() - token.index(HOME_ROOT))
+                   and match.start() >= token.index(HOME_ROOT) for token in contexts):
+            return True
+    return False
+
+
+def markers(file):
+    if file is None:
+        return ()
+    if not file.is_file() or file.stat().st_size > 65536:
+        raise ValueError("invalid external exclusions")
+    needles = tuple(s.lower() for s in file.read_bytes().splitlines() if s)
+    if not needles or any(len(s) > 1024 or b"\0" in s for s in needles):
+        raise ValueError("invalid external exclusions")
+    return needles
+
+
+def contains(chunk, needles):
+    lower = chunk.lower()
+    return HOME_ROOT in lower or any(s in lower for s in needles)
+
+
+def inspect(files, needles, *, system_root=None):
+    """Scan both reconstructed payloads and plaintext delivery metadata, without logging matches."""
+    for file in files:
+        name = file.relative_to(system_root).as_posix() if system_root else None
+        if name in SYSTEM_FILES:
+            if file.resolve(strict=True) != file.absolute():
+                raise ValueError("unexpected path for reviewed system library")
+            raw = trusted_payload(file, SYSTEM_FILES[name])
+            # Only the path marker receives this exact-context exception.
+            # Continue to inspect the original bytes for every other exclusion.
+            if (user_root_in_system_file(raw, name) or PRIVATE.search(raw)
+                    or any(s != HOME_ROOT and s in raw.lower() for s in needles)):
+                raise ValueError("excluded content in verified distribution file")
+            continue
+        if file.is_symlink():
+            chunks = (os.fsencode(os.readlink(file)),)
+        elif file.is_file():
+            chunks = blocks(file)
+        else:
+            continue
+        for chunk in chunks:
+            if PRIVATE.search(chunk):
+                raise ValueError("unexpected private key in publication")
+            if contains(chunk, needles):
+                raise ValueError("excluded content in publication")
+
+
+def blocks(file):
+    with file.open("rb") as stream:
+        overlap = b""
+        while chunk := stream.read(1024 * 1024):
+            block = overlap + chunk
+            yield block
+            overlap = block[-1024:]
+
+
+def check_tree(tree, runtime, needles):
+    for rel in (*OMIT, *FORBIDDEN):
+        if os.path.lexists(tree / rel):
+            raise ValueError(f"unexpected private or mutable input: {rel}")
+    for name in (*MASKED, "ssh.service", "ssh.socket", "getty@.service", "serial-getty@.service"):
+        path = tree / "etc/systemd/system" / name
+        if not path.is_symlink() or path.readlink() != Path("/dev/null"):
+            raise ValueError("missing mask on unprovisioned guest")
+    machine = tree / "etc/machine-id"
+    if machine.is_symlink() or machine.read_bytes():
+        raise ValueError("persistent machine identity")
+    if (tree / "etc/hostname").read_text() != "actrium-os\n":
+        raise ValueError("unexpected hostname")
+    for field in ("shadow", "gshadow"):
+        data = tree / "etc" / field
+        if data.is_symlink() or not data.is_file():
+            raise ValueError("expected locked accounts")
+        users = set()
+        for line in data.read_text().splitlines():
+            name, password, *_ = line.split(":")
+            if name in users or not re.fullmatch(r"[!*]+", password):
+                raise ValueError("unexpected password or duplicate account")
+            users.add(name)
+        if "root" not in users:
+            raise ValueError("missing root account")
+    programs = tree / "usr/local/bin"
+    if (
+        programs.resolve(strict=True) != tree.resolve(strict=True) / "usr/local/bin"
+        or {p.name for p in programs.iterdir()} != {"actr", "nahwa-asp-agent"}
+    ):
+        raise ValueError("unexpected OS launcher inventory")
+    alias = programs / "actr"
+    if not alias.is_symlink() or alias.readlink() != Path("/opt/actr/runtime/bin/actr"):
+        raise ValueError("unexpected signed Runtime link")
+    runtime_files = {p.relative_to(runtime).as_posix() for p in runtime.rglob("*")}
+    if runtime_files != {"bin", "bin/actr"} or (runtime / "bin").is_symlink():
+        raise ValueError("extra runtime content")
+    for program in (programs / "nahwa-asp-agent", runtime / "bin/actr"):
+        md = program.lstat()
+        if (
+            not stat.S_ISREG(md.st_mode) or md.st_nlink != 1 or not md.st_size
+            or not md.st_mode & 0o111 or md.st_mode & 0o6022
+        ):
+            raise ValueError("unsafe trusted program")
+    for root in (tree, runtime):
+        for entry in root.rglob("*"):
+            rel = entry.relative_to(root)
+            if contains(b"/" + os.fsencode(rel), needles):
+                raise ValueError("excluded path in publication")
+            if entry.name in {
+                ".ssh", "authorized_keys", "authorized_keys2", "operator.pub", ".env",
+                ".netrc", ".git", ".bash_history", ".cache", "realm-client.json",
+                "deployment.json", "app-profile.json", "enrollment.json",
+            } or entry.name.startswith("ssh_host_"):
+                raise ValueError("unexpected credentials or state in publication")
+            if rel.parts[0] in ("root", "home", "tmp", "run") and len(rel.parts) > 1:
+                if entry.is_file() or entry.is_symlink():
+                    raise ValueError("unexpected user or session data")
+            if entry.is_symlink() or entry.is_file():
+                inspect((entry,), needles, system_root=root if root == tree else None)

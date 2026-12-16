@@ -1,0 +1,10 @@
+Nahwa
+Copyright 2026 The Actrium Authors
+
+Nahwa builds against Actrium and uses dstack and DCAP Quote Verification Library
+components. Those projects and the other dependencies retain their original
+copyrights and license terms.
+
+Third-party attribution and distribution requirements for builds and images are
+described in THIRD_PARTY.md. Preserve the applicable upstream notices when
+redistributing third-party material.

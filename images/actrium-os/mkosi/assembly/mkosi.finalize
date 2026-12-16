@@ -1,0 +1,94 @@
+#!/usr/bin/python3 -ISB
+"""Finalize the offline system tree after native sysusers, presets and depmod."""
+
+import os
+import sys
+from pathlib import Path
+
+root = Path(os.environ["BUILDROOT"])
+source = Path(os.environ["SRCDIR"])
+profile = os.environ["PROFILES"]
+if (
+    root != Path("/buildroot")
+    or source != Path("/work/src")
+    or profile not in ("prerelease", "development")
+    or os.environ["WITH_NETWORK"] != "0"
+    or os.environ["ARCHITECTURE"] != "x86-64"
+    or os.environ["RELEASE"] != "noble"
+    or os.environ["DISTRIBUTION"] != "ubuntu"
+):
+    sys.exit("Unexpected mkosi assembly scope")
+
+# SRCDIR is a fresh, private project containing only reviewed public inputs.
+sys.path.insert(0, str(source))
+from prerelease import masks, normalize_accounts, rebuild_database
+
+# The verified root is immutable. Reserve a traversal-only mountpoint but
+# never choose, initialize or attach a data disk for the operator.
+data = root / "data"
+data.mkdir(mode=0o711, exist_ok=True)
+if data.is_symlink() or data.stat().st_uid != 0 or any(data.iterdir()):
+    sys.exit("Unexpected data mountpoint or preinstalled state")
+data.chmod(0o711)
+normalize_accounts(root, int(os.environ["SOURCE_DATE_EPOCH"]))
+group = next(
+    line.split(":")[2]
+    for line in (root / "etc/group").read_text().splitlines()
+    if line.startswith("asp-launcher:")
+)
+collector = root / "usr/local/libexec/nahwa-collector"
+if collector.is_symlink() or not collector.is_file() or int(group) == 0:
+    sys.exit("Invalid collector or system identity")
+os.chown(collector, 0, int(group))
+collector.chmod(0o750)
+
+release = root / "usr/lib/os-release"
+if release.is_symlink() or not {
+    "ID=ubuntu", "VERSION_CODENAME=noble", 'VERSION_ID="24.04"'
+}.issubset(release.read_text().splitlines()):
+    sys.exit("Not a Noble seed")
+release.write_bytes((source / "os-release").read_bytes())
+machine = root / "etc/machine-id"
+if machine.is_symlink():
+    sys.exit("Unexpected machine identity link")
+machine.write_bytes(b"")
+machine.chmod(0o444)
+
+units = root / "etc/systemd/system"
+for name in (
+    "multi-user.target.wants/ssh.service",
+    "sockets.target.wants/ssh.socket",
+    "network-online.target.wants/systemd-networkd-wait-online.service",
+):
+    (units / name).unlink(missing_ok=True)
+for name in (
+    "ssh.service", "ssh.socket", "sshd-keygen.service", "getty@.service",
+    "serial-getty@.service", "systemd-machine-id-commit.service",
+    "systemd-random-seed.service", "systemd-firstboot.service",
+):
+    path = units / name
+    if path.is_symlink():
+        path.unlink()
+    path.symlink_to("/dev/null")
+
+if profile == "prerelease":
+    masks(root)
+    # Drop optional display-name maps on the unenrolled image. Kernel PCI
+    # matching and modalias loading use numeric IDs, not these lookup tables.
+    rebuild_database(root, Path("/usr/bin/systemd-hwdb"))
+elif list((root / "etc/ssh").glob("ssh_host_*")):
+    sys.exit("Persistent host keys in development seed")
+default = units / "default.target"
+if default.is_symlink():
+    default.unlink()
+default.symlink_to("/usr/lib/systemd/system/multi-user.target")
+wants = units / "multi-user.target.wants"
+wants.mkdir(exist_ok=True)
+for name in ("actrium-check", "actrium-h20"):
+    service = f"{name}.service"
+    if not (units / service).is_file():
+        sys.exit("Missing required system unit")
+    link = wants / service
+    if link.is_symlink():
+        link.unlink()
+    link.symlink_to("../" + service)

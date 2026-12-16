@@ -1,0 +1,194 @@
+use super::*;
+
+fn fixture() -> (Uuid, Value, Ticket) {
+    let service = Uuid::from_u128(41);
+    let raw = json!({
+        "workload_revision":12,
+        "operation_id":Uuid::from_u128(77),
+        "asp_url":"https://test.example:18443",
+        "realm":"demo@test.example",
+        "issuer":"https://test.example/issuer",
+        "signaling":"wss://test.example/signaling/ws",
+        "ice_urls":[],"service_href":"","open_join":false,"profile_sequence":2,
+        "cpu_millis":12000,"memory_bytes":73014444032u64,"storage_bytes":128849018880u64,
+        "package":{
+            "profile":"actr.container/1","name":"test",
+            "service":{"sha256":"aa".repeat(32),"actor_type":"example.org/fixture@0.1.0",
+                "key_id":"test","public_key":"test"}
+        }
+    });
+    let ticket = files::ticket(&serde_json::to_vec(&raw).unwrap(), service).unwrap();
+    (service, raw, ticket)
+}
+
+#[test]
+fn control_is_single_service_and_typed() {
+    let (service, _, t) = fixture();
+    let parse = |v: Value| Request::parse(&serde_json::to_vec(&v).unwrap(), service);
+    for action in ["start", "read-ready"] {
+        let allowed =
+            json!({"action":action,"service":service,"revision":12,"operation_id":t.operation_id});
+        parse(allowed.clone()).unwrap();
+        for (name, value) in [
+            ("service", json!(Uuid::from_u128(31))),
+            ("operation_id", json!(Uuid::nil())),
+            ("revision", json!(0)),
+            ("revision", json!(true)),
+            ("arg", json!("/tmp")),
+        ] {
+            let mut changed = allowed.clone();
+            changed[name] = value;
+            assert!(parse(changed).is_err());
+        }
+        assert!(parse(json!({"service":service,"action":action})).is_err());
+    }
+    for action in ["stop", "clean", "status"] {
+        parse(json!({"service":service,"action":action})).unwrap();
+        assert!(parse(json!({"action":action})).is_err());
+    }
+    assert!(parse(json!({"service":service,"action":"restart"})).is_err());
+    parse(json!({"action":"list"})).unwrap();
+    assert!(Request::parse(br#"{"action":"list","action":"list"}"#, service).is_err());
+    assert!(Request::parse(&[b' '; 2049], service).is_err());
+}
+
+#[test]
+fn reject_endpoint_and_operation_substitution() {
+    let (service, raw, _) = fixture();
+    for (k, v) in [
+        ("realm", json!("demo@example.org")),
+        ("asp_url", json!("https://test.example")),
+        ("issuer", json!("https://test.example@unrelated.invalid/")),
+        ("signaling", json!("ws://test.example/signaling")),
+        ("asp_url", json!("https://test.example:8443/path")),
+        ("service_id", json!(Uuid::from_u128(99))),
+        ("workload_revision", json!(0)),
+        ("operation_id", json!(Uuid::nil())),
+    ] {
+        let mut changed = raw.clone();
+        changed[k] = v;
+        assert!(files::ticket(&serde_json::to_vec(&changed).unwrap(), service).is_err());
+    }
+    let duplicate = raw.to_string().replace(
+        r#""profile":"actr.container/1""#,
+        r#""profile":"ignored","profile":"actr.container/1""#,
+    );
+    assert!(files::ticket(duplicate.as_bytes(), service).is_err());
+}
+
+#[test]
+fn scoped_cursor_never_restarts_or_rebinds_an_operation() {
+    let (_, _, t) = fixture();
+    let mut c = Cursor {
+        ticket: t.clone(),
+        retired: false,
+    };
+    assert!(should_start(None, &t, false).unwrap());
+    assert!(!should_start(Some(&c), &t, true).unwrap());
+    assert!(should_start(Some(&c), &t, false).is_err());
+    let mut next = t.clone();
+    next.digest = "bb".repeat(32);
+    assert!(should_start(Some(&c), &next, true).is_err());
+    next.operation_id = Uuid::from_u128(91);
+    assert!(should_start(Some(&c), &next, false).is_err());
+    next.revision += 1;
+    assert!(should_start(Some(&c), &next, true).is_err());
+    assert!(should_start(Some(&c), &next, false).unwrap());
+    c.retired = true;
+    assert!(should_start(Some(&c), &t, true).is_err());
+}
+
+#[test]
+fn status_requires_matching_invocation_mainpid_and_managed_actor() {
+    let (service, _, t) = fixture();
+    let mut notice = Ready {
+        ticket: t.clone(),
+        id: format!("2af01.{}", t.realm),
+        pid: 333,
+        invocation: "09".repeat(16),
+    };
+    let wire = format!(
+        "Id=asp-workload@{service}.service\nLoadState=loaded\nActiveState=active\nSubState=running\nMainPID=333\nControlGroup=/system.slice/asp-workload@{service}.service\nStatusText={}\nInvocationID={}\n",
+        t.status(),
+        notice.invocation
+    );
+    let state = unit::State::parse(&wire, service).unwrap();
+    state.validate(&t, &notice).unwrap();
+    assert!(state.display(service, true, true).contains(&t.status()));
+    assert!(
+        !state
+            .display(service, false, false)
+            .contains("ASP_WORKLOAD_READY")
+    );
+    assert!(
+        state
+            .display(service, false, false)
+            .contains("ActiveState=active\n")
+    );
+    for bad in [
+        wire.replace("MainPID=333", "MainPID=334"),
+        wire.replace("ASP_WORKLOAD_READY 12", "ASP_WORKLOAD_READY 13"),
+        wire.replace(&notice.invocation, &"10".repeat(16)),
+        wire.replace("SubState=running", "SubState=start"),
+    ] {
+        assert!(
+            unit::State::parse(&bad, service)
+                .unwrap()
+                .validate(&t, &notice)
+                .is_err()
+        );
+    }
+    assert!(unit::State::parse(&format!("{wire}MainPID=222\n"), service).is_err());
+    notice.id = "2af01.other@test.example".to_owned();
+    assert!(state.validate(&t, &notice).is_err());
+}
+
+#[test]
+fn absent_transient_unit_is_inactive_and_not_listed() {
+    let service = Uuid::from_u128(41);
+    let wire = format!(
+        "Id=asp-workload@{service}.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlGroup=\nStatusText=\nInvocationID=\n"
+    );
+    let state = unit::State::parse(&wire, service).unwrap();
+    assert!(!state.live());
+    assert!(state.display(service, true, false).is_empty());
+    assert_eq!(
+        state.display(service, false, false),
+        "ActiveState=inactive\nSubState=dead\nMainPID=0\nStatusText=\n"
+    );
+    assert!(unit::State::parse(&wire.replace("MainPID=0", "MainPID=22"), service).is_err());
+    assert!(unit::State::parse(&wire, Uuid::from_u128(42)).is_err());
+}
+
+#[test]
+fn deployment_snapshot_reader_rejects_ambiguous_files() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let service = Uuid::from_u128(45);
+    let path = root
+        .path()
+        .join("agent/state/services")
+        .join(service.to_string());
+    fs::create_dir_all(&path).unwrap();
+    let file = path.join("deployment.json");
+    fs::write(&file, b"single deployment").unwrap();
+    let uid = file.metadata().unwrap().uid();
+    let read = || files::agent_deployment(root.path(), service, uid);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(read().unwrap(), b"single deployment");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(read().is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = root.path().join("other");
+    fs::hard_link(&file, &link).unwrap();
+    assert!(read().is_err());
+    fs::remove_file(&file).unwrap();
+    symlink(&link, &file).unwrap();
+    assert!(read().is_err());
+    fs::remove_file(&file).unwrap();
+    fs::rename(&link, &file).unwrap();
+    let dir = root.path().join("linked");
+    fs::rename(&path, &dir).unwrap();
+    symlink(&dir, &path).unwrap();
+    assert!(read().is_err());
+}

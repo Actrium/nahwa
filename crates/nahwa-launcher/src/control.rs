@@ -1,0 +1,459 @@
+//! Privileged VM control for one pre-approved Test Service. Peer credentials
+//! authenticate the Agent. Only the measured workload can publish readiness.
+mod files;
+mod unit;
+
+#[cfg(test)]
+mod tests;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    sync::{Mutex, Semaphore},
+    time::{Instant, sleep, timeout},
+};
+use uuid::Uuid;
+
+const MAX_REQUEST: u64 = 2048;
+const START_WAIT: Duration = Duration::from_secs(2110);
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+enum Action {
+    Start,
+    Stop,
+    Clean,
+    ReadReady,
+    Status,
+    List,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    action: Action,
+    service: Option<Uuid>,
+    operation_id: Option<Uuid>,
+    revision: Option<u64>,
+}
+
+impl Request {
+    fn parse(bytes: &[u8], expected: Uuid) -> Result<Self> {
+        ensure!(bytes.len() <= MAX_REQUEST as usize, "oversized VM command");
+        let req: Self = serde_json::from_slice(bytes)?;
+        ensure!(
+            req.service == Some(expected) || (req.action == Action::List && req.service.is_none()),
+            "unexpected Service"
+        );
+        match req.action {
+            Action::Start | Action::ReadReady => {
+                ensure!(
+                    req.operation_id.is_some_and(|id| !id.is_nil())
+                        && req.revision.is_some_and(|n| n > 0),
+                    "missing operation identity"
+                );
+            }
+            _ => ensure!(
+                req.operation_id.is_none() && req.revision.is_none(),
+                "unexpected command fields"
+            ),
+        }
+        Ok(req)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ticket {
+    service: Uuid,
+    operation_id: Uuid,
+    revision: u64,
+    realm: String,
+    digest: String,
+}
+
+impl Ticket {
+    fn status(&self) -> String {
+        format!("ASP_WORKLOAD_READY {} {}", self.revision, self.operation_id)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    ticket: Ticket,
+    retired: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ready {
+    ticket: Ticket,
+    id: String,
+    pid: u32,
+    invocation: String,
+}
+
+struct Broker {
+    root: PathBuf,
+    service: Uuid,
+    executable: PathBuf,
+    changes: Mutex<()>,
+    starts: Semaphore,
+}
+
+impl Broker {
+    fn ticket(&self, request: &Request, uid: u32) -> Result<(Ticket, Vec<u8>)> {
+        let raw = files::agent_deployment(&self.root, self.service, uid)?;
+        let ticket = files::ticket(&raw, self.service)?;
+        let pinned = provider(&self.root)?;
+        ensure!(
+            ticket
+                .realm
+                .split_once('@')
+                .is_some_and(|(_, domain)| domain == pinned),
+            "unapproved deployment domain"
+        );
+        ensure!(
+            Some(ticket.operation_id) == request.operation_id
+                && Some(ticket.revision) == request.revision,
+            "operation does not match the Agent deployment"
+        );
+        Ok((ticket, raw))
+    }
+
+    async fn start(&self, request: &Request, uid: u32) -> Result<()> {
+        // Keep room for status and stop even when the Agent retries a cold start.
+        let _permit = self
+            .starts
+            .try_acquire()
+            .context("too many pending starts")?;
+        let ticket = {
+            let _change = self.changes.lock().await;
+            ensure!(
+                files::service_id(&self.root)? == self.service,
+                "Service pin changed"
+            );
+            let (ticket, raw) = self.ticket(request, uid)?;
+            let previous = files::current(&self.root)?;
+            let state = unit::show(self.service).await?;
+            let start = should_start(previous.as_ref(), &ticket, state.live())?;
+            let snapshot = files::snapshot(&self.root, &ticket, &raw)?;
+            if start {
+                // Persist the high-water mark before side effects. Never launch
+                // twice on ambiguous completion. A failed attempt needs a new op.
+                files::record(&self.root, &ticket, false)?;
+                unit::launch(&self.root, &self.executable, &ticket, &snapshot).await?;
+            }
+            ticket
+        };
+        // Never hold the mutation lock while loading weights or warming kernels.
+        let since = Instant::now();
+        loop {
+            files::require_current(&self.root, &ticket)?;
+            let state = unit::show(self.service).await?;
+            if state.running() {
+                self.ready(&ticket, &state)?;
+                files::require_current(&self.root, &ticket)?;
+                return Ok(());
+            }
+            ensure!(since.elapsed() < START_WAIT, "VM readiness timed out");
+            ensure!(
+                state.starting() || (!state.live() && since.elapsed() < Duration::from_secs(5)),
+                "VM startup failed"
+            );
+            sleep(Duration::from_millis(750)).await;
+        }
+    }
+
+    fn ready(&self, ticket: &Ticket, state: &unit::State) -> Result<String> {
+        files::require_current(&self.root, ticket)?;
+        let notice = files::ready(&self.root, ticket)?;
+        state.validate(ticket, &notice)?;
+        unit::check_workload(&self.executable, ticket, state)?;
+        Ok(notice.id)
+    }
+
+    async fn stop(&self, clean: bool) -> Result<()> {
+        let _change = self.changes.lock().await;
+        ensure!(
+            files::service_id(&self.root)? == self.service,
+            "Service pin changed"
+        );
+        let state = unit::show(self.service).await?;
+        // A delayed cleanup must not stop a replacement instance.
+        ensure!(!clean || !state.live(), "cannot clean an active VM");
+        let Some(current) = files::current(&self.root)? else {
+            ensure!(!state.live(), "unmanaged live unit");
+            return Ok(());
+        };
+        ensure!(
+            current.ticket.service == self.service,
+            "unrelated VM cursor"
+        );
+        if state.live() && state.pid > 0 {
+            unit::check_workload(&self.executable, &current.ticket, &state)?;
+        }
+        files::record(&self.root, &current.ticket, true)?;
+        if state.live() {
+            unit::stop(self.service).await?;
+        }
+        ensure!(!unit::show(self.service).await?.live(), "VM still running");
+        if clean {
+            files::clean(&self.root, &current.ticket)?;
+        }
+        Ok(())
+    }
+
+    async fn dispatch(&self, req: Request, uid: u32) -> Result<Value> {
+        match req.action {
+            Action::Start => self.start(&req, uid).await?,
+            Action::Stop | Action::Clean => self.stop(req.action == Action::Clean).await?,
+            Action::ReadReady => {
+                let (ticket, _) = self.ticket(&req, uid)?;
+                let state = unit::show(self.service).await?;
+                let id = self.ready(&ticket, &state)?;
+                let after = unit::show(self.service).await?;
+                ensure!(after == state, "VM changed during ready read");
+                files::require_current(&self.root, &ticket)?;
+                return Ok(json!({"ok": true, "id": id}));
+            }
+            Action::Status | Action::List => {
+                let state = unit::show(self.service).await?;
+                // A status line by itself is not an authenticated readiness record.
+                let trusted = state.running()
+                    && files::current(&self.root)?
+                        .filter(|c| c.ticket.service == self.service && !c.retired)
+                        .is_some_and(|c| self.ready(&c.ticket, &state).is_ok());
+                let status = state.display(self.service, req.action == Action::List, trusted);
+                return Ok(json!({"ok": true, "status": status}));
+            }
+        }
+        Ok(json!({"ok": true}))
+    }
+
+    async fn receive(&self, socket: &mut UnixStream) -> Result<Value> {
+        let (request, uid) = timeout(Duration::from_secs(10), async {
+            let creds = socket.peer_cred()?;
+            let mut raw = Vec::new();
+            socket.take(MAX_REQUEST + 1).read_to_end(&mut raw).await?;
+            let req = Request::parse(&raw, self.service)?;
+            let agent = unit::agent(&self.root).await?;
+            ensure!(
+                creds.pid().and_then(|p| u32::try_from(p).ok()) == Some(agent.pid)
+                    && creds.uid() == agent.uid
+                    && creds.gid() == agent.gid,
+                "unauthorized control peer"
+            );
+            ensure!(
+                files::service_id(&self.root)? == self.service,
+                "Service pin changed"
+            );
+            Ok::<_, anyhow::Error>((req, agent.uid))
+        })
+        .await??;
+        let wait = match request.action {
+            Action::Start => Duration::from_secs(2140),
+            Action::Stop | Action::Clean => Duration::from_secs(110),
+            _ => Duration::from_secs(12),
+        };
+        timeout(wait, self.dispatch(request, uid)).await?
+    }
+}
+
+fn should_start(previous: Option<&Cursor>, next: &Ticket, live: bool) -> Result<bool> {
+    if let Some(c) = previous {
+        ensure!(c.ticket.service == next.service, "wrong Service cursor");
+        if c.ticket.operation_id == next.operation_id {
+            ensure!(
+                c.ticket == *next && !c.retired && live,
+                "retired or changed operation"
+            );
+            return Ok(false);
+        }
+        ensure!(next.revision > c.ticket.revision, "stale operation");
+    }
+    ensure!(!live, "another VM operation is active");
+    Ok(true)
+}
+
+/// Run the systemd control broker as a dedicated root service. The executable
+/// and authorized Service ID are local decisions, never supplied by the peer.
+pub async fn serve(root: &Path, service: Uuid) -> Result<()> {
+    files::check_root(root)?;
+    ensure!(
+        files::service_id(root)? == service && !service.is_nil(),
+        "wrong Service pin"
+    );
+    let executable = std::env::current_exe()?;
+    files::check_executable(&executable)?;
+    let path = root.join("agent/control.sock");
+    let _guard = files::singleton(root)?;
+    if let Ok(md) = path.symlink_metadata() {
+        ensure!(
+            md.file_type().is_socket() && md.uid() == 0,
+            "unsafe socket path"
+        );
+        match UnixStream::connect(&path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => fs::remove_file(&path)?,
+            _ => bail!("control endpoint in use"),
+        }
+    }
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let mut group = None;
+    let mut refresh = tokio::time::interval(Duration::from_secs(2));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let broker = Arc::new(Broker {
+        root: root.to_owned(),
+        service,
+        executable,
+        changes: Mutex::new(()),
+        starts: Semaphore::new(4),
+    });
+    let permits = Arc::new(Semaphore::new(24));
+    loop {
+        tokio::select! {
+            _ = refresh.tick() => {
+                let next = unit::agent(root).await.ok().map(|agent| agent.gid);
+                if group != next {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                    std::os::unix::fs::chown(&path, Some(0), Some(next.unwrap_or(0)))?;
+                    if next.is_some() {
+                        fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
+                    }
+                    group = next;
+                }
+            }
+            accepted = listener.accept() => {
+                let (mut socket, _) = accepted?;
+                let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
+                let broker = broker.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let reply = broker.receive(&mut socket).await.unwrap_or_else(|_| json!({"ok": false}));
+                    if let Ok(bytes) = serde_json::to_vec(&reply) && bytes.len() <= 8192 {
+                        let _ = timeout(Duration::from_secs(2), socket.write_all(&bytes)).await;
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn provider(root: &Path) -> Result<String> {
+    let path = root.join("agent/provider");
+    let md = path.symlink_metadata()?;
+    ensure!(
+        md.is_file()
+            && md.uid() == 0
+            && md.nlink() == 1
+            && md.mode() & 0o022 == 0
+            && md.len() <= 256,
+        "unsafe provider pin"
+    );
+    let domain = fs::read_to_string(path)?.trim().to_owned();
+    ensure!(
+        actr_protocol::uri::ActrUri::from_domain(&domain)?.domain() == domain,
+        "invalid provider pin"
+    );
+    Ok(domain)
+}
+
+pub(crate) fn assignment(
+    root: &Path,
+    path: &Path,
+) -> Result<(Uuid, Uuid, u64, asp_protocol::Deployment)> {
+    files::check_root(root)?;
+    let service = files::service_id(root)?;
+    let bytes = files::read_snapshot(root, path)?;
+    let t = files::ticket(&bytes, service)?;
+    let domain = provider(root)?;
+    ensure!(
+        path == files::snapshot_path(root, &t)
+            && t.realm.split_once('@').is_some_and(|(_, d)| d == domain),
+        "unapproved deployment"
+    );
+    files::require_current(root, &t)?;
+    Ok((
+        t.service,
+        t.operation_id,
+        t.revision,
+        serde_json::from_slice(&bytes)?,
+    ))
+}
+
+/// Publish readiness only after supervised launch, current admission, verified
+/// model publication and engine placement. This does not issue a session grant.
+pub fn notify_ready(root: &Path, deployment: &Path, actor_id: &str) -> Result<()> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixDatagram},
+    };
+    files::check_root(root)?;
+    let service = files::service_id(root)?;
+    let ticket = files::ticket(&files::read_snapshot(root, deployment)?, service)?;
+    ensure!(
+        deployment == files::snapshot_path(root, &ticket),
+        "unexpected deployment path"
+    );
+    files::require_current(root, &ticket)?;
+    let notice = Ready {
+        ticket: ticket.clone(),
+        id: actor_id.to_owned(),
+        pid: std::process::id(),
+        invocation: std::env::var("INVOCATION_ID")?,
+    };
+    unit::check_notice(&ticket, &notice)?;
+    let sock = std::env::var_os("NOTIFY_SOCKET").context("missing notify socket")?;
+    let addr = if let Some(abstract_name) = sock.as_encoded_bytes().strip_prefix(b"@") {
+        SocketAddr::from_abstract_name(abstract_name)?
+    } else {
+        ensure!(Path::new(&sock).is_absolute(), "invalid notify socket");
+        SocketAddr::from_pathname(&sock)?
+    };
+    files::save_ready(root, &notice)?;
+    let frame = format!("READY=1\nSTATUS={}", ticket.status());
+    let sent = UnixDatagram::unbound()?.send_to_addr(frame.as_bytes(), &addr)?;
+    ensure!(sent == frame.len(), "truncated readiness notification");
+    Ok(())
+}
+
+pub(crate) async fn offline_service(root: &Path) -> Result<Uuid> {
+    files::check_root(root)?;
+    let service = files::service_id(root)?;
+    ensure!(
+        !unit::show(service).await?.live(),
+        "stop the managed workload before reconciliation"
+    );
+    Ok(service)
+}
+
+pub(crate) async fn maintenance_lock(
+    root: &Path,
+    owner: &asp_protocol::accelerator::Owner,
+) -> Result<fs::File> {
+    files::check_root(root)?;
+    let lock = files::singleton(root)?;
+    let service = offline_service(root).await?;
+    let cursor = files::current(root)?.context("missing last operation")?;
+    ensure!(
+        cursor.retired
+            && service == owner.service_id
+            && cursor.ticket.service == service
+            && cursor.ticket.operation_id == owner.operation_id
+            && cursor.ticket.revision == owner.revision,
+        "maintenance requires the stopped operation"
+    );
+    Ok(lock)
+}

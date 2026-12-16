@@ -1,0 +1,247 @@
+//! Explicit public-data Test composition. The signer remains inside Loran.
+use actr_protocol::uri::parse_realm_name;
+use anyhow::{Context, Result, ensure};
+use issuer::{
+    app_profile::{AppProfiles, ProviderEndpoints},
+    signer_client_wrapper::SignerClientWrapper,
+};
+use signer::GrpcClientConfig;
+use std::{fs, os::unix::fs::MetadataExt, path::Path};
+
+pub(super) async fn authority(config: &Path, realm: &str) -> Result<(AppProfiles, [u8; 32])> {
+    let audience = parse_realm_name(realm)?.domain().to_owned();
+    let provider = fs::read_to_string(std::env::current_dir()?.join("provider"))?;
+    ensure!(provider.trim() == audience, "unapproved Realm provider");
+    let meta = config.symlink_metadata()?;
+    ensure!(
+        config.is_absolute()
+            && config.canonicalize()? == config
+            && config.starts_with("/data")
+            && meta.is_file()
+            && meta.uid() == 0
+            && meta.mode() & 0o027 == 0
+            && meta.len() <= 64 * 1024,
+        "unsafe local Signer configuration"
+    );
+    let cfg: toml::Value = toml::from_str(&fs::read_to_string(config)?)
+        .map_err(|_| anyhow::anyhow!("invalid Signer configuration"))?;
+    let psk = cfg
+        .get("loran_shared_key")
+        .and_then(toml::Value::as_str)
+        .filter(|s| (32..=4096).contains(&s.len()))
+        .context("missing Signer policy")?;
+    let signer = SignerClientWrapper::new(GrpcClientConfig {
+        endpoint: "http://127.0.0.1:19450".into(),
+        loran_shared_key: psk.to_owned(),
+        timeout_seconds: 5,
+        enable_tls: false,
+        tls_domain: None,
+        ca_cert: None,
+        client_cert: None,
+        client_key: None,
+    });
+    let (_, public) = signer
+        .ensure_named_key(&format!("realm-verifier:{realm}"))
+        .await?;
+    let profiles = AppProfiles::new(
+        ProviderEndpoints {
+            provider_id: audience.clone(),
+            issuer_url: format!("https://{audience}/issuer"),
+            signaling: vec![],
+            ice: vec![],
+            apps_base: format!("https://{audience}/actr/apps/"),
+        },
+        signer,
+        600,
+        std::env::current_dir()?.join("records"),
+    );
+    profiles.ensure_signing_keys().await?;
+    Ok((profiles, public))
+}
+
+use crate::hardware::Hardware;
+use actr_protocol::{
+    app_profile::jcs,
+    signed_json,
+    verifier::{compute::execution::Deployment, hash_bytes},
+};
+use asp_protocol::local::SignedRelease;
+use ed25519_dalek::VerifyingKey;
+use loran_asp::store::Store;
+use loran_server::service::http::attestation::{
+    live::{self, Settings},
+    provider::{Measurements, Policy, launch_digest},
+};
+use nahwa_appraiser::{Config, PinnedFile};
+use nahwa_evidence::{hex_bytes, profile::cloud_h20};
+use serde::{Deserialize, Serialize};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use std::{sync::Arc, time::Duration};
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Reference {
+    mrtd: String,
+    rtmrs: [String; 4],
+    ccel_digest: String,
+    service_td: String,
+    device_digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Endorsements {
+    model: String,
+    driver: String,
+    vbios: String,
+    cli_sha256: String,
+    lib_sha256: String,
+    collateral_origin: String,
+    development_deployment: Option<String>,
+    missing_expiry_deployment: Option<String>,
+}
+
+fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
+    let path = dir.join(name);
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        path.is_absolute()
+            && path.canonicalize()? == path
+            && path.starts_with("/data")
+            && meta.is_file()
+            && meta.nlink() == 1
+            && meta.uid() == 0
+            && meta.mode() & 0o022 == 0
+            && (1..=512 * 1024).contains(&meta.len()),
+        "untrusted verification input"
+    );
+    Ok(fs::read(path)?)
+}
+fn json<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<T> {
+    Ok(serde_json::from_value(signed_json::parse(&read(
+        dir, name,
+    )?)?)?)
+}
+
+pub(super) async fn serve(config: &Path, dir: &Path, vendor: &Path, operator: &str) -> Result<()> {
+    let root = std::env::current_dir()?;
+    let authority_dir = root.parent().context("missing Test service")?;
+    ensure!(
+        authority_dir.starts_with("/data")
+            && authority_dir.canonicalize()? == authority_dir
+            && config == authority_dir.join("config/loran.toml")
+            && dir.parent() == Some(root.as_path())
+            && dir.is_dir()
+            && dir.metadata()?.uid() == 0
+            && dir.metadata()?.mode() & 0o022 == 0
+            && vendor.starts_with(authority_dir)
+            && vendor.canonicalize()? == vendor,
+        "unexpected Test service layout"
+    );
+    let operator = VerifyingKey::from_bytes(&hex_bytes(operator)?)?;
+    let deployment: Deployment = json(dir, "deployment.json")?;
+    let signature = read(dir, "deployment.sig")?;
+    deployment
+        .verify(&operator, &signature, actr_protocol::verifier::now_ms())
+        .map_err(anyhow::Error::msg)?;
+    let reference: Reference = json(dir, "reference.json")?;
+    let endorsements: Endorsements = json(dir, "endorsements.json")?;
+    ensure!(
+        hash_bytes(jcs(&serde_json::json!(reference)).as_bytes()) == deployment.reference,
+        "different measured reference"
+    );
+    let release: SignedRelease = json(dir, "approval.json")?;
+    let profile = read(dir, "profile.json")?;
+    let (profiles, public) = authority(config, &deployment.realm).await?;
+    ensure!(
+        deployment.verifier == public,
+        "unexpected verifier identity"
+    );
+    let scope = hex::encode(deployment.digest().map_err(anyhow::Error::msg)?);
+    let development = endorsements.development_deployment.as_ref() == Some(&scope);
+    let policy = Policy {
+        pool_id: deployment.pool,
+        realm: deployment.realm.clone(),
+        service_id: deployment.service,
+        profile_sequence: deployment.profile_sequence,
+        deployment_digest: deployment.digest().map_err(anyhow::Error::msg)?,
+        release_digest: deployment.release,
+        profile: cloud_h20(deployment.reference),
+        measurements: Measurements {
+            launch: launch_digest(
+                &reference.mrtd,
+                &reference.rtmrs,
+                Some(&reference.service_td),
+            )?,
+            device: hex_bytes(&reference.device_digest)?,
+            model: endorsements.model,
+            driver: endorsements.driver,
+            firmware: endorsements.vbios,
+        },
+        boot_digest: hex_bytes(&reference.ccel_digest)?,
+        // NVAT authenticates all three chains, but exposes no OCSP nextUpdate.
+        // Loran records this exception only under the public Test policy.
+        allow_unknown_accelerator_expiry: development
+            && endorsements.missing_expiry_deployment.as_ref() == Some(&scope),
+    };
+    let records = root.join("records");
+    let provider = Arc::new(Hardware::new(
+        Config {
+            nvattest: PinnedFile {
+                path: vendor.join("bin/nvattest"),
+                sha256: hex_bytes(&endorsements.cli_sha256)?,
+            },
+            libnvat: PinnedFile {
+                path: vendor.join("lib/x86_64-linux-gnu/libnvat.so.2"),
+                sha256: hex_bytes(&endorsements.lib_sha256)?,
+            },
+            service_td: Some(hex_bytes(&reference.service_td)?),
+            work_dir: records.clone(),
+            pccs_url: endorsements.collateral_origin,
+        },
+        deployment.reference,
+    )?);
+    let conn = |path: &Path| {
+        SqliteConnectOptions::new()
+            .filename(path)
+            .busy_timeout(Duration::from_secs(3))
+    };
+    let pool = || {
+        SqlitePoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(5))
+    };
+    let identities = pool()
+        .connect_with(conn(&authority_dir.join("state/loran.db")).read_only(true))
+        .await?;
+    let ledger = pool()
+        .connect_with(conn(&records.join("compute.sqlite")).create_if_missing(true))
+        .await?;
+    let asp_path = authority_dir.join("state/asp/asp.sqlite3");
+    ensure!(asp_path.symlink_metadata()?.is_file(), "missing ASP state");
+    let asp = Arc::new(Store::open(&asp_path)?);
+    let router = live::router(Settings {
+        operator,
+        deployment,
+        deployment_signature: signature.as_slice().try_into()?,
+        release,
+        profile,
+        policy,
+        profiles,
+        provider,
+        asp,
+        identities,
+        records: ledger,
+        allow_development_credentials: development,
+    })
+    .await?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 29445)).await?;
+    eprintln!("Test compute authority listening");
+    let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            stop.recv().await;
+        })
+        .await?;
+    Ok(())
+}

@@ -1,0 +1,336 @@
+//! Trusted launcher for a single operator-approved ASP operation.
+//! Separate processes own enrollment, Hyper, the supervisor and the Guest.
+mod authority;
+mod boot;
+mod sessions;
+use crate::{
+    assessment,
+    authority::Client,
+    bundle, control,
+    guest::{Guest, GuestListener},
+    inventory,
+    package::{self, Package},
+    relay::{self, Relay},
+    rpc,
+    runtime::Runtime,
+    sandbox::{self, Sandbox},
+    slot::Slot,
+    transport::RelayTransport,
+    view::Volume,
+};
+use actr_protocol::verifier::{
+    compute::execution::{Deployment, Grant, Launch, Registration},
+    hash_bytes, now_ms,
+};
+use anyhow::{Context, Result, ensure};
+use asp_protocol::accelerator::Owner;
+use authority::Auth;
+use boot::Boot;
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use nahwa_evidence::hex_bytes;
+use nahwa_gpu::{Assignment, device::PrivateDevices};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::{sleep, timeout},
+};
+use uuid::Uuid;
+
+#[derive(Default)]
+struct Running {
+    relay: Option<Arc<Relay>>,
+    runtime: Option<Runtime>,
+    volume: Option<Volume>,
+    sandbox: Option<Sandbox>,
+    devices: Option<PrivateDevices>,
+    guest: Option<Guest>,
+    registered: bool,
+}
+
+impl Running {
+    async fn execute(&mut self, b: &Boot, mut package: Package, slot: &Slot) -> Result<()> {
+        let a = &b.accounts;
+        slot.check()?;
+        let runtime = self
+            .runtime
+            .insert(Runtime::mount(&b.run, package.runtime_digest()).context("mount runtime")?);
+        let volume = self.volume.insert(
+            Volume::mount(
+                &b.run.join("volume"),
+                package.model_views()?,
+                a.guest_uid,
+                a.guest_gid,
+            )
+            .context("mount verified model resources")?,
+        );
+        volume.check()?;
+        ensure!(
+            !b.run.join("volume/model").try_exists()?,
+            "premature model exposure"
+        );
+        eprintln!("Runtime mounted. Model hidden pending verified admission");
+        let relay = self.relay.insert(
+            b.start_relay(&package)
+                .await
+                .context("managed runtime registration")?,
+        );
+        slot.check()?;
+        let listener = GuestListener::bind(&b.run, a.guest_uid, a.guest_gid, &b.verifier)?;
+        let devices = self
+            .devices
+            .insert(slot.private_devices(&b.run.join("grant"), a.guest_uid)?);
+        let (spec, measurement) = b.sandbox(slot, runtime).context("authorized mount plan")?;
+        let sandbox = self
+            .sandbox
+            .insert(Sandbox::start(spec, devices).context("OCI supervisor startup")?);
+        let guest = self.guest.insert(
+            listener
+                .accept(b.instance, b.deployment.model, slot.generation())
+                .await?,
+        );
+        sandbox
+            .bind(guest.pid(), guest.opener(), devices)
+            .context("bind Guest process")?;
+        let mut host = Host {
+            runtime,
+            sandbox,
+            devices,
+            volume,
+            slot,
+            guest,
+        };
+        host.check(b)?;
+        let auth = Auth::register(b, host.guest, relay.clone(), slot, measurement)
+            .await
+            .context("register live Service with Loran")?;
+        self.registered = true;
+        eprintln!("Managed identity and live accelerator assignment verified");
+        let mut grant = auth
+            .admission(host.guest, volume, None)
+            .await
+            .context("runtime admission")?;
+        host.check(b)?;
+        ensure!(
+            b.run.join("volume/model").is_dir(),
+            "model publication failed"
+        );
+        eprintln!(
+            "{}",
+            json!({"event":"authorized-resources","model_bytes":package.model_bytes(),
+            "runtime_bytes":package.runtime_bytes(),"archive":hex::encode(b.deployment.archive)})
+        );
+        host.guest
+            .load_public()
+            .await
+            .context("load admitted model")?;
+        let start = Instant::now();
+        loop {
+            ensure!(
+                start.elapsed() < Duration::from_secs(1450),
+                "engine readiness deadline"
+            );
+            sleep(Duration::from_secs(3)).await;
+            host.check(b)?;
+            auth.relay.live()?;
+            auth.current(&grant)
+                .await
+                .context("runtime authorization while loading")?;
+            if grant.claims.not_after_ms.saturating_sub(now_ms()) < 165_000 {
+                grant = auth.admission(host.guest, volume, Some(&grant)).await?;
+            }
+            if host.guest.health().await? {
+                break;
+            }
+        }
+        let engine = host.engine(b).context("exclusive engine and bundled ABI")?;
+        if b.spec.front_mode == "co-located" {
+            auth.viewer().await.context("independent Viewer")?;
+            eprintln!("Independent Viewer Front connected to the managed Service");
+        }
+        host.check(b)?;
+        auth.ready(&grant).await?;
+        let endpoint = sessions::Endpoint::bind(b)?;
+        control::notify_ready(&b.root, &b.snapshot, relay.actor_id())?;
+        eprintln!(
+            "{}",
+            json!({"event":"ready","gpu_memory_mib":engine.2,"private_devices":true,
+           "direct_archive":true,"profile":"actr.container/1"})
+        );
+        endpoint.run(&auth, &mut host, grant, engine).await
+    }
+
+    async fn cleanup(&mut self, b: &Boot, slot: &Slot) -> Result<()> {
+        // Fence before removing any mount and before a replacement can acquire.
+        let mut drained = slot.fence().is_ok();
+        if let Some(vol) = &self.volume {
+            vol.fence()
+        }
+        if self.registered {
+            let revoked = b
+                .client
+                .call("invalidate", json!({"instance":b.instance}))
+                .await;
+            if !matches!(revoked,Ok(ref answer) if answer["ok"]==true) {
+                eprintln!("Live grant invalidation was not acknowledged");
+            }
+        }
+        if let Some(mut guest) = self.guest.take() {
+            let closed = timeout(Duration::from_secs(19), async {
+                guest.fence().await?;
+                guest.revoke().await
+            })
+            .await;
+            if !matches!(closed, Ok(Ok(()))) {
+                eprintln!("Guest control closed before graceful exit")
+            }
+        }
+        if let Some(mut sandbox) = self.sandbox.take() {
+            if let Err(e) = sandbox.shutdown() {
+                eprintln!("Sandbox shutdown: {e}");
+                drained = false;
+            }
+        }
+        if let Some(relay) = self.relay.take() {
+            let mut relay = relay;
+            for _ in 0..30 {
+                if Arc::get_mut(&mut relay).is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
+            match Arc::try_unwrap(relay) {
+                Ok(mut r) => {
+                    if let Err(e) = r.shutdown().await {
+                        eprintln!("Relay shutdown: {e}");
+                        drained = false;
+                    }
+                }
+                Err(_) => {
+                    eprintln!("Relay still referenced");
+                    drained = false;
+                }
+            }
+        }
+        if let Some(devices) = self.devices.take() {
+            if let Err(e) = devices.release() {
+                eprintln!("Device removal: {e}");
+                drained = false;
+            }
+        }
+        if let Some(view) = self.volume.take() {
+            if let Err(e) = view.unmount() {
+                eprintln!("Model unmount: {e}");
+                drained = false;
+            }
+        }
+        if let Some(rt) = self.runtime.take() {
+            if let Err(e) = rt.unmount() {
+                eprintln!("Runtime unmount: {e}");
+                drained = false;
+            }
+        }
+        let group = Path::new("/sys/fs/cgroup/system.slice").join(format!("{}.service", b.unit));
+        match std::fs::read_to_string(group.join("cgroup.events")) {
+            Ok(events) => drained &= events.lines().any(|s| s == "populated 0"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => drained = false,
+        }
+        ensure!(drained, "incomplete drain");
+        Ok(())
+    }
+}
+
+struct Host<'a> {
+    runtime: &'a Runtime,
+    sandbox: &'a mut Sandbox,
+    devices: &'a PrivateDevices,
+    volume: &'a Volume,
+    slot: &'a Slot,
+    guest: &'a mut Guest,
+}
+impl Host<'_> {
+    fn check(&mut self, b: &Boot) -> Result<()> {
+        b.check()?;
+        self.slot.check()?;
+        self.guest.check_live()?;
+        self.runtime.check()?;
+        self.volume.check()?;
+        self.sandbox.live(self.devices)?;
+        self.slot.check()
+    }
+    fn engine(&mut self, b: &Boot) -> Result<(u32, u64, u64)> {
+        self.check(b)?;
+        let engine =
+            b.inventory
+                .engine(self.devices, self.sandbox.cgroup(), self.sandbox.network())?;
+        let root = self.runtime.root();
+        let drivers = bundle::driver_files()?;
+        let driver = &drivers
+            .iter()
+            .find(|(name, _)| *name == "libcuda.so.1")
+            .context("missing approved CUDA driver")?
+            .1;
+        let observed = nahwa_integrity::tree::verify_engine(
+            engine.pid,
+            b.accounts.guest_uid,
+            &root.join("usr/bin/python3.12"),
+            &[
+                &b.run.join("driver-view/libc.so.6"),
+                &b.run.join("driver-view/libpython3.12.so.1.0"),
+                &bundle::engine_library(root, &b.spec.runtime_dir)?,
+                driver,
+            ],
+            &nahwa_integrity::tree::EngineMounts {
+                library_view: &b.run.join("driver-view"),
+                volume: &b.run.join("volume"),
+                drivers: &drivers,
+            },
+        )?;
+        self.check(b)?;
+        Ok((engine.pid, observed.start_ticks(), engine.gpu_mib))
+    }
+}
+
+/// Called in a fresh notify unit. Never accept an Agent-selected command line.
+pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
+    let mut stop = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let b = Boot::prepare(root, deployment).context("authenticate local inputs")?;
+    let cancelled = AtomicBool::new(false);
+    let package = tokio::select! {
+        biased;
+        _=stop.recv()=>return Ok(()),
+        _=interrupt.recv()=>return Ok(()),
+        result=b.package(&cancelled)=>result.context("local signed package")?,
+    };
+    let plan = b.inventory.plan(root)?;
+    let slot = Slot::acquire(b.client.clone(), b.assignment()?, plan)
+        .await
+        .context("acquire exclusive accelerator")?;
+    let mut service = Running::default();
+    let result = tokio::select! {
+        biased;
+        _=stop.recv()=>Ok(()),
+        _=interrupt.recv()=>Ok(()),
+        _=slot.revoked()=>Err(anyhow::anyhow!("accelerator revoked")),
+        result=service.execute(&b,package,&slot)=>result,
+    };
+    cancelled.store(true, Ordering::Release);
+    if let Err(ref err) = result {
+        eprintln!("Workload failed: {err:#}")
+    }
+    let drained = service.cleanup(&b, &slot).await;
+    let released = slot.shutdown(drained.is_ok()).await;
+    drained?;
+    released.context("release exclusive accelerator")?;
+    eprintln!("Accelerator released after complete drain");
+    result
+}

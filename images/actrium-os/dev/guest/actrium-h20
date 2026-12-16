@@ -1,0 +1,15 @@
+#!/bin/sh
+# Do not change CC mode, readiness or lease state. Keep device access privileged.
+set -eu
+test -c /dev/tdx_guest
+modprobe nvidia
+modprobe nvidia_uvm
+nvidia-modprobe -c 0
+nvidia-modprobe -u
+for device in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm; do
+    test -c "$device"
+    chown root:root "$device"
+    chmod 0600 "$device"
+done
+test "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader)" = 'NVIDIA H20, 580.178.04'
+echo "ACTRIUM_H20_PRESENT admission=none"

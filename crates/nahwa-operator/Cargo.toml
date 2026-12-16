@@ -1,0 +1,26 @@
+[package]
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+name = "nahwa-operator"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+actr-protocol.workspace = true
+asp-protocol.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+uuid.workspace = true
+nahwa-launcher = { path = "../nahwa-launcher" }
+tokio = { workspace = true, features = ["full"] }
+anyhow.workspace = true
+hex.workspace = true
+nahwa-evidence = { path = "../nahwa-evidence" }
+serde_json.workspace = true
+nahwa-appraiser = { path = "../nahwa-appraiser" }
+sha2.workspace = true
+tempfile.workspace = true

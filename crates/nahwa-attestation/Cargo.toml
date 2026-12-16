@@ -1,0 +1,18 @@
+[package]
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+name = "nahwa-attestation"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+actr-protocol = { workspace = true, features = ["oci-ipc"] }
+ed25519-dalek.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+ring = "0.17"
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,362 @@
+#!/usr/bin/python3 -I
+"""Build and qualify, or independently reverify, an offline Actrium OS prerelease."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import pwd
+import re
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tomllib
+import uuid
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+BASE = Path(__file__).resolve().parent
+DEV = BASE / "dev"
+sys.path.insert(0, str(DEV))
+import prerelease as preview
+from stage import BUILD, DRIVER, SPEC, digest, driver_payloads, require
+from export import verify as readback
+
+SECURE = ("nvme", "virtio", "bad-uki", "bad-root", "bad-runtime",
+          "bad-tree", "missing-runtime", "duplicate-root")
+DIRECT = ("bad-digest", "bad-offset", "duplicate", "bad-runtime-signature")
+RUN = {"work", "key", "cert", "qemu_tools", "qemu_user"}
+INPUTS = {"seed", "tools", "modules", "actrium", "driver_root", "pins",
+          "mkosi", "keys", "output"}
+PYTHON = "/usr/bin/python3"
+SYSTEM = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def load(config, mode):
+    with config.open("rb") as src:
+        data = tomllib.load(src)
+    operation = mode if mode != "inspect" else ("build" if "build" in data else "verify")
+    require(set(data) - {"digests"} == {"run", operation}, "expected run and one operation")
+    fields = {"run": (RUN, {"exclude_markers"}), "build": (INPUTS, {"jobs"}),
+              "verify": ({"release", "release_sha256"}, set())}
+    for section in ("run", operation):
+        obj = data[section]
+        required, optional = fields[section]
+        require(isinstance(obj, dict) and required <= obj.keys() <= required | optional,
+                f"missing or unsupported {section} settings")
+        for name, value in obj.items():
+            if name == "jobs":
+                require(type(value) is int and 1 <= value <= 32, "invalid jobs")
+            elif name == "release_sha256":
+                require(isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value),
+                        "missing external release digest")
+            elif name == "qemu_user":
+                require(isinstance(value, str) and value, "missing QEMU user")
+            else:
+                require(isinstance(value, str) and Path(value).is_absolute()
+                        and ":" not in value and value.isprintable(), f"invalid {name} path")
+                fresh = name in ("work", "output")
+                path = Path(value)
+                require(path.resolve(strict=not fresh) == path, f"noncanonical {name} path")
+                if fresh:
+                    require(path.parent.is_dir() and not os.path.lexists(path),
+                            f"expected a fresh {name} directory")
+                obj[name] = path
+    host = data["run"]
+    plans = [host["work"]]
+    private = [host["qemu_tools"]]
+    if operation == "build":
+        b = data["build"]
+        plans.append(b["output"])
+        private += [b[k] for k in ("keys", "seed", "tools", "modules", "actrium")]
+        private.append(b["mkosi"].parent.parent)
+    else:
+        private.append(data["verify"]["release"])
+    require(len(set(plans)) == len(plans) and not any(
+        path.is_relative_to(source) for path in plans for source in private
+    ), "outputs must be separate from each other and from inputs")
+    return data
+
+
+def tree_digest(root, names=()):
+    """Commit relative names, modes, contents and link text without following links."""
+    h = hashlib.sha256()
+    require(root.is_dir() and not root.is_symlink(), "invalid cached directory")
+    paths = (root / name for name in names) if names else root.rglob("*")
+    for path in sorted(paths):
+        meta = path.lstat()
+        if names:
+            require(stat.S_ISREG(meta.st_mode) and path.resolve(strict=True) == path,
+                    "expected canonical regular cache input")
+        if stat.S_ISREG(meta.st_mode):
+            value = digest(path)
+        elif stat.S_ISLNK(meta.st_mode):
+            value = os.readlink(path)
+        else:
+            require(stat.S_ISDIR(meta.st_mode), "special file in tool inputs")
+            value = None
+        h.update(json.dumps([path.relative_to(root).as_posix(), meta.st_mode, value],
+                            separators=(",", ":")).encode() + b"\n")
+    return h.hexdigest()
+
+
+def inventory(config):
+    host = config["run"]
+    pins = {"key": digest(host["key"]), "cert": digest(host["cert"]),
+            "qemu_tools": tree_digest(host["qemu_tools"])}
+    if "exclude_markers" in host:
+        pins["exclude_markers"] = digest(host["exclude_markers"])
+    if "build" in config:
+        b = config["build"]
+        seed = b["seed"]
+        out = seed / "out"
+        expected = {"distribution": BUILD["distribution"], "release": BUILD["release"],
+                    "architecture": BUILD["architecture"], "output_format": "tar"}
+        meta, = out.glob("*.manifest")
+        manifest = json.loads(meta.read_bytes())
+        require(expected.items() <= manifest["config"].items(), "incompatible base seed")
+        tar = meta.with_suffix(".tar")
+        require(tar.is_file() and not tar.is_symlink() and not meta.is_symlink(),
+                "expected a regular seed and manifest")
+        mkosi = b["mkosi"]
+        require(mkosi.name == "mkosi" and mkosi.parent.name == "bin",
+                "expected the pinned mkosi source tree's bin/mkosi")
+        drivers = ["usr/bin/nvidia-smi", "usr/bin/nvidia-modprobe"]
+        drivers += [f"usr/lib/firmware/nvidia/{DRIVER}/{f}.bin" for f in ("gsp_ga10x", "gsp_tu10x")]
+        drivers += [f"usr/lib/x86_64-linux-gnu/{file}" for file in driver_payloads()]
+        pins.update(
+            seed=tree_digest(out, (meta.name, tar.name)),
+            tools_tree=tree_digest(seed / "config/mkosi.tools"),
+            tools_manifest=digest(seed / "config/mkosi.tools.manifest"),
+            tools=tree_digest(b["tools"]), pins=digest(b["pins"]),
+            sysusers=digest(b["actrium"] / SPEC["asp"]["source_dir"] / "asp.sysusers"),
+            modules=tree_digest(b["modules"], ("nvidia.ko", "nvidia-uvm.ko")),
+            driver=tree_digest(b["driver_root"], drivers),
+            mkosi=tree_digest(mkosi.parent.parent),
+        )
+    return pins
+
+
+def check_pins(found, approved):
+    require(isinstance(approved, dict) and approved.keys() == found.keys(),
+            "expected the exact independently approved [digests] inventory")
+    for label, value in found.items():
+        require(value == approved[label], f"input digest mismatch for {label}")
+
+
+def run(*command):
+    subprocess.run(command, check=True, stdin=subprocess.DEVNULL)
+
+
+def sandbox(qa, state, uid, gid):
+    # Mount only the selected payloads, guest firmware and emulator dependencies.
+    # Drop the host identity before invoking either firmware tooling or QEMU.
+    require(uid > 0 and gid > 0, "unprivileged QEMU account required")
+    return [
+        "bwrap", "--die-with-parent", "--new-session", "--clearenv",
+        "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-pid",
+        "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/sbin", "/sbin", "--proc", "/proc", "--dev", "/dev",
+        "--tmpfs", "/tmp", "--ro-bind", qa / "sdk", "/sdk",
+        "--ro-bind", qa / "inputs", "/inputs",
+        "--ro-bind", qa / "tools", "/tools",
+        "--bind", state, "/state", "--chdir", "/",
+        "--setenv", "PATH", "/tools/usr/bin:" + SYSTEM,
+        "--setenv", "HOME", "/state", "--setenv", "TMPDIR", "/state",
+        "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+        "--setenv", "PYTHONPATH", "/tools/usr/lib/python3/dist-packages",
+        "--setenv", "LD_LIBRARY_PATH", "/tools/usr/lib/x86_64-linux-gnu",
+        "--setenv", "QEMU_MODULE_DIR", "/tools/usr/lib/x86_64-linux-gnu/qemu",
+        "--cap-drop", "ALL", "--cap-add", "CAP_SETUID", "--cap-add", "CAP_SETGID",
+        "--", "/usr/bin/setpriv", f"--reuid={uid}", f"--regid={gid}",
+        "--clear-groups", "--no-new-privs",
+        # Enter the 0700 work directory only after dropping credentials.
+        "/bin/sh", "-ec", 'cd /state && exec "$@"', "qa",
+    ]
+
+
+def boot(host, release, raw):
+    """Enroll the UKI anchor in disposable variables and isolate each boot."""
+    qa = host["work"] / "qemu"
+    qa.mkdir(mode=0o700)
+    user = pwd.getpwnam(host["qemu_user"])
+    uid, gid = user.pw_uid, user.pw_gid
+    tools = host["qemu_tools"]
+
+    def isolated(name):
+        state = qa / name
+        state.mkdir(mode=0o700)
+        os.chown(state, uid, gid)
+        return sandbox(qa, state, uid, gid)
+
+    qa.joinpath("tools").symlink_to(tools, target_is_directory=True)
+    # Only the boot harness, its imports and public release files may enter.
+    # Do not bind the checkout, the signing directory or a private work tree.
+    for path in ("inputs", "inputs/boot", "inputs/runtime", "sdk", "sdk/dev"):
+        folder = qa / path
+        folder.mkdir()
+        folder.chmod(0o755)
+    for name in ("boot.py", "prerelease.py", "stage.py", "build.py"):
+        target = qa / "sdk/dev" / name
+        shutil.copyfile(DEV / name, target)
+        target.chmod(0o444)
+    shutil.copyfile(BASE / "runtime.toml", qa / "sdk/runtime.toml")
+    (qa / "sdk/runtime.toml").chmod(0o444)
+    payload = qa / "inputs"
+    for name in ("release.json", "boot/BOOTX64.EFI", "boot/initramfs.cpio.gz",
+                 "boot/cmdline.txt", "boot/vmlinuz", "runtime/manifest.sig", "uki.crt",
+                 preview.IMAGE, preview.QCOW):
+        source = raw if name == preview.IMAGE else release / name
+        target = payload / name
+        # Keep read-only access to large disks without changing their modes.
+        if source.stat().st_mode & 0o004:
+            target.touch()
+            run("mount", "--bind", source, target)
+            run("mount", "-o", "remount,bind,ro,nosuid,nodev,noexec", target)
+        else:
+            run("cp", "--reflink=auto", "--sparse=always", "--", source, target)
+            target.chmod(0o444)
+            require(digest(target) == digest(source), "changed boot input")
+
+    ovmf = "/tools/usr/share/OVMF"
+    guid = str(uuid.uuid4())
+    cert = "/inputs/uki.crt"
+    run(*isolated("firmware"), "virt-fw-vars", "-i", ovmf + "/OVMF_VARS_4M.fd",
+        "-o", "/state/enrolled.fd", "--set-pk", guid, cert,
+        "--add-kek", guid, cert, "--add-db", guid, cert, "--no-microsoft", "--sb")
+    # The guest cannot mutate the next case's enrolled variables or log.
+    variables = qa / "firmware/enrolled.fd"
+    md = variables.lstat()
+    require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1 and md.st_uid == uid
+            and md.st_size == (tools / "usr/share/OVMF/OVMF_VARS_4M.fd").stat().st_size,
+            "unexpected firmware variable store")
+    shutil.copyfile(variables, payload / "enrolled.fd")
+    (payload / "enrolled.fd").chmod(0o444)
+    for case in (*SECURE, *DIRECT):
+        options = ["--secure-vars", "/inputs/enrolled.fd"] if case in SECURE else []
+        if case == "nvme":
+            options.append("--qcow2")
+        run(*isolated(case), PYTHON, "-B", "/sdk/dev/boot.py", "--prerelease",
+            "--case", case, "--release", "/inputs", "--ovmf", ovmf,
+            "--data-dir", "/tools/usr/share/qemu", "--work", "/state/run", *options)
+
+
+def qualify(config, release, pin):
+    host = config["run"]
+    work = host["work"] / "readback"
+    options = ["--release", release, "--key", host["key"], "--cert", host["cert"],
+               "--release-sha256", pin]
+    if "exclude_markers" in host:
+        options += ["--exclude-markers", host["exclude_markers"]]
+    raw = release / preview.IMAGE
+    compact = not os.path.lexists(raw)
+    readback(release, host["key"], host["cert"], work, qcow_only=compact,
+             expected_release=pin, prerelease=True,
+             needles=preview.markers(host.get("exclude_markers")))
+    boot(host, release, work / preview.IMAGE if compact else raw)
+    if "build" in config:
+        run(PYTHON, "-B", DEV / "export.py", *options, "--output", config["build"]["output"])
+    print(f"Qualified signed prerelease {pin} in isolated QEMU. Native acceptance remains open.")
+
+
+def compose(config):
+    host = config["run"]
+    work = host["work"]
+    b = config["build"]
+    preview.check_keys(b["keys"])
+    require(digest(b["keys"] / "uki.crt") == digest(host["cert"]), "wrong boot certificate")
+    expected = subprocess.check_output(
+        ["openssl", "pkey", "-in", b["keys"] / "dev.pem", "-pubout"], stdin=subprocess.DEVNULL
+    )
+    require(expected == host["key"].read_bytes(), "wrong release verification key")
+    os.environ["PATH"] = str(b["mkosi"].parent) + ":" + os.environ["PATH"]
+    version = subprocess.check_output([b["mkosi"], "--version"], text=True).strip()
+    require(version == "mkosi " + BUILD["mkosi_version"], "unexpected mkosi version")
+    command = [PYTHON, "-B", DEV / "build.py", "--prerelease",
+               "--output", work / "candidate", "--jobs", str(b.get("jobs", 4)),
+               "--nvidia", b["driver_root"]]
+    for name in ("seed", "tools", "actrium", "modules", "pins", "keys"):
+        command += ["--" + name, b[name]]
+    if "exclude_markers" in host:
+        command += ["--exclude-markers", host["exclude_markers"]]
+    run(*command)
+    release = work / "candidate/release"
+    return release, digest(release / "release.json")
+
+
+def execute(config):
+    host = config["run"]
+    work = host["work"]
+    require(sys.platform == "linux" and platform.machine() == "x86_64" and os.geteuid() == 0,
+            "requires an isolated Linux x86_64 builder as root")
+    require({n for _, n in socket.if_nameindex()} == {"lo"} and
+            os.stat("/proc/self/ns/net").st_ino != os.stat("/proc/1/ns/net").st_ino and
+            os.stat("/proc/self/ns/mnt").st_ino != os.stat("/proc/1/ns/mnt").st_ino,
+            "expected private offline namespaces")
+    check_pins(inventory(config), config.get("digests"))
+    account = pwd.getpwnam(host["qemu_user"])
+    require(account.pw_uid and account.pw_gid, "QEMU account cannot be privileged")
+    os.umask(0o077)
+    work.mkdir(mode=0o700)
+    os.chdir(work)
+    (work / "tmp").mkdir()
+    (work / "bin").mkdir()
+    os.environ.clear()
+    os.environ.update(PATH=str(work / "bin") + ":" + SYSTEM, LANG="C", LC_ALL="C",
+                      HOME=str(work), TMPDIR=str(work / "tmp"), PYTHONDONTWRITEBYTECODE="1")
+    # Address the pinned, unpacked qemu-img without replacing host tools or
+    # injecting its dynamic libraries into mkosi, systemd or signing commands.
+    qemu = host["qemu_tools"] / "usr"
+    wrapper = work / "bin/qemu-img"
+    libs = qemu / "lib/x86_64-linux-gnu"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"export LD_LIBRARY_PATH={shlex.quote(str(libs))}\n"
+        f"export QEMU_MODULE_DIR={shlex.quote(str(libs / 'qemu'))}\n"
+        f'exec {shlex.quote(str(qemu / "bin/qemu-img"))} "$@"\n'
+    )
+    wrapper.chmod(0o700)
+    (work / "bin/mcopy").symlink_to(qemu / "bin/mcopy")
+    for name in ("usr/bin/qemu-img", "usr/bin/qemu-system-x86_64", "usr/bin/virt-fw-vars",
+                 "usr/share/OVMF/OVMF_CODE_4M.fd", "usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
+                 "usr/share/OVMF/OVMF_VARS_4M.fd"):
+        artifact = host["qemu_tools"] / name
+        require(artifact.is_file() and artifact.resolve(strict=True) == artifact,
+                f"missing or redirected {name}")
+    require((qemu / "bin/mcopy").resolve(strict=True).is_relative_to(qemu), "redirected mcopy")
+    run("mcopy", "-V")
+    run("qemu-img", "--version")
+    if "build" in config:
+        release, pin = compose(config)
+    else:
+        release, pin = config["verify"]["release"], config["verify"]["release_sha256"]
+    qualify(config, release, pin)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("inspect", "build", "verify"))
+    parser.add_argument("--config", type=Path, required=True)
+    args = parser.parse_args()
+    cfg = args.config.resolve(strict=True)
+    config = load(cfg, args.operation)
+    if args.operation == "inspect":
+        print("[digests]")
+        for k, val in sorted(inventory(config).items()):
+            print(f'{k} = "{val}"')
+        return
+    if os.environ.get("ACTRIUM_ISOLATED") != "1":
+        os.execve("/usr/bin/unshare", ["unshare", "--mount", "--net", "--propagation",
+                  "private", "--", PYTHON, "-IB", str(Path(__file__).resolve()),
+                  args.operation, "--config", str(cfg)],
+                  {"PATH": SYSTEM, "ACTRIUM_ISOLATED": "1", "LC_ALL": "C"})
+    execute(config)
+
+
+if __name__ == "__main__":
+    main()
