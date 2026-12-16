@@ -52,7 +52,7 @@ class MetadataTests(unittest.TestCase):
             args = boot.call_args.args[0]
             self.assertTrue(args.prerelease and args.qcow2 and args.secure_vars)
             self.assertEqual(cmd.count("-netdev"), 1)
-            self.assertEqual(cmd.count("virtio-net-pci,netdev=metadata"), 1)
+            self.assertEqual(cmd.count("virtio-net-pci,netdev=metadata,romfile="), 1)
             opts = cmd[cmd.index("-netdev") + 1]
             self.assertIn("restrict=on,ipv6=off", opts)
             self.assertNotIn("hostfwd", opts)

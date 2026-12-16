@@ -163,7 +163,7 @@ def command(case, work, ip):
     require(case in CASES and base[-2:] == ["-nic", "none"]
             and not set(base[:-2]).intersection({"-nic", "-netdev", "-net"}),
             "unexpected QEMU network")
-    devices = ["-netdev", network(ip), "-device", "virtio-net-pci,netdev=metadata"]
+    devices = ["-netdev", network(ip), "-device", "virtio-net-pci,netdev=metadata,romfile="]
     if case == "prepare":
         devices += ["-drive", "if=none,id=data,format=raw,readonly=off,file=data.raw",
                     "-device", "virtio-blk-pci,drive=data"]
