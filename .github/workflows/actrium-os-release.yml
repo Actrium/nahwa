@@ -3,6 +3,16 @@ name: Actrium OS release
 on:
   push:
     tags: ['v*']
+    branches: [main]
+    paths:
+      - '.github/workflows/actrium-os-release.yml'
+      - 'scripts/os_*'
+      - 'scripts/test_os_*'
+      - 'images/actrium-os/**'
+      - '**/Cargo.lock'
+
+env:
+  OS_CACHE: ${{ github.workspace }}/.local/os-downloads
 
 permissions:
   contents: read
@@ -13,7 +23,7 @@ concurrency:
 
 jobs:
   validate:
-    if: github.repository == 'Actrium/nahwa' && github.event.created && !github.event.deleted
+    if: github.repository == 'Actrium/nahwa' && !github.event.deleted && (github.ref_type == 'branch' || github.event.created)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -22,11 +32,33 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Require a matching version on main
+        if: github.ref_type == 'tag'
         run: python3 -IB scripts/os_release.py check
       - name: Exercise release safeguards
-        run: python3 -IB scripts/test_os_release.py
+        run: |
+          /usr/bin/python3 -IB scripts/test_os_release.py
+          /usr/bin/python3 -IB scripts/test_os_sources.py
+          bash -n scripts/os_compile.sh
+
+  warm:
+    if: github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with: &download-cache
+          path: ${{ env.OS_CACHE }}
+          key: os-amd64-v1-${{ hashFiles('**/Cargo.lock', 'images/actrium-os/sources.toml', 'images/actrium-os/runtime.toml', 'images/actrium-os/mkosi/**', 'images/actrium-os/dev/vendor_materials.py', 'scripts/os_sources.py', 'scripts/os_ubuntu.py') }}
+          restore-keys: os-amd64-v1-
+      - name: Verify public inputs and warm the default-branch cache
+        run: /usr/bin/python3 -IB scripts/os_sources.py
 
   release:
+    if: github.ref_type == 'tag'
     needs: validate
     runs-on: ubuntu-24.04
     environment: actrium-os-release
@@ -41,25 +73,18 @@ jobs:
       - name: Check release identity and runner prerequisites
         run: |
           python3 -IB scripts/os_release.py check
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev protobuf-compiler clang cmake nasm libclang-dev bubblewrap cryptsetup-bin squashfs-tools gdisk e2fsprogs fdisk dosfstools kmod cpio patchelf sbsigntool zstd
           sudo unshare --mount --net --propagation private -- true
-          rustup toolchain install 1.99.0 --profile minimal
-      - name: Download and authenticate offline inputs
-        env:
-          GH_TOKEN: ${{ secrets.OS_INPUT_TOKEN }}
-          INPUT_REPO: ${{ secrets.OS_INPUT_REPO }}
-          INPUT_TAG: ${{ vars.OS_INPUT_TAG }}
-          INPUT_SHA256: ${{ vars.OS_INPUT_SHA256 }}
-        run: python3 -IB scripts/os_release.py inputs
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with: *download-cache
+      - name: Verify public inputs and build the Ubuntu seed and kernel modules
+        run: /usr/bin/python3 -IB scripts/os_sources.py
       - name: Compile pinned host roles from source
         run: bash scripts/os_compile.sh
       - name: Sign, read back, boot and export
         env:
           RELEASE_KEY: ${{ secrets.OS_RELEASE_KEY_B64 }}
           UKI_KEY: ${{ secrets.OS_UKI_KEY_B64 }}
-          EXCLUSIONS: ${{ secrets.OS_EXCLUSIONS_B64 }}
-        run: python3 -IB scripts/os_release.py qualify
+        run: /usr/bin/python3 -IB scripts/os_release.py qualify
       - name: Publish only verified release assets
         env:
           GH_TOKEN: ${{ github.token }}

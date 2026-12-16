@@ -12,7 +12,9 @@ epoch=$(get_pin build source_date_epoch)
 driver=$(get_pin nvidia driver)
 test -s "$tools/boot/vmlinuz-$release"
 test -s "$tools/usr/src/linux-headers-$release/Module.symvers"
-cp -a "$source/." "$out/"
+# The source cache is owned by the runner. The isolated compiler needs a
+# private writable copy even when the outer build runs as root.
+cp -a --no-preserve=ownership "$source/." "$out/"
 bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --ro-bind "$tools" / --dev /dev --proc /proc --tmpfs /tmp \
     --bind "$out" /tmp/nvidia --chdir /tmp/nvidia \

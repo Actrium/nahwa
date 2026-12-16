@@ -14,63 +14,78 @@ Restrict it to release tags and configure required reviewers if public distribut
 needs sign-off. Environment approval pauses the release before the job can access
 keys. Allow the repository workflow to use `contents: write` for its release job.
 
-Configure these **environment secrets**. Keep all files and values outside the
-checkout. Use base64 with no line breaks for the three file secrets.
+## Signing keys
 
-| Secret | Value |
-| --- | --- |
-| `OS_INPUT_REPO` | A separate private GitHub repository in owner/repository form |
-| `OS_INPUT_TOKEN` | Fine-grained token with read-only Contents access to that input repository |
-| `OS_RELEASE_KEY_B64` | Base64 of the CI Ed25519 private PEM matching `anchors/release.pub` |
-| `OS_UKI_KEY_B64` | Base64 of the dedicated CI Secure Boot private PEM matching `anchors/uki.crt` |
-| `OS_EXCLUSIONS_B64` | Base64 of the nonempty private exclusions file used by the [image scanner](../images/actrium-os/dev/PRERELEASE.md) |
+The only required settings are two **environment secrets**. Use dedicated,
+unencrypted PEM keys encoded as single-line Base64. Generate them once on a
+trusted signing workstation. Retain the originals offline. Import the values
+from a private directory outside the checkout. Never print the secret values
+in logs.
 
-Set two **environment variables**. `OS_INPUT_TAG` selects a published input
-release and `OS_INPUT_SHA256` is the independent lowercase SHA-256 of the
-complete compressed archive before splitting. Review this digest independently.
-It authorizes executable tooling and a privileged archive extraction. Keep
-the key pairs separate, distribute the public trust anchors independently and
-use keys dedicated to release signing. GitHub supplies the publication token.
-
-## Prepare the dependency release
-
-The CI compiles all first-party roles from the tag with Rust 1.99.0 and locked
-Cargo dependencies. It fetches the exact Actrium and dstack commits in
-[the image contract](../images/actrium-os/runtime.toml). Provide the following
-reviewed third-party dependencies in the private archive. The OS assembler
-builds the final disk from these inputs on every release.
-
-| Archive path | Contents |
-| --- | --- |
-| `seed/` | Matching signed Noble package seed under `out/` and matching tools tree and manifest under `config/` |
-| `mkosi/` | Approved mkosi 26 source tree with executable `bin/mkosi` |
-| `modules/` | Matching `nvidia.ko` and `nvidia-uvm.ko` |
-| `driver/` | Approved driver root with the original `usr/` hierarchy |
-| `emulator/` | Reviewed QEMU, firmware, mtools, virt-fw-vars, Python modules and matching libraries under `usr/` |
-| `syd-oci`, `libseccomp.so.2`, `nvat/`, `cdi/` | [Reviewed sandbox and accelerator prerequisites](../images/actrium-os/dev/README.md#prepared-components) |
-| `anchors/` | Public `release.pub` and `uki.crt` only |
-| `metadata.toml` | Optional protocol constants for the [hardened metadata provider](../images/actrium-os/PROVISIONING.md#signed-instance-user-data). Omit for configuration-drive-only builds. |
-
-Use the exact [input layout](../images/actrium-os/dev/PRERELEASE.md#build-plan).
-Preserve numeric owners, file modes and distribution symlinks. Make the top-level
-directories traversable by the build account. Include no first-party executables,
-credentials, configuration media, environment records, logs, test results or
-workload packages. Set `INPUT_ROOT` to a dedicated reviewed directory with the
-layout above. Run from an empty directory outside that tree.
+| Secret | Key type | Use |
+| --- | --- | --- |
+| `OS_RELEASE_KEY_B64` | Ed25519 private key | Runtime and release signatures, provisioning delegation |
+| `OS_UKI_KEY_B64` | RSA private key, at least 2048 bits | UKI and guest kernel module signatures |
 
 ```bash
 set -euo pipefail
 umask 077
-tar --numeric-owner --sparse -C "$INPUT_ROOT" -cf - . | zstd -T0 -o inputs.tar.zst
-sha256sum inputs.tar.zst
-split -b 1800M -d -a 3 inputs.tar.zst inputs.tar.zst.
+openssl genpkey -algorithm Ed25519 -out release.pem
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out boot.pem
+openssl base64 -A -in release.pem | gh secret set OS_RELEASE_KEY_B64 --repo Actrium/nahwa --env actrium-os-release
+openssl base64 -A -in boot.pem | gh secret set OS_UKI_KEY_B64 --repo Actrium/nahwa --env actrium-os-release
 ```
 
-Attach the numbered files starting with `inputs.tar.zst.000` to the private
-dependency release. The workflow checks the sequence and combined digest
-before unpacking. Update the protected digest when rotating dependencies or
-signing anchors. If the standard hosted runner lacks disk, memory or namespace
-support, select a larger GitHub-hosted Ubuntu runner with the required features.
+Use fresh filenames if these files already exist. To preserve the same trust
+anchor, import the existing approved keys instead of regenerating them. The
+workflow derives the release public key and a stable self-signed code-signing
+certificate from the RSA key. A different certificate for the same key may
+require a new firmware enrollment. Verify and distribute the public anchors
+independently of the release. The certificate expires in January 2046.
+
+Signing inputs are only injected into the qualification step. The build uses
+a temporary memory-backed directory and generates exclusions from the signing
+inputs and known CI paths. The existing private-file, SSH, image and metadata
+checks remain mandatory. Deployment credentials, user data, customer markers
+and provisioning media are never inputs to the workflow. GitHub supplies the
+short-lived publication token.
+
+## Public dependency chain
+
+[The source lock](../images/actrium-os/sources.toml) and
+[the image contract](../images/actrium-os/runtime.toml) select the build.
+[The accelerator lock](../images/actrium-os/dev/vendor_materials.py) holds
+the original driver and package digests. No private download repository,
+personal token or manually prepared seed is required.
+
+| Input | Authentication and build |
+| --- | --- |
+| Actrium, dstack and mkosi | Official upstream source archives pinned by full revision and SHA-256 |
+| Rust | Pinned channel manifest SHA-256, then the per-component SHA-256 for the native compiler, Cargo and standard library |
+| Rust dependencies | Every registry package from the four Cargo lockfiles is fetched from crates.io and verified before vendoring. Git dependencies and checksum conflicts fail the build. |
+| Ubuntu, kernel, host tools, QEMU and OVMF | [Ubuntu snapshot](https://snapshot.ubuntu.com/) with independent SHA-256 pins for the three signed InRelease files. The Ubuntu keyring verifies their signatures. They pin six Packages indexes, which in turn pin the version, path and SHA-256 of each package. |
+| Driver and accelerator tooling | Original NVIDIA installer and three distribution packages. Extract only approved payloads. Compile the matching kernel interfaces against the pinned guest headers. |
+| Syd and libseccomp | Compile the pinned crates.io source and upstream libseccomp release in a networkless build namespace. |
+| Metadata provider | Extract only public protocol constants from a pinned Ubuntu package as text. No package code runs and the guest does not install cloud-init. |
+
+The Ubuntu package resolver uses a temporary loopback mirror on the isolated
+runner. It serves only the signed indexes and the exact package files selected
+by them. APT also checks their signatures. mkosi builds the seed and tools
+tree on the runner. The GitHub-hosted VM itself and its preinstalled system
+utilities remain a runner trust assumption. Updating the snapshot requires
+reviewing the distribution and kernel pins, early userspace and hardware
+database digests together.
+
+## Cache and permissions
+
+Pushes to main affecting the workflow or build inputs warm the default-branch
+[Actions cache](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching).
+Only public, content-addressed download bytes are cached. A tag run restores
+these files, recalculates their hashes and acquires any missing or corrupted
+objects from the same locked sources. The compiler, executable outputs,
+signatures, credentials, assembled disk and logs are never restored from
+a previous build. Cache misses are supported. The main-branch warm-up has
+read-only repository permissions and never signs or publishes.
 
 ## Publish a version
 

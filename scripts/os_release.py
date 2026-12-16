@@ -19,7 +19,7 @@ OS = Path("images/actrium-os")
 NUMBER = r"(?:0|[1-9][0-9]*)"
 VERSION = rf"v{NUMBER}\.{NUMBER}\.{NUMBER}(?:-(?:alpha|rc)\.[1-9][0-9]*)?"
 SOURCE = ("actr", "actr-agent", "actr-launcher", "actr-oci-supervisor",
-          "jit-guard", "nahwa-provision", "nahwa-collector")
+          "jit-guard", "nahwa-provision", "nahwa-collector", "syd-oci", "libseccomp.so.2")
 
 
 class ReleaseError(Exception):
@@ -66,81 +66,76 @@ def check():
     return tag, sha
 
 
-def parts(assets):
-    selected = sorted(a["name"] for a in assets if a["name"].startswith("inputs.tar.zst."))
-    require(0 < len(selected) <= 32
-            and selected == [f"inputs.tar.zst.{i:03d}" for i in range(len(selected))],
-            "missing, duplicate or out-of-order input parts")
-    return selected
-
-
-def inputs(work):
-    repo, tag, pin = (os.environ[k] for k in ("INPUT_REPO", "INPUT_TAG", "INPUT_SHA256"))
-    require(re.fullmatch(r"[\w.-]+/[\w.-]+", repo) and repo.lower() != REPO.lower()
-            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", tag)
-            and re.fullmatch("[a-f0-9]{64}", pin), "missing or invalid input settings")
-    work.mkdir(mode=0o700)
-    archive = work / "inputs.tar.zst"
-    folder = work / "inputs"
-    folder.mkdir(mode=0o700)
-    with archive.open("xb") as out:
-        with tempfile.TemporaryDirectory(dir=work) as tmp:
-            # Download directly from the private dependency release, never via
-            # a public workflow artifact or shared Actions cache.
-            command("gh", "release", "download", tag, "--repo", repo,
-                    "--pattern", "inputs.tar.zst.*", "--dir", tmp)
-            for name in parts([{"name": p.name} for p in Path(tmp).iterdir()]):
-                with (Path(tmp) / name).open("rb") as src:
-                    shutil.copyfileobj(src, out, 1 << 20)
-    require(digest(archive) == pin, "offline input checksum mismatch")
-    # The independent digest authorizes an offline tools tree including
-    # executable dependencies, root-owned files and distribution symlinks.
-    command("sudo", "tar", "--zstd", "--numeric-owner", "-xpf", archive, "-C", folder)
-    archive.unlink()
-    require((folder / "mkosi/bin/mkosi").is_file(), "missing mkosi")
-    return pin
-
-
 def secret(name):
     data = base64.b64decode(os.environ.pop(name), validate=True)
     require(data.strip() and len(data) <= 65536, "missing or oversized signing input")
     return data
 
 
+def prepare_keys(keys, anchors):
+    """Derive stable, public trust anchors from dedicated signing keys."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization as enc
+    from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+    from datetime import datetime, timezone
+
+    anchors.mkdir(mode=0o700)
+    release = enc.load_pem_private_key(secret("RELEASE_KEY"), password=None)
+    uki = enc.load_pem_private_key(secret("UKI_KEY"), password=None)
+    require(isinstance(release, ed25519.Ed25519PrivateKey)
+            and isinstance(uki, rsa.RSAPrivateKey) and uki.key_size >= 2048, "wrong signing key type")
+    public = release.public_key().public_bytes(enc.Encoding.PEM, enc.PublicFormat.SubjectPublicKeyInfo)
+    (anchors / "release.pub").write_bytes(public)
+    # Stable certificate parameters keep the firmware trust anchor unchanged
+    # between releases using the same key. A key rotation changes the serial.
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Actrium OS Secure Boot")])
+    der = uki.public_key().public_bytes(enc.Encoding.DER, enc.PublicFormat.SubjectPublicKeyInfo)
+    serial = int.from_bytes(hashlib.sha256(der).digest()[:19], "big")
+    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                   .public_key(uki.public_key()).serial_number(serial)
+                   .not_valid_before(datetime(2026, 1, 1, tzinfo=timezone.utc))
+                   .not_valid_after(datetime(2046, 1, 1, tzinfo=timezone.utc))
+                   .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+                   .add_extension(x509.ExtendedKeyUsage([x509.ExtendedKeyUsageOID.CODE_SIGNING]), critical=False)
+                   .sign(uki, hashes.SHA256()).public_bytes(enc.Encoding.PEM))
+    (anchors / "uki.crt").write_bytes(certificate)
+    (keys / "uki.crt").write_bytes(certificate)
+    # Production enrollment and test credentials are never CI inputs.
+    forbidden = [b"/home/runner/", b"/github/workspace/", b"/workspace/source/",
+                 b"/run/secrets/", b"/run/credentials/actrium-"]
+    for key, file in ((release, "dev.pem"), (uki, "uki.key")):
+        pem = key.private_bytes(enc.Encoding.PEM, enc.PrivateFormat.PKCS8, enc.NoEncryption())
+        path = keys / file
+        path.write_bytes(pem)
+        path.chmod(0o600)
+        forbidden.extend(line for line in pem.splitlines()[1:-1] if len(line) >= 40)
+    (keys / "exclude").write_bytes(b"\n".join(forbidden) + b"\n")
+
+
 def sign_and_build(work):
     data = work / "inputs"
     components = work / "components"
     require({p.name for p in components.iterdir()} == set(SOURCE), "unexpected build output")
-    sysusers = work / "sdk/crates/asp-agent/deploy/systemd/asp.sysusers"
+    sysusers = data / "sdk/crates/asp-agent/deploy/systemd/asp.sysusers"
     require(sysusers.resolve(strict=True) == sysusers and sysusers.is_file(), "invalid SDK input")
-    revision = tomllib.loads((OS / "runtime.toml").read_text())["actrium_revision"]
-    require(command("git", "-C", work / "sdk", "rev-parse", "HEAD").decode().strip() == revision,
-            "wrong SDK revision")
-    command("git", "-C", work / "sdk", "diff", "--exit-code", "HEAD", "--")
     pins = {}
     for name in SOURCE:
         exe = components / name
         require(stat.S_ISREG(exe.lstat().st_mode) and exe.stat().st_size > 0,
                 "missing compiled component")
         pins[name] = digest(exe)
-    for name in ("syd-oci", "libseccomp.so.2"):
-        shutil.copyfile(data / name, components / name)
-        pins[name] = digest(components / name)
     for name in ("nvat", "cdi"):
         shutil.copytree(data / name, components / name, symlinks=True)
     manifest = work / "pins.json"
     manifest.write_text(json.dumps(pins, sort_keys=True))
     with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="os-keys-") as tmp:
         keys = Path(tmp)
-        (keys / "dev.pem").write_bytes(secret("RELEASE_KEY"))
-        (keys / "uki.key").write_bytes(secret("UKI_KEY"))
-        (keys / "exclude").write_bytes(secret("EXCLUSIONS"))
         anchors = data / "anchors"
-        shutil.copyfile(anchors / "uki.crt", keys / "uki.crt")
+        prepare_keys(keys, anchors)
         run = dict(work=work / "build", key=anchors / "release.pub", cert=anchors / "uki.crt",
                    qemu_tools=data / "emulator", qemu_user="nobody", exclude_markers=keys / "exclude")
         build = dict(seed=data / "seed", tools=components, modules=data / "modules",
-                     actrium=work / "sdk", driver_root=data / "driver", pins=manifest,
+                     actrium=data / "sdk", driver_root=data / "driver", pins=manifest,
                      mkosi=data / "mkosi/bin/mkosi", keys=keys, output=work / "delivery", jobs=3)
         if (data / "metadata.toml").is_file():
             build["metadata_profile"] = data / "metadata.toml"
@@ -279,9 +274,7 @@ def main():
     work = Path(os.environ["RUNNER_TEMP"]).resolve() / "actrium-os"
     tag, sha = check()
     action = sys.argv[1]
-    if action == "inputs":
-        inputs(work)
-    elif action == "qualify":
+    if action == "qualify":
         sign_and_build(work)
     elif action == "publish":
         publish(work, tag, sha)

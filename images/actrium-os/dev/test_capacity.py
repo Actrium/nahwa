@@ -90,7 +90,12 @@ class CapacityTests(unittest.TestCase):
             "runtime.verity": 4096, "fixture.raw": 21 * GIB,
         }
 
+        real_stat = Path.stat
+
         def metadata(path, **kwargs):
+            # Python 3.12 may stat the builder itself during Path.resolve().
+            if path.name not in sizes:
+                return real_stat(path, **kwargs)
             return SimpleNamespace(
                 st_mode=stat.S_IFREG, st_size=sizes[path.name],
                 st_blocks=20 * GIB // 512,

@@ -297,7 +297,9 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
                      "wrong-authority", "wrong-root"):
             commands.append([*isolated("provision-" + case), PYTHON, "-B", "/sdk/dev/provision_probe.py",
                 "probe", "--case", case])
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
+    # TCG guests each need two vCPUs plus headroom for the verifier.
+    parallel = min(4, max(1, len(os.sched_getaffinity(0)) // 3))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as workers:
         futures = [workers.submit(run, *argv) for argv in commands]
         for job in concurrent.futures.as_completed(futures):
             job.result()

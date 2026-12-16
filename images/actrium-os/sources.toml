@@ -1,0 +1,71 @@
+# Each archive is verified before extraction, including on a cache hit.
+# For the driver and accelerator tools, vendor_materials.py is the canonical lock.
+[ubuntu]
+snapshot = "20261215T000000Z"
+noble = "cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0"
+noble-security = "f23c209be956778ebb82e21524b37c75b6a4368b74e2941a4c9f93c442a393b2"
+noble-updates = "d4e34d4e5eb45b06b140110a8969af50a3acab55d340fe8272092b2e46e14ea5"
+
+[archives.mkosi]
+version = "84af20892b61c8e177e391f997ded8b4cb5514f2"
+url = "https://codeload.github.com/systemd/mkosi/tar.gz/{version}"
+sha256 = "dc45a20d3437738d7cbc8317b383ad4073d85832fad90f2793893eb6f0a433e8"
+
+[archives.sdk]
+version = "ef4bce94d765b721f367d06cad1ac5bacd8a1ac1"
+url = "https://codeload.github.com/Actrium/actrium/tar.gz/{version}"
+sha256 = "5d2e174da2a16aae7afa61527911b282e94c4d24141a5cb44be33c554fdcf3b7"
+
+[archives.dstack]
+version = "5c93a28b3ee73f0da5c74686d4d80425afcf78bf"
+url = "https://codeload.github.com/Dstack-TEE/dstack/tar.gz/{version}"
+sha256 = "2262543079b889ed4c8e97e3e9f1fda75414a1051afb2a98d55314a1190fd822"
+
+[archives.syd]
+version = "3.60.0"
+url = "https://static.crates.io/crates/syd/syd-{version}.crate"
+sha256 = "c5a67db30a1be846e7eb338685b48c94ffa9b8359c5b325a24e132695874e272"
+
+[archives.seccomp]
+version = "2.6.0"
+url = "https://github.com/seccomp/libseccomp/releases/download/v{version}/libseccomp-{version}.tar.gz"
+sha256 = "83b6085232d1588c379dc9b9cae47bb37407cf262e6e74993c61ba72d2a784dc"
+
+[rust]
+version = "1.99.0"
+manifest_sha256 = "ce6dddc886364f8d786514771212cebe9b731ba82d6b859951c6b0ccc516b6a2"
+target = "x86_64-unknown-linux-gnu"
+components = ["rustc", "cargo", "rust-std"]
+
+# SHA-256 and package paths are authenticated by the pinned Ubuntu indexes.
+[emulator]
+qemu-system-x86 = "1:8.2.2+ds-0ubuntu1.20"
+qemu-system-common = "1:8.2.2+ds-0ubuntu1.20"
+qemu-system-data = "1:8.2.2+ds-0ubuntu1.20"
+qemu-utils = "1:8.2.2+ds-0ubuntu1.20"
+ovmf = "2024.02-2ubuntu0.10"
+python3-virt-firmware = "24.1.1-2"
+python3-pefile = "2023.2.7-3"
+mtools = "4.0.43-1build1"
+ipxe-qemu = "1.21.1+git-20220113.fbbdc3926-0ubuntu2"
+seabios = "1.16.3-2"
+libslirp0 = "4.7.0-1ubuntu3.1"
+libfdt1 = "1.7.0-2build1"
+libpmem1 = "1.13.1-1.1ubuntu2"
+libndctl6 = "77-2ubuntu2"
+libdaxctl1 = "77-2ubuntu2"
+librdmacm1t64 = "50.0-2ubuntu0.2"
+libibverbs1 = "50.0-2ubuntu0.2"
+liburing2 = "2.5-1build1"
+libusbredirparser1t64 = "0.13.0-2.1build1"
+libcacard0 = "1:2.8.0-3build4"
+libpcsclite1 = "2.0.3-1build1"
+"libbrlapi0.8" = "6.6-4ubuntu5"
+libpixman-1-0 = "0.42.2-1build1"
+libasound2t64 = "1.2.11-1ubuntu0.6"
+libasound2-data = "1.2.11-1ubuntu0.6"
+libaio1t64 = "0.3.113-6build1.1"
+
+[metadata]
+# Only extract the public protocol constants. Never install or invoke cloud-init.
+cloud-init = "26.2-0ubuntu1~24.04.3"

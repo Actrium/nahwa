@@ -40,13 +40,6 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(Error):
                 ci["version"](tag, self.work)
 
-    def test_chunks_must_be_contiguous(self):
-        part = lambda n: {"name": f"inputs.tar.zst.{n:03d}"}
-        self.assertEqual(ci["parts"]([part(1), part(0)])[0], part(0)["name"])
-        for parts in ([], [part(1)], [part(0), part(2)], [part(0), part(0)]):
-            with self.assertRaises(Error):
-                ci["parts"](parts)
-
     def test_reject_additions_changes_and_links(self):
         extra = self.folder / "extra"
         extra.touch()
