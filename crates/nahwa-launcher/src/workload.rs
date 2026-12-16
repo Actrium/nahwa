@@ -192,11 +192,11 @@ impl Running {
                 eprintln!("Guest control closed before graceful exit")
             }
         }
-        if let Some(mut sandbox) = self.sandbox.take() {
-            if let Err(e) = sandbox.shutdown() {
-                eprintln!("Sandbox shutdown: {e}");
-                drained = false;
-            }
+        if let Some(mut sandbox) = self.sandbox.take()
+            && let Err(e) = sandbox.shutdown()
+        {
+            eprintln!("Sandbox shutdown: {e}");
+            drained = false;
         }
         if let Some(relay) = self.relay.take() {
             let mut relay = relay;
@@ -219,23 +219,23 @@ impl Running {
                 }
             }
         }
-        if let Some(devices) = self.devices.take() {
-            if let Err(e) = devices.release() {
-                eprintln!("Device removal: {e}");
-                drained = false;
-            }
+        if let Some(devices) = self.devices.take()
+            && let Err(e) = devices.release()
+        {
+            eprintln!("Device removal: {e}");
+            drained = false;
         }
-        if let Some(view) = self.volume.take() {
-            if let Err(e) = view.unmount() {
-                eprintln!("Model unmount: {e}");
-                drained = false;
-            }
+        if let Some(view) = self.volume.take()
+            && let Err(e) = view.unmount()
+        {
+            eprintln!("Model unmount: {e}");
+            drained = false;
         }
-        if let Some(rt) = self.runtime.take() {
-            if let Err(e) = rt.unmount() {
-                eprintln!("Runtime unmount: {e}");
-                drained = false;
-            }
+        if let Some(rt) = self.runtime.take()
+            && let Err(e) = rt.unmount()
+        {
+            eprintln!("Runtime unmount: {e}");
+            drained = false;
         }
         let group = Path::new("/sys/fs/cgroup/system.slice").join(format!("{}.service", b.unit));
         match std::fs::read_to_string(group.join("cgroup.events")) {
