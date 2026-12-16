@@ -212,12 +212,15 @@ def check(serial, case, secure, prerelease=False):
     ready = f"ACTRIUM_OS_READY {channel} admission=none" in serial
     for observed in re.findall(r"ACTRIUM_OS_READY (\S+) admission=none", serial):
         require(observed == channel, "wrong image class")
+    states = re.findall(r"ACTRIUM_PROVISIONED ([^\r\n]*)[\r\n]", serial)
     if case in ("nvme", "virtio"):
+        require(all(status == "state=unenrolled network=off" for status in states),
+                "unexpected guest provisioning")
         require(
             "ACTRIUM_BOOT_REJECTED" not in serial and "Kernel panic" not in serial,
             "guest failed to boot",
         )
-        if ready and "multi-user.target" in serial:
+        if ready and states and "multi-user.target" in serial:
             require(
                 "ACTRIUM_VERITY_OK" in serial and "ACTRIUM_NO_TDX" in serial,
                 "missing boot evidence",
@@ -229,7 +232,8 @@ def check(serial, case, secure, prerelease=False):
                 )
             return True
         return False
-    require(not ready and "ACTRIUM_VERITY_OK" not in serial, "accepted corrupted input")
+    require(not ready and "ACTRIUM_PROVISIONED" not in serial
+            and "ACTRIUM_VERITY_OK" not in serial, "accepted corrupted input")
     if case == "bad-uki":
         return (
             secure

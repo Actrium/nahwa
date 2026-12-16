@@ -141,6 +141,9 @@ class ExportTests(unittest.TestCase):
             "runtime": "ab" * 32,
             "source_pins": {name: "ab" * 32 for name in export.COMPONENTS},
         }
+        for i, (name, path) in enumerate(preview.HOST_ROLES.items(), start=1):
+            os_files[path] = inputs["source_pins"][name] = str(i) * 64
+        os_files[preview.PROVISION] = inputs["source_pins"]["nahwa-provision"] = "ef" * 32
         write("release.json", {})
         write("runtime/manifest.json", {})
         work = self.base / "work"
@@ -152,20 +155,25 @@ class ExportTests(unittest.TestCase):
                 write("inputs.json", inputs)
                 export.verify(self.source, None, None, work, needles=(b"private-marker",))
 
-            self.assertEqual(len(export.COMPONENTS), 7)
+            self.assertEqual(len(export.COMPONENTS), 9)
             verify()
             inputs["runtime"] = "cd" * 32
             with self.assertRaisesRegex(ValueError, "Runtime pin"):
                 verify()
             inputs["runtime"] = "ab" * 32
-            inputs["source_pins"]["extra"] = "cd" * 32
-            with self.assertRaisesRegex(ValueError, "inventory"):
-                verify()
-            del inputs["source_pins"]["extra"]
-            os_files["usr/local/bin/nahwa-asp-agent"] = "cd" * 32
-            with self.assertRaisesRegex(ValueError, "executable"):
-                verify()
-            os_files["usr/local/bin/nahwa-asp-agent"] = "ab" * 32
+            for name in ("actr-manager", "actr-cli", "runtime-update"):
+                with self.subTest(name=name), patch.dict(inputs["source_pins"], {name: "cd" * 32}):
+                    with self.assertRaisesRegex(ValueError, "inventory"):
+                        verify()
+            for name, path in {**preview.HOST_ROLES, "nahwa-provision": preview.PROVISION}.items():
+                saved = os_files[path]
+                os_files[path] = "cd" * 32
+                with self.subTest(role=name), self.assertRaisesRegex(ValueError, "executable"):
+                    verify()
+                os_files[path] = inputs["source_pins"][name] = inputs["runtime"]
+                with self.subTest(role=name), self.assertRaisesRegex(ValueError, "distinct"):
+                    verify()
+                os_files[path] = inputs["source_pins"][name] = saved
             sensitive.write_bytes(b"A" * (2**20 - 6) + b"ssh-ed25519 " + b"A" * 70)
             with self.assertRaisesRegex(ValueError, "SSH"):
                 verify()
@@ -187,7 +195,7 @@ class ExportTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 export.check_metadata(value)
         export.check_metadata(
-            {"kernel": "6.8.0-151-generic", "os": {"usr/local/bin/nahwa-asp-agent": "aa" * 32}}
+            {"kernel": "6.8.0-151-generic", "os": {"opt/actr/agent/actr": "aa" * 32}}
         )
 
 

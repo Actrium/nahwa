@@ -88,69 +88,104 @@ fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
 }
+struct Approved {
+    accounts: Accounts,
+    deployment: Deployment,
+    deployment_signature: [u8; 64],
+    approval: SignedRelease,
+    profile: Vec<u8>,
+}
+
+fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Result<Approved> {
+    let control = root.join("control");
+    let release = control.join("release");
+    let c = release.symlink_metadata()?;
+    ensure!(
+        c.is_dir() && c.uid() == 0 && c.mode() & 0o022 == 0,
+        "untrusted release root"
+    );
+    let accounts: Accounts = decode(&control.join("accounts.json"))?;
+    accounts.validate()?;
+    let deployment: Deployment = decode(&release.join("deployment.json"))?;
+    let operator = VerifyingKey::from_bytes(&hex_bytes(&accounts.operator)?)?;
+    let now = now_ms();
+    let deployment_signature: [u8; 64] = read(&release.join("deployment.sig"), 64, false)?
+        .as_slice()
+        .try_into()?;
+    deployment
+        .verify(&operator, &deployment_signature, now)
+        .map_err(anyhow::Error::msg)?;
+    let domain = actr_protocol::uri::parse_realm_name(&deployment.realm)?
+        .domain()
+        .to_owned();
+    let approval: SignedRelease = decode(&release.join("approval.json"))?;
+    let authorized = approval.verify(&operator, deployment.pool, &domain, now)?;
+    let r = authorized.release();
+    let profile = read(&release.join("profile.json"), 512 * 1024, false)?;
+    ensure!(
+        deployment.profile == hash_bytes(&profile)
+            && deployment.service == service
+            && deployment.realm == asp.realm
+            && deployment.profile_sequence == asp.profile_sequence
+            && !asp.open_join
+            && asp.generate_peer_acl
+            && asp.realm_profile.as_deref().map(str::as_bytes) == Some(&profile)
+            && deployment.release == r.digest()?
+            && deployment.archive == hex_bytes(&r.package.service.sha256)?
+            && deployment.manifest == hex_bytes(&r.manifest_sha256)?
+            && deployment.model == hex_bytes(&r.model_sha256)?
+            && deployment.hardware_profile == hex_bytes(&r.hardware_profile_sha256)?
+            && r.public_only
+            && deployment.expires_ms <= r.expires_ms
+            && r.policy == POLICY_VERSION,
+        "unapproved assignment"
+    );
+    let document = signed_json::parse(&profile)?;
+    let primary = document["primary_package"]
+        .as_str()
+        .context("no primary selection")?;
+    let selected = &document["packages"][primary];
+    ensure!(
+        document["app"]["name"] == asp.realm
+            && document["provider"]["id"] == domain
+            && selected["sha256"] == r.package.service.sha256
+            && document["sequence"] == asp.profile_sequence,
+        "unrelated App Profile"
+    );
+    // The signed URL is an identity input only. Only the unprivileged Agent may fetch it.
+    authorized.verify_deployment(
+        asp,
+        selected["href"].as_str().context("no resource reference")?,
+    )?;
+
+    Ok(Approved {
+        accounts,
+        deployment,
+        deployment_signature,
+        approval,
+        profile,
+    })
+}
+
+/// Presence is only a transfer hint. Every launch authenticates the full archive.
+pub(crate) fn cache_status(root: &Path, service: Uuid, raw: &[u8]) -> Result<bool> {
+    let asp = serde_json::from_value(signed_json::parse(raw)?)?;
+    let a = authorize(root, service, &asp)?;
+    package::incoming::present(root, a.deployment.archive, a.approval.release.size)
+}
+
 impl Boot {
     pub(super) fn prepare(root: &Path, snapshot: &Path) -> Result<Self> {
         let (service, operation, revision, asp) = control::assignment(root, snapshot)?;
+        let Approved {
+            accounts,
+            deployment,
+            deployment_signature,
+            approval,
+            profile,
+        } = authorize(root, service, &asp)?;
         let control = root.join("control");
         let release = control.join("release");
-        let c = release.symlink_metadata()?;
-        ensure!(
-            c.is_dir() && c.uid() == 0 && c.mode() & 0o022 == 0,
-            "untrusted release root"
-        );
-        let accounts: Accounts = decode(&control.join("accounts.json"))?;
-        accounts.validate()?;
-        let deployment: Deployment = decode(&release.join("deployment.json"))?;
-        let operator = VerifyingKey::from_bytes(&hex_bytes(&accounts.operator)?)?;
-        let now = now_ms();
-        let deployment_signature: [u8; 64] = read(&release.join("deployment.sig"), 64, false)?
-            .as_slice()
-            .try_into()?;
-        deployment
-            .verify(&operator, &deployment_signature, now)
-            .map_err(anyhow::Error::msg)?;
-        let domain = actr_protocol::uri::parse_realm_name(&deployment.realm)?
-            .domain()
-            .to_owned();
-        let approval: SignedRelease = decode(&release.join("approval.json"))?;
-        let authorized = approval.verify(&operator, deployment.pool, &domain, now)?;
-        let r = authorized.release();
-        let profile = read(&release.join("profile.json"), 512 * 1024, false)?;
-        ensure!(
-            deployment.profile == hash_bytes(&profile)
-                && deployment.service == service
-                && deployment.realm == asp.realm
-                && deployment.profile_sequence == asp.profile_sequence
-                && !asp.open_join
-                && asp.generate_peer_acl
-                && asp.realm_profile.as_deref().map(str::as_bytes) == Some(&profile)
-                && deployment.release == r.digest()?
-                && deployment.archive == hex_bytes(&r.package.service.sha256)?
-                && deployment.manifest == hex_bytes(&r.manifest_sha256)?
-                && deployment.model == hex_bytes(&r.model_sha256)?
-                && deployment.hardware_profile == hex_bytes(&r.hardware_profile_sha256)?
-                && r.public_only
-                && deployment.expires_ms <= r.expires_ms
-                && r.policy == POLICY_VERSION,
-            "unapproved assignment"
-        );
-        let document = signed_json::parse(&profile)?;
-        let primary = document["primary_package"]
-            .as_str()
-            .context("no primary selection")?;
-        let selected = &document["packages"][primary];
-        ensure!(
-            document["app"]["name"] == asp.realm
-                && document["provider"]["id"] == domain
-                && selected["sha256"] == r.package.service.sha256
-                && document["sequence"] == asp.profile_sequence,
-            "unrelated App Profile"
-        );
-        // The signed URL is an identity input only. This host never follows it.
-        authorized.verify_deployment(
-            &asp,
-            selected["href"].as_str().context("no resource reference")?,
-        )?;
         let front = read(&release.join("front.actr"), 16 << 20, false)?;
         let signer = |name: &str, expected: &[u8; 32]| -> Result<SigningKey> {
             let key =
@@ -271,6 +306,13 @@ impl Boot {
             Ok(())
         };
         eprintln!("Checking signed archive, model and runtime");
+        if !package::incoming::present(&self.root, d.archive, r.size)? {
+            let uid = control::agent_uid(&self.root).await?;
+            package::incoming::import(&self.root, self.operation, uid, d.archive, r.size, || {
+                current()?;
+                self.check()
+            })?;
+        }
         let mut package = Package::open(
             &self.root,
             &self.run,

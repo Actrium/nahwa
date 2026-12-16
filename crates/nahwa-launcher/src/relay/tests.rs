@@ -248,7 +248,7 @@ fn authenticated_detached_metadata() -> Result<()> {
         proto: SOURCE.as_bytes(),
     };
     let values = launch.metadata(&front)?;
-    assert_eq!(values.len(), 9);
+    assert_eq!(values.len(), 10);
     let lookup = |name: &str| {
         values
             .iter()
@@ -257,6 +257,10 @@ fn authenticated_detached_metadata() -> Result<()> {
             .1
             .as_slice()
     };
+    assert_eq!(
+        lookup("runtime.sha256"),
+        hex::encode(launch.relay_sha256).as_bytes()
+    );
     assert_eq!(lookup("profile.json"), raw);
     assert_eq!(lookup("front.actr"), front);
     for (name, target) in [("front.toml", SERVICE), ("actr.toml", FRONT)] {

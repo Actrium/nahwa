@@ -25,11 +25,28 @@ for node in /dev/fuse /dev/loop-control; do
 done
 test "$(stat -c '%u:%t:%T' /dev/fuse)" = 0:a:e5
 test "$(stat -c '%u:%t:%T' /dev/loop-control)" = 0:a:ed
-for fs in fuse overlay squashfs; do
+for fs in fuse overlay squashfs ext4; do
     grep -qw "$fs" /proc/filesystems
 done
-for tool in systemctl systemd-run nsenter timeout ip mount umount unshare findmnt mktemp; do
+for tool in systemctl systemd-run nsenter timeout ip mount umount unshare findmnt mktemp \
+    timedatectl networkctl lsblk systemd-analyze openssl setpriv; do
     test -x "/usr/bin/$tool"
+done
+test -x /usr/sbin/blkid
+test -x /usr/sbin/veritysetup
+test ! -e /run/actrium/network-authorized
+test ! -e /run/actrium/provision.state
+for unit in systemd-networkd.service systemd-networkd.socket systemd-resolved.service systemd-timesyncd.service; do
+    test "$(systemctl show "$unit" -p ActiveState --value)" = inactive
+    test "$(systemctl show "$unit" -p LoadState --value)" = loaded
+done
+for dir in system network timesyncd.conf.d; do
+    test "$(stat -c '%u:%g:%a' "/run/systemd/$dir")" = 0:0:755
+done
+test "$(stat -c '%U:%G:%a' /var/lib/asp-agent)" = asp-agent:asp-agent:700
+for unit in actr-asp-agent.service actr-confidential-broker.service; do
+    test "$(stat -c '%u:%g:%a' "/usr/lib/actrium/$unit.in")" = 0:0:644
+    test ! -e "/run/systemd/system/$unit"
 done
 test "$(readlink -f /usr/sbin/ip)" = /usr/bin/ip
 /usr/sbin/ip -j link show lo >/dev/null
@@ -57,6 +74,9 @@ unshare --mount --propagation private -- /bin/sh -eu -c '
 test -e /usr/local/libexec/nahwa-collector
 test -x /opt/actr/bin/actr-oci-supervisor
 test -x /usr/bin/nvattest
+test -f "$lib/libnvat.so.2"
+test ! -L "$lib/libnvat.so.2"
+test "$(stat -c %h "$lib/libnvat.so.2")" = 1
 test -x /usr/bin/nvidia-ctk
 test -x /usr/bin/nvidia-smi
 test "$(modinfo -F version nvidia)" = 580.178.04
@@ -70,16 +90,14 @@ if grep -qx VARIANT_ID=oci_gpu_preview /etc/os-release; then
 else
     channel=dev
 fi
-for mode in run broker workload; do
-    /usr/local/bin/nahwa-asp-agent "$mode" --help >/dev/null
-done
-runtime=/opt/actr/runtime/bin/actr
-test "$(readlink /usr/local/bin/actr)" = "$runtime"
-"$runtime" version
-relay=$("$runtime" oci managed-relay --help)
-for option in --directory --ipc --guest-uid --deployment; do
-    printf '%s\n' "$relay" | grep -Eq "(^|[[:space:]])$option([[:space:]]|$)"
-done
+test "$(readlink /usr/local/bin/actr)" = /opt/actr/runtime/bin/actr
+test "$(stat -c '%u:%G:%a' /opt/actr/agent/actr)" = 0:asp-agent:750
+test "$(stat -c '%u:%g:%a' /opt/actr/launcher/actr)" = 0:0:700
+test "$(stat -c '%u:%g:%a' /usr/local/libexec/nahwa-provision)" = 0:0:700
+probe=/usr/local/libexec/actrium-profiles
+setpriv --reuid=asp-agent --regid=asp-agent --clear-groups --no-new-privs "$probe" agent
+setpriv --reuid=asp-service --regid=asp-service --clear-groups --no-new-privs "$probe" runtime
+"$probe" launcher
 /opt/actr/bin/syd-oci --version | grep 'version 3.60.0'
 /usr/bin/umoci --version
 /usr/bin/bwrap --version

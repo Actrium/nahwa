@@ -13,7 +13,7 @@ from pathlib import Path
 
 import prerelease as preview
 from prerelease import SSH, check_early
-from stage import EPOCH, digest, require
+from stage import COMPONENTS, EPOCH, OS_COMPONENTS, check_components, digest, require
 from verify import FILES, IMAGE, QCOW, canonical, init_entries
 from verify import verify as readback
 
@@ -21,16 +21,6 @@ ARCHIVE = "verification.tar.gz"
 METADATA = (FILES - {IMAGE, QCOW, "dev.pub"}) | {
     preview.PUBLIC, "release.json", "release.sig", "SHA256SUMS"
 }
-
-
-OS_COMPONENTS = {
-    "actr-oci-supervisor": "opt/actr/bin/actr-oci-supervisor",
-    "nahwa-asp-agent": "usr/local/bin/nahwa-asp-agent",
-    "nahwa-collector": "usr/local/libexec/nahwa-collector",
-    "jit-guard": "usr/local/libexec/jit-guard",
-    "libseccomp.so.2": "opt/actr/lib/libseccomp.so.2",
-}
-COMPONENTS = set(OS_COMPONENTS) | {"actr", "syd-oci"}
 
 
 def check_metadata(value):
@@ -62,18 +52,7 @@ def verify(source, key, cert, work, **kwargs):
     for name in ("inputs.json", "release.json", "runtime/manifest.json"):
         check_metadata(canonical(source / name))
     inputs = canonical(source / "inputs.json")
-    pins = inputs["source_pins"]
-    require(
-        set(pins) == COMPONENTS
-        and all(re.fullmatch("[a-f0-9]{64}", value) for value in pins.values()),
-        "incomplete prerelease program inventory",
-    )
-    for name, path in OS_COMPONENTS.items():
-        require(inputs["os"].get(path) == pins[name],
-                "prerelease program differs from reviewed executable")
-    # Staging rewrites the Syd search path. Readback verifies that final digest.
-    require("opt/actr/bin/syd-oci" in inputs["os"], "missing staged sandbox")
-    require(pins["actr"] == inputs["runtime"], "unexpected Runtime pin")
+    check_components(inputs)
     with gzip.open(source / "boot/initramfs.cpio.gz", "rb") as stream:
         raw = stream.read((64 << 20) + 1)
     require(len(raw) <= 64 << 20, "oversized early userspace")

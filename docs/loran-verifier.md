@@ -1,6 +1,6 @@
 # Loran Verifier integration
 
-Loran owns the one-use challenge, authenticated subject and lease, evaluation of hardware observations, current result and final Realm signature. The optional public compute verifier accepts a typed `AttestationProvider`. Private `nahwa-loran` supplies the Rust hardware appraiser and independently provisioned references, roots and budgets. A public Actrium build needs no Nahwa dependency. [Trust boundaries](architecture.md#execution-and-trust-boundaries)
+Loran owns the one-use challenge, authenticated subject and lease, evaluation of hardware observations, current result and final Realm signature. The optional public compute verifier accepts a typed `AttestationProvider`. The `nahwa-loran` entry point supplies the Rust hardware appraiser and independently provisioned references, roots and budgets. A public Actrium build needs no Nahwa dependency. [Trust boundaries](architecture.md#execution-and-trust-boundaries)
 
 ## Trust and provider boundary
 
@@ -12,7 +12,7 @@ Loran owns the one-use challenge, authenticated subject and lease, evaluation of
 | Are the reports for this request? | Loran reconstructs the expected context from approved inputs, then checks the authenticated GPU nonce, CPU report data, evidence digests, measurements and role-specific proofs. |
 | Can this peer send data? | The relying endpoint needs a current `serve-session` result, the admitted model and its exact peer–Guest transcript. |
 
-Appraisal is an in-process library call in the private verifier. Vendor tools use separately bounded child processes where required. Select CPU and accelerator evidence formats, provider combination and reference digests from approved inputs before decoding. Honor request deadlines and cancel on provider failure. A provider returns observed facts or typed errors. It has no signing authority or alternate admission path. [Provider selection and limits](rust-migration.md#loran-integration-decision)
+Appraisal is an in-process library call in Loran Verifier. Vendor tools use separately bounded child processes where required. Select CPU and accelerator evidence formats, provider combination and reference digests from approved inputs before decoding. Honor request deadlines and cancel on provider failure. A provider returns observed facts or typed errors. It has no signing authority or alternate admission path. [Provider selection and limits](rust-migration.md#loran-integration-decision)
 
 ## Public integration points
 
@@ -21,12 +21,12 @@ Appraisal is an in-process library call in the private verifier. Vendor tools us
 | `actr-protocol/src/verifier/compute` | Canonical context, exact evidence framing, scoped transport, receipts, warnings and versioned possession proofs |
 | `loran-server/src/service/http/verifier/attestation` | Optional router, protected configuration, provider integration, assignment and identity checks, single-use ledger and policy |
 | `asp-protocol` and `loran-asp` | Signed release metadata, the live assignment and independent slot fencing |
-| `actr-hyper` | Use the live Actor identity for possession proofs and authenticated peer routing. Nahwa's separately versioned slim `actr` Runtime composes the public OCI guest and policy interfaces through `actr oci managed-relay`. |
+| `actr-hyper` | Use the live Actor identity for possession proofs and authenticated peer routing. The embedded, independently signed `actr` Runtime composes the public OCI guest and policy interfaces through `actr oci managed-relay`. |
 | Realm Signer | Sign exact versioned inputs. The verifier checks returned signatures before publishing. |
 
 ## Request and state model
 
-The private composition exposes `POST /verifier/v1/compute/{op}`. Requests bind the operation, launcher, scope, nonce and deadline in a versioned signed envelope. The underlying evidence envelope has its own 128 KiB cap and per-object limits. The signed transport has a 256 KiB cap. [Wire and proof details](binding-v1.md)
+The verifier composition exposes `POST /verifier/v1/compute/{op}`. Requests bind the operation, launcher, scope, nonce and deadline in a versioned signed envelope. The underlying evidence envelope has its own 128 KiB cap and per-object limits. The signed transport has a 256 KiB cap. [Wire and proof details](binding-v1.md)
 
 | Operation group | State transition |
 | --- | --- |

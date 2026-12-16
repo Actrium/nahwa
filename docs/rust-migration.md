@@ -8,17 +8,17 @@ The first hardware profile uses a Linux x86-64 Ubuntu 24.04 LTS CVM with TDX and
 
 ## Packaging and entry points
 
-The protected launcher reads the signed local artifact, stages the OCI userspace and serves model resources directly from the checked archive. Mount the read-only resource view under an active admission before exercising the managed launch and Front.
+The unprivileged `actr asp-agent run` process receives authenticated deployment metadata. It checks a cached Service archive or retrieves a cache miss from an approved ACTR Package endpoint. The protected launcher rechecks the signed bytes, stages the OCI userspace and serves model resources directly from that archive. Expose the read-only resource view only under an active admission.
 
 The signed Runtime delivers the thin `actr` binary from `bins/actr` in the `nahwa-runtime` package. `actr oci managed-relay` reuses Actrium Hyper in an independent process. The Viewer Front authenticates with its own identity. Keep evidence inspection and audit in a separate tools build that enables the `operator` Cargo feature. `actr confidential evidence inspect` checks framing. `actr confidential evidence verify` checks a bounded vendor report. `actr confidential evidence audit` verifies saved signed receipts and their chain. These commands cannot authorize admission or establish current liveness.
 
-Actrium OS and the Runtime are independently signed and versioned. The initial version for each is `v0.1.0-rc.1`. Seal the approved pairing in release metadata. The [Actrium OS pre-release workflow](../images/actrium-os/dev/PRERELEASE.md) uses offline mkosi 26 assembly, signature checks, disk readback and isolated QEMU cases. Qualify native CVM boots separately.
+Actrium OS `0.1.0-alpha.2` embeds Hyper Runtime `0.1.0-alpha.2`. Keep a separate signature, measurement and read-only partition for the Runtime. Upgrade the Agent, Launcher and Runtime through [complete OS replacement](runtime-update.md). Seal the exact pairing in release metadata. The [Actrium OS pre-release workflow](../images/actrium-os/dev/PRERELEASE.md) uses offline mkosi 26 assembly, signature checks, disk readback and isolated QEMU cases. Qualify native CVM boots separately.
 
 ## Protected architecture
 
 ```mermaid
 flowchart TB
-    subgraph Control["Private Loran composition"]
+    subgraph Control["Loran trust domain"]
         P["Existing ASP, Issuer, profile and signed artifact index"]
         V["Public Loran Verifier, durable state and policy"]
         A["Injected Nahwa appraiser library"]
@@ -28,15 +28,18 @@ flowchart TB
         V -->|"scoped signing request"| S
     end
     subgraph TEE["Measured CVM"]
-        M["Public ASP pool agent"]
-        L["Private protected workload entry and Rust launcher"]
+        B["Signed first-boot authorization"]
+        M["actr asp-agent run"]
+        L["Broker and Rust launcher"]
+        B -->|"registration and storage eligibility"| M
         D["Evidence collectors, local GPU lease and integrity"]
         U["OS supervisor and Syd"]
         H["actr oci managed-relay · Hyper process"]
         W["Signed Guest, inner endpoint and CUDA"]
         Z["Verified local ZIP64 .actr"]
         F["Gated read-only model view"]
-        M -->|"intent"| L
+        M -->|"eligible placement"| L
+        M -->|"verify archive digest and signature"| Z
         Z --> L
         L -->|"mount verified byte ranges"| F
         F --> W
@@ -46,6 +49,7 @@ flowchart TB
         H <-->|"ciphertext only"| W
     end
     P -->|"authenticated deployment"| M
+    R["ACTR Package"] -->|"approved HTTPS origin on cache miss"| M
     L <-->|"challenge, evidence and renewal"| V
     H <-->|"Actr proof"| V
     C["Independent Viewer Front"] -->|"current serving grant"| V
@@ -54,23 +58,25 @@ flowchart TB
 
 ### Ownership and reuse
 
-Use one-way Cargo dependencies. A fresh public checkout must resolve its lockfile, build and run synthetic conformance tests without a Nahwa path, feature that fetches a private package, private credentials or hardware. The private build pins the accepted public revision and enables real providers explicitly. A missing provider refuses protected operations. Keep ordinary workloads available. The following names describe responsibilities. Create a crate only where permissions, dependency isolation, deployment or independent testing require it.
+Use one-way Cargo dependencies. A fresh public checkout must resolve its lockfile, build and run synthetic conformance tests without a Nahwa path, feature that fetches a private package, private credentials or hardware. The Nahwa build pins the accepted Actrium revision and enables real providers explicitly. A missing provider refuses protected operations. Keep ordinary workloads available. The following names describe responsibilities. Create a crate only where permissions, dependency isolation, deployment or independent testing require it.
 
 | Boundary | Implementation source | Responsibility and authority |
 | --- | --- | --- |
 | Public formats and identity | `actr-protocol`, `app_profile::jcs`, `verifier::compute::Binding`, Issuer and Realm Signer | Own typed binding, result and error contracts, domain separation, challenge and proof vectors. Public SDKs verify signed results and endpoint possession. No vendor SDK in this layer. |
 | Public packaging | `actr-config`, `actr-pack/src/oci/{archive,delta}.rs`, `actr-cli`, `loran-packages` | Share ZIP64 limits, streaming readers and writers, archive identity, metadata validation and artifact references. Package authors request `gpu.cuda` and never select a device. |
 | Public Runtime libraries | `actr-hyper`, `actr-oci-supervisor` and Guest framework | Reuse registration, signing, routing and OCI framing. Expose a protected attach path that accepts only an authenticated launcher handle. The generic backend must reject an ungranted GPU request. Keep the Guest's existing Responses contract and inner encryption. |
-| Public scheduling | `asp-protocol`, `loran-asp`, `asp-agent` | Keep enrollment, resource accounting, desired state, retries, reporting and the VM backend. Extract a reusable library from the binary, inject a protected workload lifecycle and expose a signed, local-artifact placement API. The server controls the exclusive slot and generation. |
+| Public scheduling | `asp-protocol`, `loran-asp`, `asp-agent` | Keep enrollment, resource accounting, desired state, retries, reporting and the VM backend. Use the public Agent library, inject a protected workload lifecycle and bind the artifact selection to authenticated placement metadata. The server controls the exclusive slot and generation. |
 | Public authorization | `loran-server/src/service/{manager.rs,http/authority.rs,http/verifier/}`, `loran-platform` | Own the public `AttestationProvider` interface, authentication, references, policy, durable challenges, current-state checks, assurance and revocation. Only Loran can request a verdict signature. |
 | `nahwa-evidence` and `nahwa-collector` | `crates/nahwa-evidence/src/{lib,ccel}.rs` and `crates/nahwa-collector/src/{lib,main}.rs` | Keep byte-preserving vendor envelopes, strict parsers, CCEL replay and privileged collection. Share canonical protocol math with Actrium. Keep CPU and accelerator adapters internal until their dependencies diverge. |
 | `nahwa-appraiser` | `crates/nahwa-appraiser` | Verify bounded DCAP, CCEL and accelerator inputs inside the verifier trust domain. Return typed observations. Expose diagnostics through the optional `actr confidential evidence` commands. |
 | `nahwa-attestation` | Rust challenge client and channel helpers | Validate signed results and drive challenge exchange, renewal and revocation using public binding and state types. |
 | `nahwa-gpu` and `nahwa-integrity` | Lease, inventory, CDI, private nodes, release and model checks | Run in the measured launcher. Produce an observed device plan, fenced local guard and authenticated read-only handles. Separate the local device lock from remote lease authority. |
 | `nahwa-launcher` | Protected workload lifecycle | Manage one launch state machine, process handles, readiness, teardown and crash recovery. Delegate execution and observation to the OS supervisor and public lifecycle. |
-| Private entry points | `nahwa-asp-agent`, `nahwa-loran`, `bins/actr` | Compose the protected launcher, verifier and restricted Hyper process. Build optional operator diagnostics separately from the in-image Runtime. |
+| Guest provisioning | `crates/nahwa-provision` | Verify delegated first-boot authority, select optional storage and configure only the authorized units. Preserve existing disk contents on mismatches. |
+| Command profiles | `bins/actr` and public `actr-cli` | Build `agent`, `launcher` and `runtime` separately. The Launcher provides `actr confidential broker` and `actr confidential workload` to independent processes. Build `operator` only for workstations. |
+| Verifier entry | `bins/nahwa-loran` | Inject the hardware appraisal library into Loran. Keep signing and admission in the verifier trust domain. |
 
-The public pool manager and protected launcher can share a build while running as distinct principals. The pool credential, Hyper identity, launcher key and Guest endpoint key are separate. Hyper and the management agent may drop messages. Neither may choose trusted roots, mounts, device paths, observed identities or measurement values. Grant the collector devices only in the launcher's execution domain. The supervisor validates the effective cgroup, process handle, peer credentials, mounts and device mapping before returning a live record. Keep launcher, Actr and endpoint keys out of logs and host callbacks.
+The ASP Agent, broker, workload supervisor and Hyper run as distinct processes with separate privileges. The pool credential, Hyper identity, launcher key and Guest endpoint key are separate. Hyper and the management agent may drop messages. Neither may choose trusted roots, mounts, device paths, observed identities or measurement values. Grant the collector devices only in the launcher's execution domain. The supervisor validates the effective cgroup, process handle, peer credentials, mounts and device mapping before returning a live record. Keep launcher, Actr and endpoint keys out of logs and host callbacks.
 
 ### Upstream source boundary
 
@@ -102,11 +108,11 @@ Run destructive archive, boot and lifecycle cases against disposable copies. Kee
 
 ### Loran integration decision
 
-The optional public compute verifier accepts a typed `AttestationProvider`. The private `nahwa-loran` composition injects the Rust appraisal library with reviewed roots, references, collateral sources and budgets. Provider statements are observations. Loran alone evaluates policy and requests signatures. A protected operation without an approved provider fails closed.
+The optional public compute verifier accepts a typed `AttestationProvider`. The `nahwa-loran` composition injects the Rust appraisal library with reviewed roots, references, collateral sources and budgets. Provider statements are observations. Loran alone evaluates policy and requests signatures. A protected operation without an approved provider fails closed.
 
 | Execution model | Isolation and failure mode | Decision |
 | --- | --- | --- |
-| Linked Rust library in private Loran | Typed calls avoid an extra protocol, transport and rollout. A parser crash, resource exhaustion or memory safety failure can affect the whole verifier. The application and provider are upgraded together. | Default for bounded Rust verification. Apply quotas, cancellation, input limits and separate workers for expensive calls. Keep vendor executables outside the server process. |
+| Linked Rust library in Loran | Typed calls avoid an extra protocol, transport and rollout. A parser crash, resource exhaustion or memory safety failure can affect the whole verifier. The application and provider are upgraded together. | Default for bounded Rust verification. Apply quotas, cancellation, input limits and separate workers for expensive calls. Keep vendor executables outside the server process. |
 | Supervised local provider process | Separate identity and cgroup can contain native faults and restrict filesystem and network access. Extra peer authentication, version negotiation, queueing and restart handling are required. | Optional explicit deployment for native or higher-risk adapters. Use a pinned executable, private authenticated Unix socket, bounded frames and a single deadline. Never fall back automatically. |
 
 The request carries server-generated request ID, selected provider versions, trusted time, immutable evidence or read-only handles, lengths, digests, binding and the approved reference digest. Return matching IDs, authenticated observations, per-dimension coverage, collateral expiry and typed failures. Distinguish invalid evidence, missing coverage, unavailable collateral, timeout and internal failure. Preserve `unknown` distinctly from a contradiction. Reject malformed or mismatched responses, including a provider echoing an expected value without verification.
@@ -178,9 +184,11 @@ The signed manifest commits to the OCI payload, runtime image, model index and e
 
 ### From an operator-approved package to a running Service
 
-1. Stream the OCI payload, RPC and privacy contracts, ordered model inventory, model files and runtime image into ZIP64. Sign names, lengths and hashes in the manifest. Verify the completed archive, OCI descriptor and every signed file before publishing the local object. Keep signing material off the worker.
-2. Register a time-limited, authenticated local artifact reference with ASP, containing the application, pool, Service, Front, profile sequence, publisher and operator keys, archive digest and size, manifest, OCI and model digests, resource requirements and approved hardware policy. ASP adds the operation, revision, assignment and fencing generation. It distributes authenticated metadata and digests. The payload stays in the verified worker spool. Missing or altered content must fail locally without an upload or a silent network fetch.
-3. The Agent resolves a digest within a trusted store. Reject caller-selected paths. The launcher revalidates the deployment, current profile, exact selection, immutable handle and all required permissions independently. Retain the same verified bytes for unpack and model publication. Check that the verified archive stays stable throughout launch. Bound every resource view to its signed range. Abort on loss of filesystem integrity.
+Require storage eligibility before deployment. When the signed seed omits the optional volume or the disk is unusable, valid credentials still permit registration. The Agent reports `storage_bytes=0`, `profiles=[]` and uses volatile state. The broker remains stopped. Cold restart requires fresh credentials. Only a user-authorized volume, sufficient capacity and successful hardware checks permit workload-capable enrollment. See [first boot](../images/actrium-os/PROVISIONING.md).
+
+1. Stream the OCI payload, RPC and privacy contracts, ordered model inventory, model files and runtime image into ZIP64. Sign names, lengths and hashes in the manifest. Verify the completed archive, OCI descriptor and every signed file before making the artifact available. Keep signing material off the worker.
+2. Register a time-limited, authenticated artifact reference with ASP, containing the application, pool, Service, Front, profile sequence, publisher and operator keys, archive digest and size, manifest, OCI and model digests, resource requirements and approved hardware policy. ASP adds the operation, revision, assignment and fencing generation. It distributes authenticated metadata and digests. The Agent checks the local cache by digest. On a miss, require the signed `enrollment.package_origin` and `enrollment.package_ca_pem` and the exact approved path `/actr/packages/artifact?sha256=<Service SHA-256>`. The task, Loran profile and independent approval must agree on the full URL. Reject alternate origins, changed links and unapproved fallbacks.
+3. Recheck the complete archive SHA-256 and signature on both cache hits and newly downloaded bytes. Reject caller-selected paths and corrupt cache entries. The launcher revalidates the deployment, current profile, exact selection, immutable handle and all required permissions independently. Retain the same verified bytes for unpack and model publication. Check that the verified archive stays stable throughout launch. Bound every resource view to its signed range. Abort on loss of filesystem integrity.
 4. Acquire the authoritative ASP reservation and local exclusive guard. Check idleness, GPU mode, driver, visible count and normalized CDI. Stage the OCI layout and signed runtime only. Mount the model view with its resources hidden until current admission. Allow bounded reads of the signed ranges through FUSE. Recheck validity and bind the observed root and permitted mounts to the live launch record.
 5. Launch the selected Guest under isolated credentials, rootless Syd, a private device namespace and the exact per-device cgroup grant. Validate major and minor numbers, private inodes, ownership and permissions in the live namespace. Never chmod global device nodes. Keep provider and Agent credentials, the spool, proof devices and writable launcher state unreachable from the Guest and Hyper. Provide the bundled userspace through the approved read-only runtime. Keep host dependencies to the authorized driver and devices.
 6. Register the actual managed Actr, bind its proof to the live launch, obtain runtime admission, make the verified model available, confirm the engine owns the granted GPU and complete a protected session with an independently authenticated Viewer Front. Derive readiness from the matching operation and live checks. Submit once and reconcile an idempotent retry. Require an authenticated Guest endpoint for each session. Separate ASP readiness from permission to send data.
@@ -193,10 +201,10 @@ Track ASP desired revision, operation idempotency key, authoritative device gene
 | Failure injected | Required observable effect |
 | --- | --- |
 | Duplicate operation, changed input under the same ID, competing lease or restored disk | An identical authenticated retry observes the original state. Conflicts are rejected. No second GPU owner or stale ready signal. |
-| Missing artifact, forged approval, changed final shard, ENOSPC or lease loss during extraction | No model mount and no readiness. Clean only owned temporary output. Preserve previously approved objects and original files. |
+| Cache miss without an approved source, forged approval, changed final shard, ENOSPC or lease loss during extraction | No model mount and no readiness. Clean only owned temporary output. Preserve previously approved objects and original files. |
 | Expired collateral, mismatched subject or endpoint, hung tool, signer outage or verifier reload | No new authorization. Reject stale results at their validity boundary. Immediate revocation on a confirmed contradiction. No fallback to a weaker provider. |
 | Kill launcher, supervisor, Hyper, engine or Agent at each transition | Fence active grants and verify the process tree, mount namespace, device handles, engine and ASP slot independently. A stuck process or unknown state blocks reuse. |
-| Roll back a release | Select an independently approved, unrevoked image and Runtime pairing. Issue a new assignment, generation, challenge and keys. Preserve revocation state and audit history. Never reactivate an old receipt. |
+| Roll back a release | Select an independently approved, unrevoked whole image and verify its embedded Runtime. Issue a new assignment, generation, challenge and keys. Preserve revocation state and audit history. Never reactivate an old receipt. |
 
 ## Delivery order and rollback
 
@@ -207,10 +215,10 @@ Estimates are engineering days for one qualified CPU and accelerator combination
 | M0 · audit and decisions, 1–2 days | [Architecture](architecture.md) and this document. Inventory, composition, gates and risk register. | Review the source map, trust model and estimates. Obtain explicit approval before M1. | Reconcile the architecture and qualification criteria. Leave all code and Python in place. |
 | M1 · binding and cryptography, 6–10 days | Public `actr-protocol/src/verifier/compute.rs`, protocol fixtures, `crates/nahwa-evidence` and collector. Canonical bindings, provider envelopes, endpoint proofs and versioned vectors. | M0 accepted. Both repos produce identical bytes for positive vectors and reject malformed, replayed, swapped, reordered or cross-profile inputs. | Block the affected version. Keep the conformance generators and diagnostic tools. Never reinterpret an old digest. |
 | M2 · model, GPU and lease, 8–13 days | New `crates/nahwa-{integrity,gpu}` and public lease types in `asp-protocol` and `loran-asp`. Verified file handles, local guard, remote generation and durable quarantine. | M1. Race two callers, inject torn writes and rollback, modify a shard, deny unauthorized devices and prove quarantine after failed teardown. | Refuse readiness, preserve verified objects, fence the generation and keep the slot quarantined until independently reconciled. |
-| M3 · protected launch, 10–16 days | `crates/nahwa-launcher`, `bins/nahwa-asp-agent`, public `asp-agent/src/{lib,main}.rs`, VM units, `actr-oci-supervisor` and Hyper attach path. | M1–M2. Real ASP start, stop, clean, duplicate and recovery operations with a signed small fixture. Isolate principals, validate observed facts and close on lost supervision without SSH. | Disable the protected backend, invalidate affected instances and reconcile all processes. Preserve normal non-protected operation. |
-| M4 · large local package, 8–13 days | `actr-config/src/oci.rs`, `actr-pack/src/oci/`, CLI packaging, `asp-protocol`, `loran-asp` and launcher store. Streaming signed local artifacts. | Interface from M1–M2. Writer work may overlap M3. Integrate with M3 before exit. Verify ZIP64 boundaries, the full signed fixture, a differently named signed OCI fixture, mount authorization, tampering and expiry. Confirm local delivery without Publisher traffic. | Withdraw the placement and isolate the corrupt object. Retain the prior verified archive. No retry through an unverified path. |
-| M5 · appraisal and Loran, 9–15 days | `crates/nahwa-appraiser`, `bins/nahwa-{loran,cli}`, Loran manager, authority and `http/verifier/attestation/`. Injected provider and durable state. | Provider work can follow M1. Integrate M2–M4 before exit. Require all four `default-v1` combinations, exact warnings, real identity possession, independent audit and restart-safe replay rejection. Qualify the deployment and provider lifecycle separately. | Block affected profile and revoke active results. Restore the last approved server and provider pair with retained revocations. |
-| M6 · trusted OS path, 6–10 days | `images/actrium-os/{mkosi,runtime.toml,dev}`, unit and Runtime manifests, package and dependency inventories. | M3–M5. G0–G2, offline Ubuntu 24.04 LTS and mkosi 26 assembly, signature readback and extracted-userspace checks. Run cold start and teardown without a host or verifier Python interpreter. The Guest may carry its workload runtime. | Reject the candidate and retain the previous signed release and offline build records. No in-place change to the running CVM. |
+| M3 · protected launch, 10–16 days | `crates/nahwa-launcher`, `bins/actr` Agent and Launcher profiles, public `asp-agent/src/{lib,main}.rs`, VM units, `actr-oci-supervisor` and Hyper attach path. | M1–M2. Real ASP start, stop, clean, duplicate and recovery operations with a signed small fixture. Isolate principals, validate observed facts and close on lost supervision without SSH. | Disable the protected backend, invalidate affected instances and reconcile all processes. Preserve normal non-protected operation. |
+| M4 · large signed package, 8–13 days | `actr-config/src/oci.rs`, `actr-pack/src/oci/`, CLI packaging, `asp-protocol`, `loran-asp` and launcher store. Stream signed archives and check the authorized cache. | Interface from M1–M2. Writer work may overlap M3. Integrate with M3 before exit. Verify ZIP64 boundaries, the full signed fixture, a differently named signed OCI fixture, mount authorization, tampering and expiry. Exercise a verified cache hit and an approved ACTR Package miss. | Withdraw the placement and isolate the corrupt object. Retain the prior verified archive. No retry through an unverified path. |
+| M5 · appraisal and Loran, 9–15 days | `crates/nahwa-appraiser`, `bins/nahwa-loran`, `bins/actr` operator profile, Loran manager, authority and `http/verifier/attestation/`. Injected provider and durable state. | Provider work can follow M1. Integrate M2–M4 before exit. Require all four `default-v1` combinations, exact warnings, real identity possession, independent audit and restart-safe replay rejection. Qualify the deployment and provider lifecycle separately. | Block affected profile and revoke active results. Restore the last approved server and provider pair with retained revocations. |
+| M6 · trusted OS path, 6–10 days | `crates/nahwa-provision`, `images/actrium-os/{mkosi,runtime.toml,dev}`, unit and Runtime manifests, package and dependency inventories. | M3–M5. G0–G2, offline Ubuntu 24.04 LTS and mkosi 26 assembly, signature readback and extracted-userspace checks. Run cold start and teardown without a host or verifier Python interpreter. The Guest may carry its workload runtime. | Reject the candidate and retain the previous signed release and offline build records. No in-place change to the running CVM. |
 | M7 · hardware and end-to-end, 8–15 days plus canary access | Match the managed workflow with a native Actrium OS launch. | M1–M6. Exercise admission, encrypted response, renewal, revocation and cleanup on approved real hardware. Record managed and native acceptance separately. | Revoke the run, drain or quarantine the GPU, stop only its deployment and preserve operator-controlled evidence. Mark unavailable native gates open. |
 | M8 · retirement, 3–5 days | Review release dependencies and keep the supported builders, independent audit and diagnostics. | M7 signed evidence, negative parity and reviewed rollback. Search packaging, systemd, CI and docs for remaining dependencies. Repeat a clean install and failure recovery. | Defer deletion or restore tools from version control outside the trusted path. No automatic Python fallback. |
 
@@ -223,7 +231,7 @@ Use [G0–G5](../images/actrium-os/BUILD.md#5-implementation-milestones-and-stop
 | Environment | Acceptable evidence | Still open |
 | --- | --- | --- |
 | G0 configuration and G1 staging | Pinned Ubuntu Noble package resolution, profile deltas, modules, users, units, loaders, permissions and clean unpack | Boot, attestation and physical GPU claims |
-| G2 disposable QEMU | UEFI, Secure Boot where configured, UKI, both verity roots, signed OCI smoke tests, negative boot cases, repeated launch and cleanup | Native TDX and GPU qualification |
+| G2 disposable QEMU | 12 baseline boots for both paths. A new build adds 12 offline first-boot checks for valid restart, invalid credentials and unavailable storage. | Actual ASP registration, native TDX and GPU qualification |
 | Extracted Ubuntu userspace on the existing CVM | Real host kernel, driver, device denial and grant, dependency checks and public inference when exercised | The quote describes the running host. The extracted image has no native boot proof. |
 | Existing Ubuntu CVM, Phase 1 | Real CPU and accelerator reports, one decision with signed warnings where applicable, and verified encrypted inference through an independent Viewer Front | Native OS references and deployment acceptance on a separately booted canary |
 | G3 native Actrium OS | New canary, fresh enrollment, externally approved boot references, CPU appraisal, identity rotation and rejection of old credentials | H20 assignment and protected operation on this release |
@@ -231,10 +239,11 @@ Use [G0–G5](../images/actrium-os/BUILD.md#5-implementation-milestones-and-stop
 | G5 release | Two independent clean builds, signed readback, reference rotation, canary, rollback and operator recovery | Promotion requires all applicable gates and the intended policy. No escalation from public Test to private data. |
 
 - [ ] Build public Actrium from a clean checkout with no private repository, network fetch of private code, Test credentials or hardware. Ordinary workloads work and absent providers refuse protected work.
-- [ ] Build the private launcher, provider, Loran, diagnostics, collector workspace and OS against pinned public revisions. Check lockfiles, SBOM, tool hashes and the complete executed dependency chain without Python outside the workload.
+- [ ] Build the three measured profiles, provisioner, provider, Loran, diagnostics, collector workspace and OS against pinned public revisions. Check lockfiles, SBOM, tool hashes and the complete executed dependency chain without Python outside the workload.
 - [ ] Compare shared vectors, exact evidence bytes and signature domains. Reject a forged chain, stale collateral, replay after restart, changed reference, altered endpoint, substituted provider and malformed advisory lists. Preserve newly observed valid advisory IDs.
 - [ ] Confirm all four `default-v1` allowed combinations, exact warning order and denial for invalid or missing evidence. Demonstrate that private authorization and model-key operations are unreachable.
-- [ ] Deploy the pre-positioned signed public-model archive through the test ASP. Match pool, operation, revision, application, Actr key, live instance, generation, archive, OCI and model digests across Agent, supervisor and Loran. Observe ready only after fresh checks, with no Publisher upload.
+- [ ] Verify storage-independent registration, rejection of workload placement at zero storage, unchanged unrelated volumes and fresh enrollment after cold restart.
+- [ ] Deploy the signed public-model archive through the test ASP on authorized storage. Exercise a cache miss, a cache hit, altered bytes, and rejection of unapproved retrieval sources. Match pool, operation, revision, application, Actr key, live instance, generation, archive, OCI and model digests across Agent, supervisor and Loran. Observe ready only after fresh checks, with no Publisher upload.
 - [ ] Validate encrypted Responses creation, polling, cancellation, known public answers, a stream interrupted by revocation, renewal, supersession and denial of old leases and replayed ciphertext. Include a client in a separate process and verify the live registered route independently of a local loopback probe.
 - [ ] Inject service restarts, concurrent placements, storage pressure, lost supervision and failed cleanup. Prove device denial before grant and after release, empty process and mount state, preserved host permissions and quarantine when uncertain.
 - [ ] Retain redacted run summaries and separate results for each OS gate. Keep exact release commitments and operation details with the operator’s acceptance evidence. Review the final release contents against the approved inputs.

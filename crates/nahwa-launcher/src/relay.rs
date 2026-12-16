@@ -350,6 +350,10 @@ impl Launch<'_> {
             ("contract.proto", self.proto.to_vec()),
             ("profile.json", self.profile.to_vec()),
             (
+                "runtime.sha256",
+                hex::encode(self.relay_sha256).into_bytes(),
+            ),
+            (
                 "verifier.pub",
                 hex::encode(self.verifier.as_bytes()).into_bytes(),
             ),

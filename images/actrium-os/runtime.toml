@@ -2,13 +2,13 @@
 # check-mkosi.py validates the two unextended userspace seeds.
 format = "nahwa.actrium-os.runtime/2"
 name = "Actrium OS"
-os_version = "0.1.0-rc.1"
+os_version = "0.1.0-alpha.2"
 id = "actrium-os"
 target = "x86_64-unknown-linux-gnu"
 workload_profile = "actr.container/1"
 host_profile = "actr.oci-host/1"
 ipc = "actr.oci-ipc/1"
-actrium_revision = "8b8cacc53b557261eb8bc0e3cc5b95154515f1aa"
+actrium_revision = "ef4bce94d765b721f367d06cad1ac5bacd8a1ac1"
 dstack_revision = "5c93a28b3ee73f0da5c74686d4d80425afcf78bf"
 
 [build]
@@ -43,22 +43,29 @@ kernel_interfaces = ["seccomp-user-notification", "landlock", "unix-sockets", "p
 
 [base.mounts]
 # Lock the qualified Noble kernel build, including built-in filesystems.
-kernel_config = ["CONFIG_BLK_DEV_LOOP=y", "CONFIG_FUSE_FS=y", "CONFIG_OVERLAY_FS=m"]
+kernel_config = ["CONFIG_BLK_DEV_LOOP=y", "CONFIG_FUSE_FS=y", "CONFIG_OVERLAY_FS=m", "CONFIG_VIRTIO_NET=y", "CONFIG_EXT4_FS=y"]
 module = "kernel/fs/overlayfs/overlay.ko.zst"
 commands = [
   "/usr/bin/systemctl", "/usr/bin/systemd-run", "/usr/bin/nsenter",
   "/usr/bin/timeout", "/usr/bin/ip", "/usr/bin/mount", "/usr/bin/umount",
   "/usr/bin/unshare", "/usr/bin/findmnt", "/usr/bin/mktemp",
-  "/usr/bin/bwrap", "/usr/bin/umoci",
+  "/usr/bin/bwrap", "/usr/bin/umoci", "/usr/bin/openssl", "/usr/sbin/blkid",
+  "/usr/bin/timedatectl", "/usr/bin/systemd-analyze", "/usr/bin/networkctl",
+  "/usr/bin/lsblk", "/usr/bin/setpriv", "/usr/sbin/veritysetup",
+  "/usr/lib/systemd/systemd-networkd", "/usr/lib/systemd/systemd-resolved",
+  "/usr/lib/systemd/systemd-timesyncd",
 ]
 
-# Deployment input mounted outside the immutable OS. Never merge into the seed.
+# An immutable Runtime partition ships with this disk. Upgrade by replacing the image.
 [runtime_bundle]
-version = "0.1.0-rc.1"
+version = "0.1.0-alpha.2"
+hyper_version = "0.13.0"
 package = "nahwa-runtime"
 name = "actr"
 default_features = false
 features = ["runtime"]
+delivery = "embedded"
+upgrade = "replace-image"
 mount = "/opt/actr/runtime"
 entry = "bin/actr"
 artifacts = ["runtime.squashfs", "runtime.verity", "manifest.json", "manifest.sig"]
@@ -66,13 +73,18 @@ require_approved_pair = true
 require_fresh_admission = true
 
 [launcher]
-mode = "nahwa-asp-agent workload"
-account = "asp-launcher"
+mode = "actr confidential workload"
+broker = "actr confidential broker"
+account = "root"
+collector_group = "asp-launcher"
 hyper_account = "asp-service"
 sandbox_account = "asp-sandbox"
 binaries = [
   { package = "actr-hyper", name = "actr-oci-supervisor", features = ["oci-engine"], path = "/opt/actr/bin/actr-oci-supervisor" },
-  { package = "nahwa-asp-agent", name = "nahwa-asp-agent", features = ["launcher"], path = "/usr/local/bin/nahwa-asp-agent" },
+  { package = "nahwa-runtime", name = "actr", input = "actr-agent", default_features = false, features = ["agent"], path = "/opt/actr/agent/actr" },
+  { package = "nahwa-runtime", name = "actr", input = "actr-launcher", default_features = false, features = ["launcher"], path = "/opt/actr/launcher/actr" },
+  { package = "nahwa-provision", name = "nahwa-provision", path = "/usr/local/libexec/nahwa-provision" },
+  { package = "nahwa-runtime", name = "jit-guard", default_features = false, features = ["launcher"], path = "/usr/local/libexec/jit-guard" },
 ]
 
 [sandbox]
@@ -91,15 +103,14 @@ required_systemd_settings = ["Delegate=yes", "PrivateTmp=no", "ReadWritePaths=/v
 [asp]
 backend = "vm"
 accounts = ["asp-agent", "asp-launcher", "asp-service", "asp-sandbox"]
-# Baseline templates only. Protected builds must supply isolated units and users.
+mode = "actr asp-agent run"
+account = "asp-agent"
+# The provisioner installs these templates into volatile storage after authorization.
+unit_templates = ["actr-asp-agent.service.in", "actr-confidential-broker.service.in", "actr-enroll.service.in"]
+transient_unit = "asp-workload@.service"
 require_isolated_units = true
 source_dir = "crates/asp-agent/deploy/systemd"
 files = [
-  { source = "asp-agent.service", path = "/etc/systemd/system/asp-agent.service", mode = "0644" },
-  { source = "asp-workload@.service", path = "/etc/systemd/system/asp-workload@.service", mode = "0644" },
-  { source = "asp-workload-cleanup@.service", path = "/etc/systemd/system/asp-workload-cleanup@.service", mode = "0644" },
-  { source = "asp-workload-control", path = "/usr/local/libexec/asp-vm-workload-control", mode = "0755" },
-  { source = "asp-workload.sudoers", path = "/etc/sudoers.d/asp-workload", mode = "0440" },
   { source = "asp.sysusers", path = "/etc/sysusers.d/asp.conf", mode = "0644" },
 ]
 helper_executables = [
@@ -108,6 +119,14 @@ helper_executables = [
   "/usr/bin/rm", "/usr/bin/stat", "/usr/bin/dd", "/usr/bin/sed",
   "/usr/bin/head", "/usr/bin/env",
 ]
+
+[provision]
+unit = "actrium-provision.service"
+command = "/usr/local/libexec/nahwa-provision boot"
+trust = "/etc/actrium/runtime.pub"
+network_gate = "/run/actrium/network-authorized"
+templates = "/usr/lib/actrium"
+state = "/run/actrium/provision.state"
 
 [nahwa]
 # The measured launcher invokes the collector. Loran hosts the appraisal library.

@@ -30,11 +30,13 @@ verify_volume() {
 }
 verify_volume actrium-root / "$1"
 verify_volume actrium-runtime /opt/actr/runtime "$2"
-for unit in actrium-check.service actrium-h20.service; do
+for unit in actrium-check.service actrium-h20.service actrium-provision.service; do
     systemctl is-active --quiet "$unit" || fail "boot checks"
 done
+[[ -s /run/actrium/provision.state && ! -L /run/actrium/provision.state ]] || fail "provisioning status"
+[[ -x /usr/sbin/blkid && -x /usr/sbin/veritysetup ]] || fail "block device tools"
 for tool in systemctl systemd-run nsenter timeout ip mount umount unshare findmnt mktemp \
-    bwrap umoci nvidia-smi; do
+    bwrap umoci nvidia-smi timedatectl networkctl lsblk systemd-analyze openssl setpriv; do
     [[ -x /usr/bin/$tool ]] || fail "missing launcher tool"
 done
 [[ $(realpath -e /usr/sbin/ip) == /usr/bin/ip ]] || fail "iproute2 alias"
@@ -42,7 +44,7 @@ done
 [[ -c /dev/fuse && ! -L /dev/fuse && $(stat -c '%u:%t:%T' /dev/fuse) == 0:a:e5 &&
    -c /dev/loop-control && ! -L /dev/loop-control &&
    $(stat -c '%u:%t:%T' /dev/loop-control) == 0:a:ed ]] || fail "model or runtime mount devices"
-for fs in fuse overlay squashfs; do
+for fs in fuse overlay squashfs ext4; do
     grep -qw "$fs" /proc/filesystems || fail "required filesystem"
 done
 [[ -d /data && ! -L /data && $(stat -c %u /data) == 0 ]] || fail "data mountpoint"
@@ -60,19 +62,13 @@ for name in libcuda.so.1 libnvidia-ml.so.1 libnvidia-ptxjitcompiler.so.1 \
 done
 runtime=/opt/actr/runtime/bin/actr
 [[ $(realpath -e /usr/local/bin/actr) == "$runtime" ]] || fail "Runtime path"
-[[ $(runuser -u asp-service -- "$runtime" version) == 'actr 0.1.0-rc.1 (service runtime)' ]] ||
-    fail "Runtime version"
-if runuser -u asp-service -- "$runtime" confidential --help >/dev/null 2>&1; then
-    fail "operator commands in guest"
-fi
-relay=$(runuser -u asp-service -- "$runtime" oci managed-relay --help) || fail "OCI relay"
-for flag in --directory --ipc --guest-uid --deployment; do
-    grep -Fwq -- "$flag" <<<"$relay" || fail "OCI relay interface"
-done
-for mode in run broker workload; do
-    runuser -u asp-launcher -- /usr/local/bin/nahwa-asp-agent "$mode" --help >/dev/null ||
-        fail "protected ASP interface"
-done
+[[ $(stat -c '%u:%G:%a' /opt/actr/agent/actr) == 0:asp-agent:750 &&
+   $(stat -c '%u:%g:%a' /opt/actr/launcher/actr) == 0:0:700 &&
+   $(stat -c '%u:%g:%a' /usr/local/libexec/nahwa-provision) == 0:0:700 ]] || fail "service role ownership"
+probe=/usr/local/libexec/actrium-profiles
+setpriv --reuid=asp-agent --regid=asp-agent --clear-groups --no-new-privs "$probe" agent || fail "ASP interface"
+setpriv --reuid=asp-service --regid=asp-service --clear-groups --no-new-privs "$probe" runtime || fail "OCI interface"
+"$probe" launcher || fail "launcher interface"
 [[ $(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader) == "$3, $4" &&
    $(cat /sys/module/nvidia/version) == "$4" && ! -e /dev/nvidia1 ]] || fail "device inventory"
 for node in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm; do

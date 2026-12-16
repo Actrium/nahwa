@@ -1,0 +1,56 @@
+#!/bin/sh
+# Exercise only CLI parsing. Never load credentials or submit a deployment.
+set -eu
+export LC_ALL=C
+case "$1" in
+    agent)    exe=/opt/actr/agent/actr ;;
+    launcher) exe=/opt/actr/launcher/actr ;;
+    runtime)  exe=/opt/actr/runtime/bin/actr ;;
+    *) exit 1 ;;
+esac
+
+version=$("$exe" version)
+if [ "$1" = runtime ]; then
+    test "$version" = 'actr @RUNTIME_VERSION@ (service runtime) hyper @HYPER_VERSION@ revision @REVISION@'
+    option=$("$exe" --version)
+    test "$option" = "$version"
+else
+    test "$version" = 'actr @OS_VERSION@ (service runtime)'
+fi
+allows() {
+    group=$1 command=$2
+    shift 2
+    help=$("$exe" "$group" "$command" --help)
+    for option in "$@"; do
+        printf '%s\n' "$help" | grep -Eq "(^|[[:space:]])$option([[:space:]]|$)" || exit 1
+    done
+}
+denies() {
+    # Clap exits with 2 for an unknown command. A missing library, a signal
+    # or an inaccessible executable must never count as a role rejection.
+    code=0
+    "$exe" "$@" --help >/dev/null 2>&1 || code=$?
+    test "$code" = 2
+}
+case "$1" in
+    agent)
+        allows asp-agent run --root --config
+        denies confidential
+        denies oci
+        ;;
+    launcher)
+        allows confidential broker --root --service
+        allows confidential workload --root --deployment
+        for command in evidence runtime inventory recover approve sign-deployment profile policy check-spool; do
+            denies confidential "$command"
+        done
+        denies asp-agent
+        denies oci
+        ;;
+    runtime)
+        allows oci managed-relay --directory --ipc --guest-uid --deployment
+        denies confidential
+        denies asp-agent
+        ;;
+esac
+denies build

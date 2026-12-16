@@ -1,7 +1,7 @@
 [package]
 name = "nahwa-runtime"
 default-run = "actr"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -23,10 +23,10 @@ default = ["runtime"]
 runtime = [
     "dep:actr-framework", "dep:actr-hyper", "dep:actr-config", "dep:actr-pack", "dep:actr-service-compat",
     "dep:actr-protocol", "dep:async-trait", "dep:base64", "dep:ed25519-dalek", "dep:hex", "dep:libc",
-    "dep:reqwest", "dep:serde_json", "dep:toml", "dep:uuid",
+    "dep:reqwest", "dep:serde_json", "dep:sha2", "dep:toml", "dep:uuid",
 ]
 operator = ["dep:nahwa-operator"]
-agent = ["dep:asp-agent", "dep:actr-protocol", "dep:rustix", "dep:serde", "dep:serde_json", "dep:toml", "dep:uuid"]
+agent = ["dep:asp-agent", "dep:asp-protocol", "dep:actr-protocol", "dep:rustix", "dep:serde", "dep:serde_json", "dep:toml", "dep:uuid"]
 launcher = ["dep:nahwa-launcher", "dep:rustix", "dep:libc"]
 
 [dependencies]
@@ -36,6 +36,7 @@ tokio = { workspace = true, features = ["full"] }
 nahwa-operator = { path = "../../crates/nahwa-operator", optional = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+asp-protocol = { workspace = true, optional = true }
 asp-agent = { workspace = true, optional = true }
 nahwa-launcher = { path = "../../crates/nahwa-launcher", optional = true }
 rustix = { workspace = true, optional = true }
@@ -53,5 +54,6 @@ hex = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
 reqwest = { version="0.12", default-features=false, features=["rustls-tls-native-roots","stream"], optional = true }
 serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 toml = { version = "1", optional = true }
 uuid = { workspace = true, optional = true }

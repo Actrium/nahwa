@@ -30,6 +30,7 @@ const START_WAIT: Duration = Duration::from_secs(2110);
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 enum Action {
+    PackageStatus,
     Start,
     Stop,
     Clean,
@@ -56,7 +57,7 @@ impl Request {
             "unexpected Service"
         );
         match req.action {
-            Action::Start | Action::ReadReady => {
+            Action::Start | Action::ReadReady | Action::PackageStatus => {
                 ensure!(
                     req.operation_id.is_some_and(|id| !id.is_nil())
                         && req.revision.is_some_and(|n| n > 0),
@@ -227,6 +228,17 @@ impl Broker {
 
     async fn dispatch(&self, req: Request, uid: u32) -> Result<Value> {
         match req.action {
+            Action::PackageStatus => {
+                let (ticket, raw) = self.ticket(&req, uid)?;
+                let previous = files::current(&self.root)?;
+                should_start(
+                    previous.as_ref(),
+                    &ticket,
+                    unit::show(self.service).await?.live(),
+                )?;
+                let cached = crate::workload::cache_status(&self.root, self.service, &raw)?;
+                return Ok(json!({"ok":true,"cached":cached}));
+            }
             Action::Start => self.start(&req, uid).await?,
             Action::Stop | Action::Clean => self.stop(req.action == Action::Clean).await?,
             Action::ReadReady => {
@@ -484,4 +496,8 @@ pub(crate) async fn maintenance_lock(
         "maintenance requires the stopped operation"
     );
     Ok(lock)
+}
+
+pub(crate) async fn agent_uid(root: &Path) -> Result<u32> {
+    Ok(unit::agent(root).await?.uid)
 }

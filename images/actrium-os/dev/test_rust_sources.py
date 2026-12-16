@@ -80,6 +80,7 @@ version="1.0.0"
             [dict(first, package_id="path+file:///builder/example#0.1.0"), tool, done],
             [dict(first, package_id=rs.REGISTRY + "#example@0.1.1"), tool, done],
             [first, dict(tool, executable=None), done],
+            [first, tool, dict(tool, target=dict(kind=["bin"], name="actr-manager")), done],
         ]:
             with self.subTest(count=len(rows)), self.assertRaises(ValueError):
                 self.trace(rows)
@@ -147,6 +148,7 @@ version="1.0.0"
                               pax_headers={"comment": commit}) as tar:
                 for p in ("Cargo.toml", "Cargo.lock", "LICENSE", "THIRD_PARTY_NOTICES.md",
                           "crates/actr-hyper/src/bin/actr_oci_supervisor.rs",
+                          "crates/actr-cli/src/host.rs", "crates/actr-cli/src/host/parser.rs",
                           "crates/asp-agent/src/lib.rs"):
                     data = self.lock if p == "Cargo.lock" else b"example"
                     info = tarfile.TarInfo("actrium/" + p)
@@ -163,15 +165,30 @@ version="1.0.0"
             rs.project_source(source, "actrium", summary)
 
     def test_patched_sandbox_is_explicit_and_other_changes_fail(self):
-        names = {binary for bins in rs.BINS.values() for binary in bins} | {"libseccomp.so.2"}
+        names = {"actr", "actr-agent", "actr-launcher", "nahwa-provision", "actr-oci-supervisor",
+                 "nahwa-collector", "jit-guard", "libseccomp.so.2", "syd-oci"}
         digest = "1" * 64
         item = {"source_pins": {n: digest for n in names}, "runtime": digest,
                 "os": {key: digest for key in ("opt/actr/bin/actr-oci-supervisor",
-                       "usr/local/bin/nahwa-asp-agent", "usr/local/libexec/jit-guard",
+                       "opt/actr/agent/actr", "opt/actr/launcher/actr", "usr/local/libexec/jit-guard",
+                       "usr/local/libexec/nahwa-provision",
                        "usr/local/libexec/nahwa-collector", "opt/actr/lib/libseccomp.so.2",
                        "opt/actr/bin/syd-oci")}}
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            rs.verify_inputs(rs.canonical(item))
+        for idx, role in enumerate(("agent", "launcher"), 3):
+            item["source_pins"][f"actr-{role}"] = str(idx) * 64
+            item["os"][f"opt/actr/{role}/actr"] = str(idx) * 64
+        item["source_pins"]["nahwa-provision"] = item["os"]["usr/local/libexec/nahwa-provision"] = "6" * 64
         item["os"]["opt/actr/bin/syd-oci"] = "2" * 64
         self.assertEqual(rs.verify_inputs(rs.canonical(item))["installed"]["syd-oci"], "2" * 64)
+        for name in ("actr-manager", "actr-cli", "runtime-update"):
+            with self.subTest(name=name), patch.dict(item["source_pins"], {name: "a" * 64}):
+                with self.assertRaises(ValueError):
+                    rs.verify_inputs(rs.canonical(item))
+        with patch.dict(item["os"], {"opt/actr/manager/actr": "a" * 64}):
+            with self.assertRaisesRegex(ValueError, "unexpected installed"):
+                rs.verify_inputs(rs.canonical(item))
         item["os"]["opt/actr/lib/libseccomp.so.2"] = "2" * 64
         with self.assertRaises(ValueError):
             rs.verify_inputs(rs.canonical(item))
@@ -183,20 +200,24 @@ version="1.0.0"
         (self.root / "images/actrium-os").mkdir(parents=True)
         (self.root / "images/actrium-os/runtime.toml").write_text(
             'actrium_revision="' + "a"*40 + '"\ndstack_revision="' + "b"*40
-            + '"\ntarget="x86_64-unknown-linux-gnu"\n[sandbox]\nsyd_version="1.0.0"\n')
+            + '"\ntarget="x86_64-unknown-linux-gnu"\nos_version="1.0.0"\n'
+            '[runtime_bundle]\nversion="1.0.0"\ndelivery="embedded"\nupgrade="replace-image"\n'
+            'features=["runtime"]\ndefault_features=false\n[sandbox]\nsyd_version="1.0.0"\n')
         lock = self.lock
-        for binaries in rs.BINS.values():
-            for name in sorted(set(binaries.values())):
-                lock += f'\n[[package]]\nname="{name}"\nversion="1.0.0"\n'.encode()
+        for name in sorted({p for binaries in rs.BINS.values() for p in binaries.values()} | {"actr-cli", "nahwa-operator", "nahwa-appraiser"}):
+            lock += f'\n[[package]]\nname="{name}"\nversion="1.0.0"\n'.encode()
         (self.root / "Cargo.lock").write_bytes(lock)
         (self.root / "crates/nahwa-collector").mkdir(parents=True)
         (self.root / "crates/nahwa-collector/Cargo.lock").write_bytes(lock)
         for role, binaries in rs.BINS.items():
             rows = [self.artifacts[0]]
+            if role in ("agent", "runtime", "launcher"):
+                rows.append(dict(reason="compiler-artifact", package_id="path+file:///pkg#actr-cli@1.0.0",
+                                 target=dict(kind=["lib"], name="actr_cli"), features=["host"]))
             for name, pkg in binaries.items():
                 rows.append(dict(reason="compiler-artifact", package_id=f"path+file:///pkg#{pkg}@1.0.0",
                                  target=dict(kind=["bin"], name=name), executable="fixture",
-                                 features=["oci", "log", "launcher", "runtime", "oci-engine"]))
+                                 features=[role] if pkg == "nahwa-runtime" else [] if role == "provision" else ["oci", "log", "oci-engine"]))
             rows.append(self.artifacts[-1])
             (self.root / (role+".jsonl")).write_text("".join(json.dumps(r)+"\n" for r in rows))
         syd = archive([
@@ -214,10 +235,46 @@ version="1.0.0"
         self.assertFalse(report["redistribution_approved"])
         self.assertEqual(report["needs_notices"], [])
         self.assertEqual(len(list((output/"registry").iterdir())), 2)
-        runtime = self.root / "runtime.jsonl"
-        runtime.write_text(runtime.read_text().replace('"runtime"', '"operator"'))
-        with self.assertRaises(ValueError):
-            rs.inventory(args)
+        self.assertNotIn("manager", report["builds"])
+        config = self.root / "images/actrium-os/runtime.toml"
+        valid = config.read_text()
+        for invalid in (valid.replace("embedded", "download"), valid.replace("replace-image", "online"),
+                        valid.replace('os_version="1.0.0"', 'os_version="1.0.1"'),
+                        valid.replace('version="1.0.0"', 'version="1.0.1"', 2)):
+            config.write_text(invalid)
+            with self.assertRaises(ValueError):
+                rs.inventory(args)
+        config.write_text(valid)
+        path = self.root / "runtime.jsonl"
+        before = path.read_text()
+        for name in ("nahwa-operator", "nahwa-appraiser"):
+            row = dict(reason="compiler-artifact", package_id=f"path+file:///pkg#{name}@1.0.0",
+                       target=dict(kind=["lib"], name=name.replace("-", "_")), features=[])
+            path.write_text(json.dumps(row) + "\n" + before)
+            with self.subTest(dependency=name), self.assertRaises(ValueError):
+                rs.inventory(args)
+        path.write_text(before)
+        for role in ("agent", "launcher", "runtime"):
+            path = self.root / (role + ".jsonl")
+            before = path.read_text()
+            for bad in (
+                before.replace(f'["{role}"]', '["operator"]'),
+                before.replace(f'["{role}"]', '["manager"]'),
+                before.replace(f'["{role}"]', f'["{role}", "runtime-update"]'),
+                before.replace(f'["{role}"]', f'["{role}", "default"]'),
+                before.replace(f'["{role}"]', f'["{role}", "other"]'),
+                before.replace('["host"]', '["host", "developer-tools"]'),
+            ):
+                path.write_text(bad)
+                with self.subTest(role=role), self.assertRaises(ValueError):
+                    rs.inventory(args)
+            path.write_text(before)
+        launcher = self.root / "launcher.jsonl"
+        rows = [json.loads(line) for line in launcher.read_text().splitlines()]
+        for name, excluded in (("guard", "actr"), ("launcher", "jit-guard")):
+            messages = [row for row in rows if row.get("target", {}).get("name") != excluded]
+            (self.root / f"{name}.jsonl").write_text("".join(json.dumps(r)+"\n" for r in messages))
+        self.assertIn("guard", rs.inventory(args)["builds"])
 
     def test_atomic_staging_and_no_overwrite(self):
         approval = self.root / "approval.toml"

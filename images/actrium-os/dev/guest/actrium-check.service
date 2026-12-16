@@ -1,8 +1,8 @@
 [Unit]
 Description=Check Actrium OS boot and runtime prerequisites
-After=systemd-modules-load.service systemd-udev-trigger.service sys-kernel-config.mount
+After=systemd-tmpfiles-setup.service systemd-modules-load.service systemd-udev-trigger.service sys-kernel-config.mount
 Wants=sys-kernel-config.mount
-Before=asp-agent.service
+Before=actrium-provision.service actr-asp-agent.service actr-confidential-broker.service
 
 [Service]
 Type=oneshot

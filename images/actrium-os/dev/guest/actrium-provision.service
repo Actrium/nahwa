@@ -1,0 +1,19 @@
+[Unit]
+Description=Verify optional signed Actrium provisioning media
+Requires=actrium-check.service
+After=actrium-check.service actrium-h20.service systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=5min
+User=root
+Group=root
+UMask=0077
+LimitCORE=0
+ExecStart=/usr/local/libexec/nahwa-provision boot
+RemainAfterExit=yes
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

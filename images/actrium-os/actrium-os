@@ -152,12 +152,30 @@ def run(*command):
     subprocess.run(command, check=True, stdin=subprocess.DEVNULL)
 
 
+def view(qa, state):
+    """Expose only reviewed inputs and one writable directory in this private mount namespace."""
+    require(os.stat("/proc/self/ns/mnt").st_ino != os.stat("/proc/1/ns/mnt").st_ino,
+            "private mount namespace required")
+    top = Path("/mnt")
+    require(top.is_dir() and not top.is_symlink(), "missing sandbox view")
+    run("mount", "-t", "tmpfs", "-o", "mode=0755,nosuid,nodev,noexec", "tmpfs", top)
+    for name, source in (("sdk", qa / "sdk"), ("inputs", qa / "inputs"),
+                         ("tools", qa / "tools"), ("state", state)):
+        target = top / name
+        target.mkdir()
+        run("mount", "--rbind", source.resolve(strict=True), target)
+    return top, top / "state"
+
+
 def sandbox(qa, state, uid, gid):
     # Mount only the selected payloads, guest firmware and emulator dependencies.
     # Drop the host identity before invoking either firmware tooling or QEMU.
     require(uid > 0 and gid > 0, "unprivileged QEMU account required")
     return [
-        "bwrap", "--die-with-parent", "--new-session", "--clearenv",
+        # Ubuntu confines setuid inside Bubblewrap. Enter as the final user.
+        "/usr/bin/setpriv", f"--reuid={uid}", f"--regid={gid}",
+        "--clear-groups", "--no-new-privs",
+        "bwrap", "--unshare-user", "--die-with-parent", "--new-session", "--clearenv",
         "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-pid",
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
         "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
@@ -172,15 +190,13 @@ def sandbox(qa, state, uid, gid):
         "--setenv", "PYTHONPATH", "/tools/usr/lib/python3/dist-packages",
         "--setenv", "LD_LIBRARY_PATH", "/tools/usr/lib/x86_64-linux-gnu",
         "--setenv", "QEMU_MODULE_DIR", "/tools/usr/lib/x86_64-linux-gnu/qemu",
-        "--cap-drop", "ALL", "--cap-add", "CAP_SETUID", "--cap-add", "CAP_SETGID",
-        "--", "/usr/bin/setpriv", f"--reuid={uid}", f"--regid={gid}",
-        "--clear-groups", "--no-new-privs",
+        "--cap-drop", "ALL", "--",
         # Enter the 0700 work directory only after dropping credentials.
         "/bin/sh", "-ec", 'cd /state && exec "$@"', "qa",
     ]
 
 
-def boot(host, release, raw):
+def boot(host, release, raw, signing_dir=None):
     """Enroll the UKI anchor in disposable variables and isolate each boot."""
     qa = host["work"] / "qemu"
     qa.mkdir(mode=0o700)
@@ -192,7 +208,7 @@ def boot(host, release, raw):
         state = qa / name
         state.mkdir(mode=0o700)
         os.chown(state, uid, gid)
-        return sandbox(qa, state, uid, gid)
+        return sandbox(*view(qa, state), uid, gid)
 
     qa.joinpath("tools").symlink_to(tools, target_is_directory=True)
     # Only the boot harness, its imports and public release files may enter.
@@ -201,7 +217,7 @@ def boot(host, release, raw):
         folder = qa / path
         folder.mkdir()
         folder.chmod(0o755)
-    for name in ("boot.py", "prerelease.py", "stage.py", "build.py"):
+    for name in ("boot.py", "prerelease.py", "stage.py", "build.py", "provision_probe.py"):
         target = qa / "sdk/dev" / name
         shutil.copyfile(DEV / name, target)
         target.chmod(0o444)
@@ -237,6 +253,12 @@ def boot(host, release, raw):
             "unexpected firmware variable store")
     shutil.copyfile(variables, payload / "enrolled.fd")
     (payload / "enrolled.fd").chmod(0o444)
+    # Only the builder holds the offline key. Plain re-verification uses
+    # the original 12 tests and cannot issue fresh provisioning statements.
+    if signing_dir is not None:
+        run(PYTHON, "-B", DEV / "provision_probe.py", "fixtures",
+            "--readback", host["work"] / "readback", "--release", release,
+            "--key", signing_dir / "dev.pem", "--output", payload / "provision")
     for case in (*SECURE, *DIRECT):
         options = ["--secure-vars", "/inputs/enrolled.fd"] if case in SECURE else []
         if case == "nvme":
@@ -244,6 +266,12 @@ def boot(host, release, raw):
         run(*isolated(case), PYTHON, "-B", "/sdk/dev/boot.py", "--prerelease",
             "--case", case, "--release", "/inputs", "--ovmf", ovmf,
             "--data-dir", "/tools/usr/share/qemu", "--work", "/state/run", *options)
+
+    if signing_dir is not None:
+        for case in ("resume", "missing", "no-volume", "unformatted", "low-space", "bad-signature", "expired", "replaced", "occupied",
+                     "wrong-authority", "wrong-root"):
+            run(*isolated("provision-" + case), PYTHON, "-B", "/sdk/dev/provision_probe.py",
+                "probe", "--case", case)
 
 
 def qualify(config, release, pin):
@@ -258,7 +286,8 @@ def qualify(config, release, pin):
     readback(release, host["key"], host["cert"], work, qcow_only=compact,
              expected_release=pin, prerelease=True,
              needles=preview.markers(host.get("exclude_markers")))
-    boot(host, release, work / preview.IMAGE if compact else raw)
+    boot(host, release, work / preview.IMAGE if compact else raw,
+         config.get("build", {}).get("keys"))
     if "build" in config:
         run(PYTHON, "-B", DEV / "export.py", *options, "--output", config["build"]["output"])
     print(f"Qualified signed prerelease {pin} in isolated QEMU. Native acceptance remains open.")

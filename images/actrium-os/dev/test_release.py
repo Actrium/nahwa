@@ -18,7 +18,8 @@ from stage import (
     EPOCH,
     KERNEL,
     OS_RELEASE,
-    check_runtime,
+    RUNTIME_ABI,
+    role_probe,
     digest,
     document,
     normalize_account_dates,
@@ -61,32 +62,48 @@ class ReadbackTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def test_slim_runtime_must_implement_the_full_managed_relay_interface(self):
-        flags = {"--directory", "--ipc", "--guest-uid", "--deployment"}
-        entry = "/opt/actr/runtime/bin/actr"
-        for missing in (None, *sorted(flags)):
-            relay = " ".join(sorted(flags - {missing}))
-            answers = ["--root --config", "--root --service", "--root --deployment", relay]
-            with (
-                self.subTest(missing=missing),
-                patch("stage.output", side_effect=answers) as probe,
-                patch("stage.run") as version,
-            ):
-                if missing:
-                    with self.assertRaisesRegex(ValueError, "managed relay"):
-                        check_runtime(self.root, self.root / "runtime")
-                    version.assert_not_called()
-                else:
-                    check_runtime(self.root, self.root / "runtime")
-                    version.assert_called_once()
-                    self.assertEqual(version.call_args.args[-2:], (entry, "version"))
-                self.assertEqual(
-                    probe.call_args.args[-4:], (entry, "oci", "managed-relay", "--help")
+    def test_checked_profile_rejects_cross_role_commands_and_incomplete_flags(self):
+        probe = role_probe()
+        programs = {
+            "runtime": {"oci managed-relay": ["--directory", "--ipc", "--guest-uid", "--deployment"]},
+            "launcher": {"confidential broker": ["--root", "--service"],
+                         "confidential workload": ["--root", "--deployment"]},
+            "agent": {"asp-agent run": ["--root", "--config"]},
+        }
+        for role, commands in programs.items():
+            path = self.root / role
+            wrapper = probe.replace(f"/opt/actr/{role}/bin/actr" if role == "runtime"
+                                    else f"/opt/actr/{role}/actr", str(path))
+
+            expected = f"actr {preview.OS_VERSION} (service runtime)"
+            if role == "runtime":
+                expected = (f"actr {preview.RUNTIME_VERSION} (service runtime) "
+                            f"hyper {RUNTIME_ABI['hyper_version']} revision {RUNTIME_ABI['actrium_revision']}")
+
+            def accepted(extra="", missing="", denied=2, version=expected):
+                entries = "".join(
+                    f'"{cmd} --help") echo "{" ".join(f for f in args if f != missing)}";;\n'
+                    for cmd, args in commands.items() if cmd != missing
                 )
-                for call in probe.call_args_list:
-                    self.assertIn("--unshare-all", call.args)
-                    self.assertIn("--cap-drop", call.args)
-                    self.assertIn("65534", call.args)
+                path.write_text("#!/bin/sh\ncase \"$*\" in\n"
+                                f'version|--version) echo "{version}";;\n' + entries + extra
+                                + f"*) exit {denied};;\nesac\n")
+                path.chmod(0o700)
+                return subprocess.run(["/bin/sh", "-s", role],
+                                      text=True, input=wrapper, capture_output=True).returncode == 0
+
+            with self.subTest(role=role):
+                self.assertTrue(accepted())
+                self.assertFalse(accepted(version=expected[:-1] + "x"))
+                for command in commands:
+                    self.assertFalse(accepted(missing=command))
+                for flags in commands.values():
+                    for flag in flags:
+                        self.assertFalse(accepted(missing=flag))
+                blocked = ("confidential evidence", "confidential runtime") if role == "launcher" else ("confidential",)
+                for wrong in ("build", *blocked, "oci" if role == "agent" else "asp-agent"):
+                    self.assertFalse(accepted(extra=f'"{wrong} --help") exit 0;;\n'))
+                self.assertFalse(accepted(denied=126))
 
     def test_cross_day_rebuild_keeps_locked_account_metadata_stable(self):
         shadow = self.root / "etc/shadow"
@@ -151,7 +168,15 @@ class ReadbackTests(unittest.TestCase):
 
     def test_boot_verdict_requires_the_expected_layer(self):
         positive = "ACTRIUM_VERITY_OK ACTRIUM_NO_TDX ACTRIUM_OS_READY dev admission=none multi-user.target"
+        self.assertFalse(check(positive, "nvme", False))
+        positive += "\nACTRIUM_PROVISIONED state=unenrolled network=off\n"
         self.assertTrue(check(positive, "nvme", False))
+        self.assertTrue(check(positive, "virtio", False))
+        for bad in ("network=on", "network=offline", "network=off extra"):
+            with self.assertRaisesRegex(ValueError, "unexpected guest provisioning"):
+                check(positive.replace("network=off", bad), "nvme", False)
+        with self.assertRaisesRegex(ValueError, "accepted"):
+            check("ACTRIUM_PROVISIONED state=unenrolled network=off\n", "bad-root", False)
         with self.assertRaisesRegex(ValueError, "Secure Boot"):
             check(positive, "nvme", True)
         for case in (
@@ -219,7 +244,7 @@ class SignedFileSetTests(unittest.TestCase):
         (self.out / "boot/os-release").write_text(OS_RELEASE)
         document(
             self.out / "inputs.json",
-            {"mkosi": BUILD, "kernel": KERNEL, "driver": DRIVER},
+            {"mkosi": BUILD, "kernel": KERNEL, "driver": DRIVER, **RUNTIME_ABI},
         )
         parts = []
         start = MIB
@@ -233,6 +258,7 @@ class SignedFileSetTests(unittest.TestCase):
             "format": "nahwa.uefi.dev/2",
             "os_version": preview.OS_VERSION,
             "runtime_version": preview.RUNTIME_VERSION,
+            **RUNTIME_ABI,
             "base": BASE.copy(),
             "platform": "tdx",
             "profile": "oci_h20",
@@ -313,8 +339,16 @@ class SignedFileSetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pairing"):
             self.verify()
 
-    def test_os_and_runtime_versions_are_independently_pinned(self):
-        for name in ("os_version", "runtime_version"):
+    def test_signed_detached_runtime_cannot_replace_the_boot_manifest(self):
+        self.manifest["format"] = "nahwa.runtime/2"
+        self.issue()
+        with self.assertRaisesRegex(ValueError, "pairing"):
+            self.verify()
+
+    def test_os_and_embedded_runtime_require_the_same_release(self):
+        self.assertEqual(preview.OS_VERSION, "0.1.0-alpha.2")
+        self.assertEqual(preview.RUNTIME_VERSION, preview.OS_VERSION)
+        for name in ("os_version", "runtime_version", *RUNTIME_ABI):
             original = self.release[name]
             self.release[name] = "9.9.9"
             self.issue()

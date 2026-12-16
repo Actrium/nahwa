@@ -14,35 +14,99 @@ unreviewed patches and machine configuration. Keep build messages under
 a private directory outside Git. They may contain personal paths and
 diagnostics. Supply absolute paths to real directories without symlinks.
 
-Capture the [Cargo artifact stream](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages)
-for each release build. The jobs below illustrate the target selection.
-Preserve the actual build flags, feature unification, tooling and profile.
-If agent and Runtime are built together, use the joint message record for
-both files. A separately built guard can have its own `guard.jsonl`.
+Capture a [Cargo artifact stream](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages)
+for each invocation. Build all three `actr` profiles, the guard, Provisioner
+and Collector from one approved Nahwa checkout for **0.1.0-alpha.2**.
+The Collector has its own workspace and uses the pinned dstack sources.
+The OCI Supervisor comes from the public SDK commit in
+[runtime.toml](runtime.toml). The embedded Hyper Runtime, Agent and
+Launcher share the same executable name. Install each before the next
+invocation. Combining profiles or enabling developer features fails review.
+
+Use an unprivileged account on Ubuntu 24.04 x86-64 with a pinned Rust
+toolchain, GCC, G++, pkg-config, protoc and matching development headers.
+Use native builds without a default Cargo target override. Apply reviewed
+path remapping to both Rust and native compilation. Retain the complete
+toolchain and linker configuration privately.
+
+| Variable | Input |
+| --- | --- |
+| `NAHWA`, `ACTRIUM`, `DSTACK_SOURCE` | Reviewed source directories. The last must be a Git repository containing the pinned dstack commit. |
+| `SYD` | Unpacked source for the pinned Syd crate with its Cargo lock. |
+| `SYD_NATIVE` | Approved prefix with `include/`, `lib/pkgconfig/libseccomp.pc`, the linker name and matching shared library under `lib/`. |
+| `CARGO_TARGET_DIR` | Absolute path to a private target cache for this architecture and toolchain. Serialize jobs that write the same executable. |
+| `RECORDS`, `TOOLS` | Two new directories outside all source trees. Keep compiler records separate from executable inputs. |
+
+Verify the [native library inputs](#independently-approved-supplements)
+and the offline dependency caches first.
 
 ```bash
 set -euo pipefail
 umask 077
-mkdir -m 0700 "$RECORDS"
+export LC_ALL=C CC=gcc CXX=g++
+export CARGO_TARGET_DIR
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc
+test -n "$CARGO_TARGET_DIR"
+test "$(uname -s)" = Linux
+test "$(gcc -dumpmachine)" = x86_64-linux-gnu
+rustc -Vv | grep -Fx 'host: x86_64-unknown-linux-gnu'
+gcc -dumpfullversion
+getconf GNU_LIBC_VERSION
+mkdir -m 0700 "$RECORDS" "$TOOLS"
+cd "$NAHWA"
+scripts/link-actrium.sh "$ACTRIUM"
+python3 -B crates/nahwa-collector/prepare.py --source "$DSTACK_SOURCE"
+
 cd "$ACTRIUM"
 cargo build --frozen --release --message-format=json -p actr-hyper \
   --no-default-features --features oci-engine --bin actr-oci-supervisor \
   >"$RECORDS/supervisor.jsonl"
+install -m 0755 "$CARGO_TARGET_DIR/release/actr-oci-supervisor" "$TOOLS/"
 
 cd "$NAHWA"
-scripts/link-actrium.sh "$ACTRIUM"
-python3 -B crates/nahwa-collector/prepare.py --source "$DSTACK"
 cargo build --frozen --release --message-format=json \
-  --manifest-path crates/nahwa-collector/Cargo.toml >"$RECORDS/collector.jsonl"
-cargo build --frozen --release --message-format=json -p nahwa-asp-agent \
-  --bins >"$RECORDS/agent.jsonl"
-cargo build --frozen --release --message-format=json -p nahwa-runtime \
-  --bin actr --no-default-features --features runtime >"$RECORDS/runtime.jsonl"
+  --manifest-path crates/nahwa-collector/Cargo.toml --bin nahwa-collector \
+  >"$RECORDS/collector.jsonl"
+install -m 0750 "$CARGO_TARGET_DIR/release/nahwa-collector" "$TOOLS/"
+cargo build --frozen --release --message-format=json \
+  -p nahwa-provision --bin nahwa-provision >"$RECORDS/provision.jsonl"
+install -m 0700 "$CARGO_TARGET_DIR/release/nahwa-provision" "$TOOLS/"
+"$TOOLS/nahwa-provision" version
 
-cd "$SYD"
-cargo build --frozen --release --message-format=json --no-default-features \
-  --features oci,log --bin syd-oci >"$RECORDS/syd.jsonl"
+for role in runtime agent launcher; do
+  cargo build --frozen --release --message-format=json -p nahwa-runtime \
+    --bin actr --no-default-features --features "$role" >"$RECORDS/$role.jsonl"
+  case "$role" in
+    runtime)  path=actr           mode=0755 ;;
+    agent)    path=actr-agent     mode=0750 ;;
+    launcher) path=actr-launcher  mode=0700 ;;
+  esac
+  install -m "$mode" "$CARGO_TARGET_DIR/release/actr" "$TOOLS/$path"
+  "$TOOLS/$path" version
+done
+cargo build --frozen --release --message-format=json -p nahwa-runtime \
+  --bin jit-guard --no-default-features --features launcher >"$RECORDS/guard.jsonl"
+install -m 0755 "$CARGO_TARGET_DIR/release/jit-guard" "$TOOLS/"
+
+(
+  cd "$SYD"
+  export PKG_CONFIG_PATH="$SYD_NATIVE/lib/pkgconfig"
+  export LIBRARY_PATH="$SYD_NATIVE/lib" C_INCLUDE_PATH="$SYD_NATIVE/include"
+  pkg-config --atleast-version=2.6.0 libseccomp
+  test "$(pkg-config --variable=libdir libseccomp)" = "$SYD_NATIVE/lib"
+  cargo build --frozen --release --message-format=json --no-default-features \
+    --features oci,log --bin syd-oci >"$RECORDS/syd.jsonl"
+  install -m 0755 "$CARGO_TARGET_DIR/release/syd-oci" "$TOOLS/"
+  install -m 0644 "$SYD_NATIVE/lib/libseccomp.so.2" "$TOOLS/libseccomp.so.2"
+)
 ```
+
+A separate `guard.jsonl` records the guard in this recipe. Alternatively,
+add `--bin jit-guard` to the launcher invocation only, retain both installed
+outputs and omit the separate guard record. Keep the Provisioner in its
+own `provision.jsonl` job. The workstation CLI and appraisal library stay
+outside the image. Follow the [ABI checks](dev/README.md#prepared-components)
+before approving the nine pins.
 
 Build from the unmodified [Syd source package](https://docs.rs/crate/syd/3.60.0)
 and its embedded lock. Verify its digest against a trusted crates.io index.
@@ -87,7 +151,7 @@ Place the following materials in a private flat directory `MATERIALS`.
   `actrium/` and `dstack/` prefixes. Preserve the appropriate root license
   files, notices, workspaces, dependencies and builder inputs. Include the
   Actrium top-level Cargo files, `THIRD_PARTY_NOTICES.md`, `crates`, `contracts`,
-  `tools` and any other required inputs. Include dstack's
+  `tools`, the public `actr-cli` host parser and any other required inputs. Include dstack's
   [root license](https://github.com/Dstack-TEE/dstack/blob/5c93a28b3ee73f0da5c74686d4d80425afcf78bf/LICENSE)
   and its `dstack` workspace. Review differing workspace and file-level
   notices. Check coverage against approved Git trees. The tool checks

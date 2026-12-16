@@ -2,7 +2,7 @@
 
 For routine operation use the [single build and verification entry point](PRERELEASE.md).
 The instructions here prepare trusted inputs for Actrium OS
-`0.1.0-rc.1` and describe the checks that still need hardware.
+`0.1.0-alpha.2` and describe the checks that still need hardware.
 Never attach a development disk, shell
 key, test fixture or enrollment token to a release.
 
@@ -14,15 +14,19 @@ dm-verity filesystems. It checks the detached Actrium Runtime signature
 and its expected manifest digest before switching to systemd.
 `ACTRIUM_VERITY_OK` identifies this transition. A second marker,
 `ACTRIUM_OS_READY prerelease admission=none`, indicates the image's
-local checks completed. Neither marker establishes workload admission.
+local checks completed. The root-only `nahwa-provision boot` service
+then examines read-only configuration media. With no media, expect
+`ACTRIUM_PROVISIONED state=unenrolled network=off`. See the
+[configuration disk procedure](../PROVISIONING.md) before first use.
+None of the local markers establishes workload admission.
 
 ## Build on a Linux worker
 
-Use a dedicated Ubuntu 24.04 x86-64 worker with Python 3.11 or later,
+Use a dedicated Ubuntu 24.04 x86-64 worker with Python 3.12 or later,
 APT, the Ubuntu archive keyring, systemd, user and mount namespaces,
 Bubblewrap, binutils, patchelf, kmod, zstd, squashfs-tools, cryptsetup,
-cpio, GPT and FAT inspection tools, util-linux, OpenSSL 3 and
-sbsigntool. The pinned tools tree supplies matching kernel assets,
+cpio, GPT and FAT inspection tools, `sgdisk`, `mkfs.ext4`, util-linux
+(including `setpriv`), OpenSSL 3 and sbsigntool. The pinned tools tree supplies matching kernel assets,
 systemd-repart, filesystem formatters, ukify and its signing tools.
 The isolated QEMU suite uses QEMU x86-64, qemu-img, virt-fw-vars and a
 matching pair of 4 MiB OVMF firmware and variable templates.
@@ -46,7 +50,7 @@ umask 077
 export PATH="$MKOSI_SOURCE/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
 dev="$NAHWA/images/actrium-os/dev"
 python3 -B "$dev/../check-mkosi.py"
-bash "$dev/seed.sh" "$SEED" "$SNAPSHOT_SANDBOX"
+bash "$dev/seed.sh" "$SEED" ${SNAPSHOT_SANDBOX:+"$SNAPSHOT_SANDBOX"}
 bash "$dev/build-modules.sh" "$SEED/config/mkosi.tools" \
   "$OPEN_MODULE_SOURCE" "$MODULES"
 ```
@@ -69,41 +73,71 @@ are satisfied and redistribution has explicit authorization.
 
 ### Prepared components
 
-Select a reviewed public Actrium revision that contains the external
-OCI host interfaces consumed by this Nahwa checkout. Check the Rust
-workspace locks, authenticated collector source and Runtime features.
-On an offline Linux builder with the reviewed dependency caches in
-place, build and check the following Rust targets.
+Use the [complete Linux build and Cargo capture commands](../RUST-SOURCES.md#capture-the-actual-build)
+to populate a fresh `TOOLS` directory from one reviewed Nahwa revision.
+The embedded Hyper Runtime, Agent, Launcher and Provisioner in this release
+are all `0.1.0-alpha.2`. Pin the Actrium SDK and dstack revisions in
+[runtime.toml](../runtime.toml). Rebuild and requalify the entire OS to
+upgrade any component.
+
+| Pinned basename | Source and role | Location after assembly |
+| --- | --- | --- |
+| `actr` | `nahwa-runtime`, feature `runtime` | `/opt/actr/runtime/bin/actr` on the separately signed Runtime filesystem |
+| `actr-agent` | `nahwa-runtime`, feature `agent` | `/opt/actr/agent/actr` |
+| `actr-launcher` | `nahwa-runtime`, feature `launcher` | `/opt/actr/launcher/actr` |
+| `nahwa-provision` | `nahwa-provision`, guest first boot | `/usr/local/libexec/nahwa-provision` |
+| `actr-oci-supervisor` | Public `actr-hyper`, feature `oci-engine` | `/opt/actr/bin/actr-oci-supervisor` |
+| `jit-guard` | `nahwa-runtime`, feature `launcher`, separate guard target | `/usr/local/libexec/jit-guard` |
+| `nahwa-collector` | Collector workspace using unmodified dstack sources | `/usr/local/libexec/nahwa-collector` |
+| `syd-oci` | Syd with `oci,log`, default features disabled | `/opt/actr/bin/syd-oci` |
+| `libseccomp.so.2` | Approved private Syd library | `/opt/actr/lib/libseccomp.so.2` |
+
+Use Ubuntu's native GCC linker and matching Noble headers. Check Linux
+x86-64 and glibc symbol requirements against the approved seed before
+assembling. Run this preflight with the same `SEED` and `TOOLS` as the
+build. Preserve its output privately.
 
 ```bash
 set -euo pipefail
-cd "$ACTRIUM"
-cargo build --frozen --release --no-default-features \
-  -p actr-hyper --bin actr-oci-supervisor --features oci-engine
-cd "$NAHWA"
-scripts/link-actrium.sh "$ACTRIUM"
-python3 -B crates/nahwa-collector/prepare.py --source "$DSTACK_SOURCE"
-cargo build --frozen --release --manifest-path crates/nahwa-collector/Cargo.toml
-cargo build --frozen --release -p nahwa-asp-agent
-cargo build --frozen --release -p nahwa-runtime --bin actr \
-  --no-default-features --features runtime
-runtime="${CARGO_TARGET_DIR:-target}/release/actr"
-"$runtime" version
-"$runtime" oci managed-relay --help
+export LC_ALL=C
+python3 -B - "$SEED" "$TOOLS" <<'PY'
+import hashlib, json, re, subprocess, sys
+from pathlib import Path
+seed, tools = map(Path, sys.argv[1:])
+manifest = json.loads((seed / "out/actrium-os-oci-h20-seed.manifest").read_text())
+libc, = [p["version"] for p in manifest["packages"]
+         if p["name"] == "libc6" and p["architecture"] == "amd64"]
+limit = tuple(map(int, re.match(r"(\d+)\.(\d+)", libc).groups()))
+pins = {}
+for name in ("actr", "actr-agent", "actr-launcher", "nahwa-provision",
+             "actr-oci-supervisor", "jit-guard", "nahwa-collector", "syd-oci",
+             "libseccomp.so.2"):
+    path = tools / name
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit("Missing regular input")
+    info = subprocess.check_output(["readelf", "-WhV", path], text=True)
+    versions = [tuple(map(int, v.split("."))) for v in re.findall(r"GLIBC_([0-9.]+)", info)]
+    if ("X86-64" not in info or "ELF64" not in info or "GLIBC_PRIVATE" in info
+            or any(v > limit for v in versions)):
+        raise SystemExit("Incompatible target input")
+    with path.open("rb") as stream:
+        pins[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+print(json.dumps(pins, sort_keys=True, indent=2))
+PY
 ```
 
-The staging tools directory contains **seven pinned components** plus the
-separate attestation and CDI tools listed below. The pins file maps
-these seven basenames to lowercase SHA-256 values.
-Verify digests against independent build records. Use the default launcher
-feature of the private ASP agent. The image uses one slim Runtime binary
-for the version and managed relay commands. Keep the full development
-CLI and operator features out of the image.
+Compare this proposed JSON mapping with independent provenance and
+artifact records. Supply the nine approved lowercase SHA-256 values
+as `pins`. Inspect the ELF interpreter, `NEEDED`, RPATH, GLIBCXX and
+GCC symbol versions. Symbol floors alone cannot establish compatibility.
+[stage.py](stage.py) resolves libraries with the target loader and runs
+the role probes in an isolated namespace without capabilities. Each
+role must accept its version and intended help commands, then reject
+unregistered commands with the expected usage error. Guest startup
+repeats the probes using the assigned identities.
 
-```text
-actr  actr-oci-supervisor  nahwa-asp-agent  nahwa-collector
-jit-guard  syd-oci  libseccomp.so.2
-```
+Add these separately reviewed accelerator and CDI files to `TOOLS`.
+Preserve their relative paths.
 
 ```text
 nvat/usr/bin/nvattest
@@ -139,21 +173,39 @@ alone has no effect on Loran policy.
 
 ## Disposable boots
 
-The one-command path runs QEMU under a dedicated unprivileged identity.
-Every boot uses `-nic none`. The harness has no port forwarding, operator
-login or option to attach an arbitrary disk. The duplicate-label case
-creates its own temporary image. All other cases use only the OS and
-firmware drives. The harness reads the serial console and shuts down
-successful boots through a private QMP socket. Temporary firmware
-variables contain the independently pinned certificate and stay outside
-the delivery.
+The one-command path drops the host identity with `setpriv` and runs
+QEMU TCG in an isolated namespace with no capabilities, supplementary
+groups or network access. Each boot uses `-nic none`, private firmware
+variables and a disposable OS snapshot. The harness reads serial output
+and uses a private QMP socket for ACPI shutdown. It has no login,
+forwarded port or option for a host data disk.
 
-The secure boot cases cover NVMe and VirtIO. The rejection suite corrupts
-the UKI, root data, Runtime data and hash tree, hides a partition and
-duplicates a root label. Direct-kernel cases separately exercise a bad
-digest, offset, duplicate parameters and a broken Runtime signature.
-The harness checks where the failure occurs. A generic timeout or
-unrelated emulator error cannot satisfy the gate.
+| Path | Cases | Required result |
+| --- | --- | --- |
+| Build and verify | Two Secure Boot starts on NVMe and VirtIO | Confirm firmware enforcement, verity, local readiness and an unenrolled, offline boot. |
+| Build and verify | Six Secure Boot rejection cases | Reject a damaged UKI, root, Runtime or Runtime hash tree, a missing Runtime partition and a duplicate root label. |
+| Build and verify | Four direct-kernel cases | Reject an incorrect digest, offset, repeated parameter or invalid Runtime signature at the expected layer. |
+| Build only | One restart scenario spanning two Secure Boot starts | `prepared` on a new synthetic volume, then `resumed` on the same data and configuration disks. |
+| Build only | Four authorization failures | Reject a changed signature, expired grant, wrong signing authority or wrong OS root. Require `denied` and networking off. |
+| Build only | Six storage cases | A missing disk, a null volume authorization, an unformatted disk, insufficient space, a changed volume identity and unrelated existing data must all yield `prepared-storage-offline`. |
+
+Both paths run **12 baseline boots**. A new build adds **12 Secure Boot
+starts across 11 scenarios** in [the provisioning suite](provision_probe.py).
+For attached disks that
+must remain untouched, check zero QMP writes and discards, unchanged
+disk bytes and unchanged metadata. The fixture helper
+uses the authenticated disk readback and signed inputs to derive 11 service
+tool digests. On the builder it signs synthetic, offline `prepare` media
+with an ephemeral delegated operator, generates a temporary CA and creates
+single-partition ext4 test disks in ordinary sparse files. No private key
+enters the sandbox. The probe sees read-only configuration media and,
+when a data disk is required, a disposable writable copy of the selected
+test volume. A verification
+run needs no signing authority and skips the build-only cases.
+
+Timeouts, missing markers and unrelated emulator failures cannot pass the
+gate. These cases establish neither ASP registration nor hardware trust.
+Keep logs, temporary media and all generated data private.
 
 ## Live userland test
 
@@ -191,19 +243,23 @@ library and issues the sole live decision.
 1. Provision a new UEFI canary with the approved firmware, disk and
    public keys. Keep existing guests and data disks untouched.
 2. Confirm Secure Boot, exact boot parameters, kernel, both integrity
-   mappings and service checks on the console. The image has no
-   management login. If an independent provisioning mechanism is
-   available, it can run the [read-only local diagnostic](check-native.sh)
+   mappings and service checks through captured boot output. The image
+   has no interactive console or SSH login. An independently authorized
+   diagnostic mechanism can run the [read-only local check](check-native.sh)
    inside the idle canary with four trusted arguments in order. Supply
    the signed OS root hash, signed Runtime root hash, expected device
    name and expected driver version. The script changes no service
    state and grants no access.
-3. Establish trusted networking and time through a separately reviewed
-   provisioning channel. Approve new CPU boot measurements. Re-enroll
-   with fresh device and application identities.
+3. Follow the [signed media procedure](../PROVISIONING.md). Use separate
+   authorizations for offline preparation and online enrollment, plus an
+   independently trusted clock. Confirm registration with unavailable
+   storage reports zero capacity and cannot schedule work. Use fresh
+   credentials and a user-authorized volume for workload qualification.
+   Check the pool identity and approve the new CPU boot measurements.
 4. Verify fresh CPU evidence, event-log replay and GPU evidence on the
    new host. Require the matching driver, protected device mode and
    exclusive lease. Record hardware observations and warnings exactly.
-5. Repeat the full signed workload and Front lifecycle, including
-   cancellation, renewal, revocation and cleanup. Follow the
+5. Repeat the full signed workload and Front lifecycle. Check an ACTR
+   Package cache miss, a verified cache hit and rejection of tampered
+   bytes. Exercise cancellation, renewal, revocation and cleanup. Follow the
    [qualification gates](../BUILD.md#5-implementation-milestones-and-stop-conditions).

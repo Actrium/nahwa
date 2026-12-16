@@ -4,19 +4,19 @@ Use the [migration plan](rust-migration.md) for ownership and the full qualifica
 
 ## Build prerequisites
 
-Use Rust 1.95 or newer, Cargo, protoc and separate Actrium and Nahwa source trees. Use a separate clean checkout of the public commit pinned in [runtime.toml](../images/actrium-os/runtime.toml). The protected-runtime interfaces are available in [the upstream pull request](https://github.com/Actrium/actrium/pull/788). The selector checks the exact Git commit, tracked changes and untracked source before creating the ignored link. It never changes the selected checkout. Ordinary Actrium builds resolve no Nahwa dependency. Review ignored build inputs independently.
+Use Rust 1.95 or newer, Cargo, Python 3.12 or newer, protoc and separate Actrium and Nahwa source trees. Follow the [Linux build recipe](../images/actrium-os/RUST-SOURCES.md#capture-the-actual-build) for image inputs. Use a separate clean checkout of the public commit pinned in [runtime.toml](../images/actrium-os/runtime.toml). The protected-runtime interfaces are available in [the upstream pull request](https://github.com/Actrium/actrium/pull/788). The selector checks the exact Git commit, tracked changes and untracked source before creating the ignored link. It never changes the selected checkout. Ordinary Actrium builds resolve no Nahwa dependency. Review ignored build inputs independently.
 
 ```sh
 # ACTRIUM names a new, empty destination outside the Nahwa checkout.
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 8b8cacc53b557261eb8bc0e3cc5b95154515f1aa
-git -C "$ACTRIUM" checkout --detach 8b8cacc53b557261eb8bc0e3cc5b95154515f1aa
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git ef4bce94d765b721f367d06cad1ac5bacd8a1ac1
+git -C "$ACTRIUM" checkout --detach ef4bce94d765b721f367d06cad1ac5bacd8a1ac1
 scripts/link-actrium.sh "$ACTRIUM"
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-See [diagnostic input and trust configuration](evidence-cli.md), [external client enrollment](external-front.md) and [Runtime update](runtime-update.md). The optional operator build enables `actr confidential` and its `profile`, `inventory`, `approve`, `sign-deployment`, `check-spool`, `recover`, `evidence inspect`, `evidence verify` and `evidence audit` commands. The ordinary Runtime uses `actr oci managed-relay`. Keep the ASP Agent, Collector and Loran in their respective permission domains.
+See [diagnostic input and trust configuration](evidence-cli.md), [external client enrollment](external-front.md) and [whole-image upgrades](runtime-update.md). The optional operator build enables `actr confidential` and its `profile`, `inventory`, `approve`, `sign-deployment`, `check-spool`, `recover`, `evidence inspect`, `evidence verify` and `evidence audit` commands. The ordinary Runtime uses `actr oci managed-relay`. Keep the ASP Agent, Collector and Loran in their respective permission domains.
 
 Prepare the collector's independently pinned source snapshot through `crates/nahwa-collector/prepare.py`. Use the Linux environment for kernel and filesystem integration tests. Build and test Actrium OS separately through its [preflight and offline build](../images/actrium-os/dev/PRERELEASE.md).
 
@@ -38,20 +38,22 @@ The launcher compares the signed model inventory, membership, sizes and hashes. 
 
 ## M3 · Protected launch
 
-The trusted ASP launcher rechecks the signed deployment, host inventory and measured OCI configuration, then grants private GPU access under the supervisor. Qualify protected launch with independently provisioned Service and Viewer credentials. Co-located validation uses an enrolled Viewer and an authenticated Hyper route. Qualify external peer routing separately. The independent slim `actr` Runtime composes public Hyper and protocol APIs for `actr oci managed-relay`.
+The `agent` build runs `actr asp-agent run` as an unprivileged principal. The `launcher` build runs `actr confidential broker` and `actr confidential workload` as separate privileged processes. The trusted launcher rechecks the signed deployment, host inventory and measured OCI configuration, then grants private GPU access under the supervisor. Qualify protected launch with independently provisioned Service and Viewer credentials. Co-located validation uses an enrolled Viewer and an authenticated Hyper route. Qualify external peer routing separately. The embedded `actr` Runtime composes public Hyper and protocol APIs for `actr oci managed-relay`.
 
-## M4 · Local signed ZIP64 deployment
+## M4 · Signed ZIP64 delivery and deployment
 
-The launcher inherits Actrium’s 128 GiB archive and 256 GiB expanded-layer ceilings. Staging, memory and storage quotas can further restrict a deployment. Verification exercises a complete file-backed ZIP64 archive with the model and bundled runtime. The launcher stages the code and runtime and exposes the admitted model directly from verified resources through FUSE. Use the local spool for payload transfer. ASP carries the signed release and placement metadata. [Resource contract](rust-migration.md#resource-contract)
+The launcher inherits Actrium’s 128 GiB archive and 256 GiB expanded-layer ceilings. Staging, memory and storage quotas can further restrict a deployment. Verification exercises a complete file-backed ZIP64 archive with the model and bundled runtime. The launcher stages the code and runtime and exposes the admitted model directly from verified resources through FUSE. ASP carries authenticated deployment metadata. The Agent resolves an archive by digest in the local cache and may fetch a miss from the approved ACTR Package endpoint. Verify the same whole-archive digest and signature in either case. Reject an unapproved URL, mismatched trust root, changed cache entry or invalid package. [Resource contract](rust-migration.md#resource-contract)
 
 ## M5 · Appraisal and Loran
 
-The private Loran composition injects the Rust appraiser into the public optional compute Verifier. The hardware path validates original challenged evidence and matching approved references. Loran remains the sole issuer of signed admission. Use the `default-v1` acceptance matrix to check both warnings and their order when authenticated CPU status is `OutOfDate` and attachment is `Unknown`.
+The Nahwa composition of Loran injects the Rust appraiser into the public optional compute Verifier. The hardware path validates original challenged evidence and matching approved references. Loran remains the sole issuer of signed admission. Use the `default-v1` acceptance matrix to check both warnings and their order when authenticated CPU status is `OutOfDate` and attachment is `Unknown`.
 
 An operator-enabled `actr confidential evidence inspect` checks framing and expected digests. `evidence verify` runs hardware diagnostics. `evidence audit` checks signed projections and their linkage. Only live Loran can issue a grant. Qualify managed serving, renewal, revocation and cleanup against the selected Runtime. [Decision and evidence boundaries](loran-verifier.md)
 
 ## M6 · Actrium OS
 
-The Actrium OS 0.1.0-rc.1 candidate path assembles Ubuntu 24.04 offline through mkosi 26 with a signed UKI, separate OS and Runtime integrity, seven approved component pins and signed disk readback. Exercise NVMe and virtio Secure Boot and negative boot inputs using `actrium-os-0.1.0-rc.1-x86_64.qcow2` and its verification inputs. Exact release qualification, native canary enrollment and physical accelerator checks remain separate. [Build and verification procedure](../images/actrium-os/dev/PRERELEASE.md)
+The Actrium OS 0.1.0-alpha.2 candidate path assembles Ubuntu 24.04 offline through mkosi 26 with a signed UKI, separate OS and Runtime integrity, nine approved component pins and signed disk readback. Exercise NVMe and virtio Secure Boot and negative boot inputs using `actrium-os-0.1.0-alpha.2-x86_64.qcow2` and its verification inputs. The embedded Runtime has a separate signature and read-only partition. Changes require complete OS replacement. Verify the 12 baseline boots and the build-only provisioning suite separately from native canary enrollment and physical accelerator checks.
+
+The Rust `nahwa-provision` entry point verifies two signatures on the [configuration disk](../images/actrium-os/PROVISIONING.md). Storage availability is independent of registration. Without a usable authorized volume, require fresh enrollment material after a cold boot, zero advertised storage, no profiles and no broker. Enable deployments only on an authorized service volume. [Build and verification procedure](../images/actrium-os/dev/PRERELEASE.md)
 
 M7 tracks the complete managed and native end-to-end acceptance. M8 tracks removal of superseded integration paths after equivalent failure and rollback checks. [Stage gates](rust-migration.md#delivery-order-and-rollback)

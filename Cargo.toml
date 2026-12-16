@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/nahwa-operator",
+    "crates/nahwa-provision",
     "bins/nahwa-asp-agent",
     "bins/nahwa-loran",
     "bins/actr",

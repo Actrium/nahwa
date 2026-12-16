@@ -1,8 +1,10 @@
 # Build or verify an unenrolled prerelease
 
-Actrium OS and the slim Runtime are independently versioned at
-`0.1.0-rc.1`. Native qualification is still pending. **Keep the QCOW2
-and `verification.tar.gz` on the builder** until the
+Actrium OS and its embedded slim Runtime are both `0.1.0-alpha.2`.
+Upgrade by replacing the signed OS disk. The separate Runtime signature
+and dm-verity mapping remain mandatory. Native qualification is pending.
+Reviewed source may be public. Binary artifacts are for private development.
+**Keep the QCOW2 and `verification.tar.gz` on the builder** until the
 [third-party review](../../../THIRD_PARTY.md#actrium-os-image-and-verification-bundle)
 is complete and redistribution has explicit authorization.
 
@@ -21,8 +23,12 @@ No command reboots a host, acquires a device or publishes to GitHub.
 With the approved inputs below, the command checks hashes, invokes
 mkosi 26 offline, seals both filesystems, signs the Runtime manifest and
 UKI, assembles the GPT and produces a signed candidate. It then verifies
-the candidate, runs isolated QEMU boots and rejection cases and creates
-three local candidate files after independent compact readback. A failed
+the candidate, runs the [isolated QEMU matrix](README.md#disposable-boots)
+and creates three local candidate files after independent compact readback.
+The 12 baseline cases use public anchors. A new build also signs
+synthetic `prepare` media for 11 scenarios across 12 additional boots.
+They cover restart, unavailable storage and rejected authorization.
+Keep disposable drives and private keys outside the export. A failed
 step returns nonzero. Leave failed work directories private. Never
 upload files obtained from a partially completed run.
 
@@ -96,12 +102,17 @@ jobs = 4
 
 * `seed` holds the reviewed Noble package archive and its manifest
   under `out/`, plus the matching tools directory at
-  `config/mkosi.tools` and its `mkosi.tools.manifest`. Keep APT acquisition separate from offline
-  assembly.
+  `config/mkosi.tools` and its `mkosi.tools.manifest`. Keep APT
+  acquisition separate from offline assembly.
 * `tools` and `pins` follow the [component list](README.md#prepared-components).
-  The seven pins include one slim `actr` providing the managed relay.
+  Nine pins cover three mutually exclusive builds of `actr`, the Provisioner,
+  OCI Supervisor, JIT guard, Collector, Syd and the native seccomp library.
+  Only the Hyper relay enters the embedded Runtime filesystem.
   `actrium` supplies the approved system account definitions. The image
-  omits the legacy management helper and automatic deployment units.
+  includes a first-boot service and inactive unit templates. Only
+  authenticated enrollment can start the Agent. Without an approved,
+  usable data volume the guest keeps the broker stopped and reports
+  zero storage.
 * `modules` and `driver_root` supply kernel-matched modules and the
   reviewed driver tree. Pin those inputs independently. No device
   identity, CDI report or model belongs in the image.
@@ -138,7 +149,7 @@ After a successful build, `output` contains only the following files.
 
 | Asset | Purpose |
 | --- | --- |
-| `actrium-os-0.1.0-rc.1-x86_64.qcow2` | A stand-alone UEFI disk. No external backing image. |
+| `actrium-os-0.1.0-alpha.2-x86_64.qcow2` | A stand-alone UEFI disk. No external backing image. |
 | `verification.tar.gz` | The signed release and Runtime manifests, inner checksums, program inventories, package lists, public verification material, boot sections and separately verified Runtime data. |
 | `SHA256SUMS` | Transport checksums for the QCOW2 and verification archive. |
 
@@ -172,7 +183,7 @@ Start with exactly the three downloaded files in a fresh directory.
 sha256sum -c SHA256SUMS
 mkdir -m 700 verified-input
 tar --no-same-owner --no-same-permissions -xzf verification.tar.gz -C verified-input
-cp actrium-os-0.1.0-rc.1-x86_64.qcow2 verified-input/
+cp actrium-os-0.1.0-alpha.2-x86_64.qcow2 verified-input/
 ```
 
 Create a second private TOML file with `[run]` from the build example,
@@ -200,8 +211,9 @@ and add the approved `[digests]` to the verification plan. Then run
 This command needs no signing keys or build inputs. It authenticates
 the signed manifests and inventories, reconstructs the sparse RAW
 disk when omitted, verifies the GPT, UKI and both dm-verity trees,
-extracts and checks both payloads offline, and repeats
-the [isolated boot checks](README.md#disposable-boots). Reserve enough
+extracts and checks both payloads offline, and repeats the 12
+[baseline boot checks](README.md#disposable-boots). It does not issue new
+delegations or repeat the build-only provisioning boots. Reserve enough
 free space for the extracted trees, the sparse virtual disk and temporary
 QEMU data. The GPT capacity is at least 20 GiB and rounds up to a whole
 GiB when larger partition payloads require it. Check the signed
@@ -210,9 +222,11 @@ authenticity, successful boot, native attestation or authorization.
 
 ## Native handoff
 
-The guest has no operator console login, SSH key, network enrollment
-or application assignment. Match firmware trust to the actual certificate
-and perform the [native canary checks](README.md#native-cutover-gate)
-on a new machine. Fresh hardware evidence must cover that boot. Reusing
+The guest has no operator console login, SSH server, default network
+authorization or application assignment. Match firmware trust to the
+actual certificate. Follow the [signed provisioning procedure](../PROVISIONING.md)
+and [native canary checks](README.md#native-cutover-gate) on a new machine.
+External provisioning media has its own authorization lifetime and must
+remain outside release assets. Fresh hardware evidence must cover that boot. Reusing
 the extracted OS libraries under another kernel establishes only
 userland compatibility. Promotion also requires the [release gates](../BUILD.md#5-implementation-milestones-and-stop-conditions).

@@ -1,0 +1,20 @@
+[Unit]
+Description=Actrium registration without workload storage
+Requires=actrium-check.service
+After=actrium-check.service network-online.target
+
+[Service]
+Type=exec
+User=asp-agent
+Group=asp-agent
+WorkingDirectory=/run/actrium/registration/agent
+ExecStart=/opt/actr/agent/actr asp-agent run --root /run/actrium/registration --config /run/actrium/registration/agent/config.toml
+Environment=HOME=/var/lib/asp-agent
+BindPaths=/run/actrium/registration/agent/state:/var/lib/asp-agent
+ReadWritePaths=/var/lib/asp-agent
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+LimitCORE=0

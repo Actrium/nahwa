@@ -6,7 +6,7 @@ from pathlib import Path
 
 from stage import (
     COMMANDS, DRIVER, DRIVER_MOUNTS, DRIVER_NAMES, LATE, LIB, MOUNTS,
-    MOUNT_INPUTS, driver_file, driver_payloads, launcher_inputs,
+    MOUNT_INPUTS, NVAT, SPEC, driver_file, driver_payloads, launcher_inputs,
 )
 
 
@@ -22,6 +22,7 @@ class LauncherInputs(unittest.TestCase):
         (self.root / "usr/sbin/ip").symlink_to("/bin/ip")
         for rel in COMMANDS + (DRIVER_MOUNTS[0],):
             self.write(rel, b"tool", 0o755)
+        self.write(NVAT, b"library")
         for name in DRIVER_NAMES:
             payload = driver_file(name)
             self.write(f"{LIB}/{payload}", b"library")
@@ -38,6 +39,19 @@ class LauncherInputs(unittest.TestCase):
         path.chmod(mode)
         return path
 
+    def test_runtime_is_embedded_and_has_no_update_or_developer_profile(self):
+        host = SPEC["runtime_bundle"]
+        self.assertEqual(host["version"], SPEC["os_version"])
+        self.assertEqual(host["delivery"], "embedded")
+        self.assertEqual(host["upgrade"], "replace-image")
+        self.assertEqual(host["features"], ["runtime"])
+        self.assertFalse(host["default_features"])
+        commands = [row for row in SPEC["launcher"]["binaries"] if row["name"] == "actr"]
+        self.assertEqual({row["input"] for row in commands}, {"actr-agent", "actr-launcher"})
+        for row in commands:
+            self.assertEqual(row["features"], [row["input"].removeprefix("actr-")])
+            self.assertFalse(row["default_features"])
+
     def test_host_and_workload_contracts_match(self):
         self.assertEqual(
             set(DRIVER_NAMES),
@@ -50,6 +64,15 @@ class LauncherInputs(unittest.TestCase):
         self.assertEqual(len(DRIVER_MOUNTS), 8)
         self.assertIn(f"libnvidia-allocator.so.{DRIVER}", driver_payloads())
         self.assertIn("overlay", LATE.split())
+        self.assertIn("ext4", LATE.split())
+        self.assertIn("virtio_net", LATE.split())
+        for tool in ("timeout", "lsblk", "networkctl", "timedatectl", "systemd-analyze", "openssl"):
+            self.assertIn(f"usr/bin/{tool}", COMMANDS)
+        self.assertIn("usr/sbin/blkid", COMMANDS)
+        self.assertIn("usr/sbin/veritysetup", COMMANDS)
+        os.link(self.root / NVAT, self.root / "second-link")
+        with self.assertRaisesRegex(ValueError, "unsafe driver"):
+            launcher_inputs(self.root)
         self.assertIn("loop", LATE.split())
         for tool in ("systemd-run", "nsenter", "timeout", "mount", "umount", "ip", "umoci", "bwrap"):
             self.assertIn(f"usr/bin/{tool}", COMMANDS)

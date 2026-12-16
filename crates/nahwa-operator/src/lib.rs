@@ -5,8 +5,6 @@ use serde_json::json;
 
 mod evidence;
 mod release;
-#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
-mod runtime;
 #[cfg(target_os = "linux")]
 mod spool;
 
@@ -17,19 +15,6 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        ["runtime", "stage", root, bundle] => {
-            let bundle = std::path::Path::new(bundle);
-            runtime::stage(root.as_ref(), bundle, &bundle.join("bin/actr"))?
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        ["runtime", "stage", root, bundle, entry] => {
-            runtime::stage(root.as_ref(), bundle.as_ref(), entry.as_ref())?
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        ["runtime", "activate", root, manifest] => {
-            runtime::activate(root.as_ref(), manifest).await?
-        }
         #[cfg(target_os = "linux")]
         ["recover", root, lease] => {
             nahwa_launcher::recover::reconcile(root.as_ref(), lease.as_ref()).await?;
@@ -85,7 +70,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             evidence::audit(operator, directory.as_ref())?
         }
         _ => bail!(
-            "Usage: actr confidential runtime stage ROOT BUNDLE [ENTRY] | runtime activate ROOT MANIFEST_SHA256 | policy WORKLOAD | profile REFERENCE | evidence inspect CONTEXT REFERENCE PROFILE FRAME_SHA256 <frame | evidence verify CONTEXT REFERENCE PROFILE FRAME_SHA256 CONFIG <frame | evidence audit OPERATOR_PUB_HEX DEPLOYMENT_DIR <receipts.jsonl | approve DOCUMENT KEY FOLDER | sign-deployment DOCUMENT KEY RELEASE OUTPUT | recover ROOT LEASE | inventory ROOT | check-spool ROOT POLICY"
+            "Usage: actr confidential policy WORKLOAD | profile REFERENCE | evidence inspect CONTEXT REFERENCE PROFILE FRAME_SHA256 <frame | evidence verify CONTEXT REFERENCE PROFILE FRAME_SHA256 CONFIG <frame | evidence audit OPERATOR_PUB_HEX DEPLOYMENT_DIR <receipts.jsonl | approve DOCUMENT KEY FOLDER | sign-deployment DOCUMENT KEY RELEASE OUTPUT | recover ROOT LEASE | inventory ROOT | check-spool ROOT POLICY"
         ),
     };
     println!("{result}");

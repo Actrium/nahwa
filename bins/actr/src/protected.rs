@@ -181,6 +181,39 @@ impl Drop for Service {
     }
 }
 
+// Reopen the executable selected by the kernel. A correct filename or
+// version string alone cannot establish which Runtime accepted this launch.
+fn verify_running_runtime(input: &Path) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    let approved = digest(std::str::from_utf8(&front::load(
+        input,
+        "runtime.sha256",
+        64,
+    )?)?)?;
+    let mut program = fs::File::open("/proc/self/exe")?;
+    let identity = |md: &fs::Metadata| (md.dev(), md.ino(), md.len(), md.ctime(), md.ctime_nsec());
+    let before = program.metadata()?;
+    ensure!(
+        before.is_file()
+            && before.nlink() == 1
+            && before.uid() == 0
+            && before.mode() & 0o6022 == 0
+            && (64..=512 << 20).contains(&before.len()),
+        "unsafe Runtime executable"
+    );
+    let mut hash = Sha256::new();
+    ensure!(
+        std::io::copy(&mut program, &mut hash)? == before.len()
+            && <[u8; 32]>::from(hash.finalize()) == approved
+            && identity(&before) == identity(&program.metadata()?)
+            && identity(&before) == identity(&fs::metadata("/proc/self/exe")?),
+        "unexpected running Runtime"
+    );
+    Ok(())
+}
+
 pub(super) async fn managed_service(
     dir: &Path,
     ipc: &Path,
@@ -216,6 +249,7 @@ pub(super) async fn managed_service(
             "untrusted deployment path"
         );
     }
+    verify_running_runtime(input)?;
     let verifier = VerifyingKey::from_bytes(&digest(std::str::from_utf8(&front::load(
         input,
         "verifier.pub",

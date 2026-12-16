@@ -14,6 +14,10 @@ import prerelease as preview
 
 HERE = Path(__file__).resolve().parent
 SPEC = tomllib.loads((HERE.parent / "runtime.toml").read_text())
+RUNTIME_ABI = {
+    "hyper_version": SPEC["runtime_bundle"]["hyper_version"],
+    "actrium_revision": SPEC["actrium_revision"],
+}
 BUILD = SPEC["build"]
 KERNEL = BUILD["kernel"]
 DRIVER = SPEC["nvidia"]["driver"]
@@ -34,6 +38,7 @@ MOUNTS = SPEC["base"]["mounts"]
 MODULES = f"usr/lib/modules/{KERNEL}"
 MOUNT_INPUTS = (f"{MODULES}/config", f"{MODULES}/{MOUNTS['module']}")
 COMMANDS = tuple(path.removeprefix("/") for path in MOUNTS["commands"])
+NVAT = f"{LIB}/libnvat.so.2"
 DRIVER_NAMES = tuple(SPEC["nvidia"]["driver_sonames"])
 DRIVER_MOUNTS = ("usr/bin/nvidia-smi", *(f"{LIB}/{name}" for name in DRIVER_NAMES))
 EARLY = "virtio_pci virtio_blk virtio_scsi sd_mod nvme dm_verity squashfs virtio_rng"
@@ -146,7 +151,10 @@ def kernel(tree, tools, drivers, keys):
     dest = tree / "usr/lib/modules" / KERNEL
     for name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
         install(tools / "lib/modules" / KERNEL / name, dest / name)
-    for file in module_paths(tools, EARLY + " " + LATE):
+    modules = EARLY + " " + LATE
+    if any((tools / f"lib/modules/{KERNEL}/kernel/drivers/net").glob("ethernet/*/ena/ena.ko.zst")):
+        modules += " ena"
+    for file in module_paths(tools, modules):
         install(file, dest / file.relative_to(tools / "lib/modules" / KERNEL))
     for name in ("nvidia", "nvidia-uvm"):
         src = drivers / f"{name}.ko"
@@ -205,30 +213,65 @@ def normalize_account_dates(tree):
     preview.normalize_accounts(tree, EPOCH)
 
 
-def application(tree, runtime, args):
-    files = {
-        "actr-oci-supervisor": "opt/actr/bin/actr-oci-supervisor",
-        "syd-oci": "opt/actr/bin/syd-oci",
-        "nahwa-asp-agent": "usr/local/bin/nahwa-asp-agent",
-        "nahwa-collector": "usr/local/libexec/nahwa-collector",
-        "jit-guard": "usr/local/libexec/jit-guard",
-    }
-    pins = json.loads(args.pins.read_text())
+OS_COMPONENTS = {
+    **preview.HOST_ROLES,
+    "nahwa-provision": preview.PROVISION,
+    "actr-oci-supervisor": "opt/actr/bin/actr-oci-supervisor",
+    "nahwa-collector": "usr/local/libexec/nahwa-collector",
+    "jit-guard": "usr/local/libexec/jit-guard",
+    "libseccomp.so.2": SYD_SECCOMP[1:],
+}
+OS_PROGRAMS = {**OS_COMPONENTS, "syd-oci": "opt/actr/bin/syd-oci"}
+COMPONENTS = set(OS_PROGRAMS) | {"actr"}
+ELF_INPUTS = (
+    *OS_PROGRAMS.values(),
+    *COMMANDS,
+    *DRIVER_MOUNTS,
+    "usr/bin/nvidia-modprobe",
+    "usr/bin/nvattest",
+    "usr/bin/nvidia-ctk",
+    "usr/bin/nvidia-cdi-hook",
+    NVAT,
+)
+PROBE = "usr/local/libexec/actrium-profiles"
+
+
+def check_pins(pins):
     require(
-        set(pins) == {*files, "actr", "libseccomp.so.2"},
-        "unexpected executable or Syd library pin set",
+        set(pins) == COMPONENTS and all(re.fullmatch("[a-f0-9]{64}", v) for v in pins.values()),
+        "incomplete prerelease program inventory",
     )
+    roles = ("actr", *preview.HOST_ROLES, "nahwa-provision")
+    require(len({pins[k] for k in roles}) == len(roles),
+            "host roles must have distinct executable pins")
+
+
+def check_components(inputs):
+    pins = inputs["source_pins"]
+    check_pins(pins)
+    for name, path in OS_COMPONENTS.items():
+        require(inputs["os"].get(path) == pins[name],
+                "prerelease program differs from reviewed executable")
+    # RPATH rewriting changes the digest of the installed Syd binary.
+    require("opt/actr/bin/syd-oci" in inputs["os"], "missing staged sandbox")
+    require(pins["actr"] == inputs["runtime"], "unexpected Runtime pin")
+
+
+def application(tree, runtime, args):
+    pins = json.loads(args.pins.read_text())
+    check_pins(pins)
     for name in pins:
         require(digest(args.tools / name) == pins[name], f"unapproved {name} binary")
-    for name, dest in files.items():
-        install(args.tools / name, tree / dest, 0o755)
+    for name, dest in OS_PROGRAMS.items():
+        mode = {"libseccomp.so.2": 0o644, "actr-agent": 0o750, "actr-launcher": 0o700,
+                "nahwa-provision": 0o700}.get(name, 0o755)
+        install(args.tools / name, tree / dest, mode)
     # Keep Noble's system libseccomp intact. Syd needs the approved 2.6 ABI.
-    install(args.tools / "libseccomp.so.2", tree / SYD_SECCOMP[1:])
     run(
         "patchelf",
         "--set-rpath",
         str(Path(SYD_SECCOMP).parent),
-        tree / files["syd-oci"],
+        tree / OS_PROGRAMS["syd-oci"],
     )
     # Service enrollment and authorization policies are external provisioning inputs.
     install(
@@ -236,34 +279,69 @@ def application(tree, runtime, args):
         tree / "etc/sysusers.d/asp.conf",
     )
     (tree / "opt/actr/runtime").mkdir()
+    (tree / "usr/local/bin").mkdir(parents=True, exist_ok=True)
     (tree / "usr/local/bin/actr").symlink_to("/opt/actr/runtime/bin/actr")
     install(args.tools / "actr", runtime / "bin/actr", 0o755)
-    return [
-        *files.values(),
-        SYD_SECCOMP[1:],
-        *COMMANDS,
-        *DRIVER_MOUNTS,
-        "usr/bin/nvidia-modprobe",
-        "usr/bin/nvattest",
-        "usr/bin/nvidia-ctk",
-        "usr/bin/nvidia-cdi-hook",
-        "usr/sbin/veritysetup",
-    ]
+    return ELF_INPUTS
+
+
+def role_probe():
+    """Pin the service ABI in the verified OS independently of the Runtime filesystem."""
+    require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", RUNTIME_ABI["hyper_version"])
+            and re.fullmatch("[0-9a-f]{40}", RUNTIME_ABI["actrium_revision"]),
+            "invalid Hyper identity")
+    return ((HERE / "guest/actrium-profiles").read_text()
+            .replace("@OS_VERSION@", preview.OS_VERSION)
+            .replace("@RUNTIME_VERSION@", preview.RUNTIME_VERSION)
+            .replace("@HYPER_VERSION@", RUNTIME_ABI["hyper_version"])
+            .replace("@REVISION@", RUNTIME_ABI["actrium_revision"]))
+
+
+def guest_assets():
+    guest = HERE / "guest"
+    assets = {PROBE: (role_probe(), 0o755)}
+    for script in ("actrium-check", "actrium-h20"):
+        assets[f"usr/local/libexec/{script}"] = ((guest / script).read_text(), 0o755)
+    for name in ("actrium-check.service", "actrium-h20.service", preview.PROVISION_UNIT):
+        assets[f"etc/systemd/system/{name}"] = ((guest / name).read_text(), 0o644)
+    for name in preview.TEMPLATES:
+        assets[f"usr/lib/actrium/{name}"] = ((guest / name).read_text(), 0o644)
+    return assets
+
+
+def provision_inputs(tree):
+    """Require approved templates, offline defaults and immutable service dependencies."""
+    preview.check_network_policy(tree)
+    assets = guest_assets()
+    extra = HERE.parent / "mkosi/assembly/mkosi.extra"
+    for rel in ("etc/tmpfiles.d/actrium.conf", "etc/fstab"):
+        assets[rel] = ((extra / rel).read_text(), 0o644)
+    for unit in preview.NETWORK_UNITS:
+        assets[f"etc/systemd/system/{unit}.d/{preview.GATE_FILE}"] = (preview.NETWORK_GATE, 0o644)
+    for rel, (text, mode) in assets.items():
+        path = tree / rel
+        md = path.lstat()
+        require(path.resolve(strict=True) == path.absolute() and stat.S_ISREG(md.st_mode)
+                and stat.S_IMODE(md.st_mode) == mode and md.st_nlink == 1
+                and md.st_uid == os.geteuid() and md.st_gid == os.getegid()
+                and path.read_bytes() == text.encode(), "unexpected guest provisioning asset")
+    units = tree / "etc/systemd/system"
+    for unit in ("actrium-check.service", "actrium-h20.service", preview.PROVISION_UNIT):
+        link = units / "multi-user.target.wants" / unit
+        require(not os.path.lexists(units / (unit + ".d"))
+                and link.is_symlink() and link.readlink() == Path("..") / unit,
+                "missing guest boot dependency")
+    require(not any(os.path.lexists(tree / rel) for rel in preview.FORBIDDEN),
+            "preinstalled deployment state")
+    return set(assets) | {f"usr/lib/systemd/system/{unit}" for unit in preview.NETWORK_UNITS}
 
 
 def provision(tree, keys, *, prerelease):
     """Stage approved public components for mkosi's ExtraTrees processing."""
     require(not os.path.lexists(keys / "operator.pub"), "unexpected operator key")
     (tree / "etc/actrium").mkdir(exist_ok=True)
-    if not prerelease:
-        install(
-            HERE / "guest/20-uplink.network",
-            tree / "etc/systemd/network/20-uplink.network",
-        )
-    for service in ("actrium-check", "actrium-h20"):
-        install(HERE / "guest" / service, tree / "usr/local/libexec" / service, 0o755)
-        filename = f"{service}.service"
-        install(HERE / "guest" / filename, tree / "etc/systemd/system" / filename)
+    for rel, (text, mode) in guest_assets().items():
+        save(tree / rel, text, mode)
     run(
         "openssl",
         "pkey",
@@ -292,7 +370,7 @@ def launcher_inputs(tree):
         and alias.is_symlink() and alias.readlink() in (Path("usr/bin"), Path("/usr/bin")),
         "unexpected iproute2 link in target root",
     )
-    files = [*MOUNT_INPUTS, *COMMANDS, DRIVER_MOUNTS[0]]
+    files = [*MOUNT_INPUTS, *COMMANDS, DRIVER_MOUNTS[0], NVAT]
     for name in DRIVER_NAMES:
         file = driver_file(name)
         if name != file:
@@ -327,6 +405,7 @@ def verify_system(tree, prerelease):
     list(module_paths(tree, "nvidia nvidia_uvm"))
     run("chroot", tree, "/usr/sbin/ldconfig")
     launcher_inputs(tree)
+    preview.check_host_roles(tree)
     require(
         SYD_SECCOMP in loader_files(tree, "/opt/actr/bin/syd-oci"),
         "wrong Syd libseccomp",
@@ -400,26 +479,14 @@ def check_runtime(tree, runtime):
         "/usr/bin:/usr/sbin",
         "--cap-drop",
         "ALL",
-        "--uid",
-        "65534",
-        "--gid",
-        "65534",
-        "--",
     ]
-    for command, flags in {
-        "run": {"--root", "--config"},
-        "broker": {"--root", "--service"},
-        "workload": {"--root", "--deployment"},
-    }.items():
-        help_text = output(*sandbox, "/usr/local/bin/nahwa-asp-agent", command, "--help")
-        require(flags <= set(help_text.split()), "missing protected ASP command")
-    entry = "/opt/actr/runtime/bin/actr"
-    relay = output(*sandbox, entry, "oci", "managed-relay", "--help")
-    require(
-        {"--directory", "--ipc", "--guest-uid", "--deployment"} <= set(relay.split()),
-        "missing managed relay command or required options",
-    )
-    run(*sandbox, entry, "version")
+    agent = preview.agent_identity(tree)
+    for role, (uid, gid) in (("agent", agent), ("launcher", (0, 0)),
+                            ("runtime", (65534, 65534))):
+        # Each probe first runs its own version and allowed commands. A loader
+        # error or an unmapped UID must not count as a command rejection.
+        run(*sandbox, "--uid", str(uid), "--gid", str(gid), "--",
+            "/" + PROBE, role)
 
 
 def check_seed(seed, tools):
@@ -494,6 +561,7 @@ def stage(args, work):
     provision(extra, args.keys, prerelease=args.prerelease)
     assemble(args, work, project, seed, tools)
     verify_system(tree, args.prerelease)
+    assets = provision_inputs(tree)
     for binary in binaries:
         loader_files(tree, "/" + binary)
     check_runtime(tree, runtime)
@@ -502,10 +570,11 @@ def stage(args, work):
         preview.check_tree(tree, runtime, args.needles)
     initramfs(tree, tools, work / "init")
     return {
+        **RUNTIME_ABI,
         "seed": digest(seed),
         "kernel": KERNEL,
         "driver": DRIVER,
-        "os": {path: digest(tree / path) for path in [*binaries, *MOUNT_INPUTS]},
+        "os": {path: digest(tree / path) for path in [*binaries, *MOUNT_INPUTS, *assets]},
         "runtime": digest(runtime / "bin/actr"),
         "source_pins": json.loads(args.pins.read_text()),
     }

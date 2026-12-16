@@ -4,7 +4,7 @@
 
 Nahwa runs signed Actrium OCI services inside a confidential VM. Its Rust launcher checks the deployment and archive, assigns one accelerator and starts the Guest under Syd. Loran Verifier decides whether that specific Guest may read the model and whether an independently authenticated Front may open a session.
 
-**Current scope** · Linux x86-64, Intel TDX and one confidential NVIDIA H20. The policy covers approved public data. Private models, confidential prompts and key release are outside this scope. Actrium OS `0.1.0-rc.1` is an unenrolled release candidate. Native CVM qualification and binary distribution review remain open.
+**Current scope** · Linux x86-64, Intel TDX and one confidential NVIDIA H20. The policy covers approved public data. Private models, confidential prompts and key release are outside this scope. Actrium OS `0.1.0-alpha.2` ships with a signed Runtime, Hyper, ASP Agent and launcher. Native CVM qualification and binary distribution review remain open.
 
 ## How a request reaches the Guest
 
@@ -21,7 +21,7 @@ flowchart LR
     Hyper <--> Guest
 ```
 
-1. **Place the service.** ASP supplies authenticated deployment metadata and a complete archive digest. The Agent uses a pre-positioned file. The package, model and runtime stay on the worker.
+1. **Place the service.** ASP supplies authenticated deployment metadata and a complete archive digest. The Agent fetches the Service from the approved ACTR Package origin on demand. On every launch the worker checks the archive signature and deployment digest, including on cache hits.
 2. **Authenticate the launch.** The launcher checks the operator approval, signed package, resource index, OCI entry, RPC contract and host inventory. It starts a rootless Guest under a device-specific lease. The model view stays hidden.
 3. **Admit the runtime.** The collector binds the CPU quote, boot log and GPU report to a fresh challenge. The appraiser returns verified facts. Loran binds its decision to the Actor, measured launch, policy, deployment and lease. Only a current `runtime-admission` grant exposes read-only model ranges.
 4. **Authorize each session.** A separate `serve-session` challenge proves the peer's key and binds the encrypted channel to the admitted Guest. Expiry or revocation closes access. Teardown must drain the process group and remove private device nodes before reuse. Incomplete cleanup leaves the device quarantined.
@@ -46,12 +46,16 @@ Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C
 ```sh
 export ACTRIUM="$PWD/../actrium-sdk"
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 8b8cacc53b557261eb8bc0e3cc5b95154515f1aa
-git -C "$ACTRIUM" checkout --detach 8b8cacc53b557261eb8bc0e3cc5b95154515f1aa
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git ef4bce94d765b721f367d06cad1ac5bacd8a1ac1
+git -C "$ACTRIUM" checkout --detach ef4bce94d765b721f367d06cad1ac5bacd8a1ac1
 scripts/link-actrium.sh "$ACTRIUM"
 python3 -B crates/nahwa-collector/prepare.py
 cargo build --release --locked -p nahwa-runtime --no-default-features --features runtime
-cargo build --release --locked -p nahwa-asp-agent -p nahwa-loran
+for role in agent launcher; do
+  cargo build --release --locked -p nahwa-runtime --no-default-features \
+    --features "$role" --target-dir "target/$role"
+done
+cargo build --release --locked -p nahwa-provision -p nahwa-loran
 cargo build --release --locked --manifest-path crates/nahwa-collector/Cargo.toml
 ```
 
@@ -75,7 +79,9 @@ images/actrium-os/actrium-os build --config "$BUILD_CONFIG"
 images/actrium-os/actrium-os verify --config "$VERIFY_CONFIG"
 ```
 
-The builder checks the disk independently and runs isolated QEMU boots and tamper cases before exporting `actrium-os-0.1.0-rc.1-x86_64.qcow2`, `verification.tar.gz` and `SHA256SUMS`. These checks cover the image and boot chain. Only a separate [native canary](images/actrium-os/PROVISIONING.md) can establish confidential boot and hardware evidence for that image. Reviewed binaries belong in [GitHub Releases](https://github.com/Actrium/nahwa/releases) after redistribution approval.
+The [signed first-boot configuration](images/actrium-os/PROVISIONING.md) delegates enrollment to a separate operator. Without usable storage, a valid invitation can register the Agent with zero capacity. It cannot start a workload. Existing disks are never formatted automatically. The image contains no business archives, application weights or SSH credentials. Upgrade the host components by replacing the OS disk. ASP changes only application deployments.
+
+The builder checks the disk independently and runs isolated QEMU boots and tamper cases before exporting `actrium-os-0.1.0-alpha.2-x86_64.qcow2`, `verification.tar.gz` and `SHA256SUMS`. These checks cover the image and boot chain. Only a separate [native canary](images/actrium-os/PROVISIONING.md) can establish confidential boot and hardware evidence for that image. Reviewed binaries belong in [GitHub Releases](https://github.com/Actrium/nahwa/releases) after redistribution approval.
 
 ## Contributing and licensing
 

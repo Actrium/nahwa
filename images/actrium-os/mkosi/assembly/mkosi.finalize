@@ -21,7 +21,7 @@ if (
 
 # SRCDIR is a fresh, private project containing only reviewed public inputs.
 sys.path.insert(0, str(source))
-from prerelease import masks, normalize_accounts, rebuild_database
+from prerelease import PROVISION, agent_identity, masks, network_policy, normalize_accounts, rebuild_database
 
 # The verified root is immutable. Reserve a traversal-only mountpoint but
 # never choose, initialize or attach a data disk for the operator.
@@ -41,6 +41,20 @@ if collector.is_symlink() or not collector.is_file() or int(group) == 0:
     sys.exit("Invalid collector or system identity")
 os.chown(collector, 0, int(group))
 collector.chmod(0o750)
+# The Agent can only run the enrollment and scheduling role. Only the
+# privileged broker and workload units may execute the launcher.
+agent_gid = agent_identity(root)[1]
+for role, gid, mode in (("agent", agent_gid, 0o750), ("launcher", 0, 0o700)):
+    exe = root / f"opt/actr/{role}/actr"
+    if exe.resolve(strict=True) != exe or not exe.is_file() or exe.stat().st_nlink != 1:
+        sys.exit("Unexpected host role executable")
+    os.chown(exe, 0, gid)
+    exe.chmod(mode)
+provision = root / PROVISION
+if provision.resolve(strict=True) != provision or not provision.is_file() or provision.stat().st_nlink != 1:
+    sys.exit("Unexpected provisioning executable")
+os.chown(provision, 0, 0)
+provision.chmod(0o700)
 
 release = root / "usr/lib/os-release"
 if release.is_symlink() or not {
@@ -78,13 +92,14 @@ if profile == "prerelease":
     rebuild_database(root, Path("/usr/bin/systemd-hwdb"))
 elif list((root / "etc/ssh").glob("ssh_host_*")):
     sys.exit("Persistent host keys in development seed")
+network_policy(root)
 default = units / "default.target"
 if default.is_symlink():
     default.unlink()
 default.symlink_to("/usr/lib/systemd/system/multi-user.target")
 wants = units / "multi-user.target.wants"
 wants.mkdir(exist_ok=True)
-for name in ("actrium-check", "actrium-h20"):
+for name in ("actrium-check", "actrium-h20", "actrium-provision"):
     service = f"{name}.service"
     if not (units / service).is_file():
         sys.exit("Missing required system unit")

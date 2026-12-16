@@ -44,6 +44,8 @@ fn resource_limits(approved_size: u64) -> ResourceLimits {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod incoming;
 mod runtime;
 use runtime::Runtime;
 

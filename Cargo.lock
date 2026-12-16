@@ -3823,8 +3823,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "nahwa-provision"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "ed25519-dalek 3.0.0",
+ "hex",
+ "libc",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
 name = "nahwa-runtime"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "actr-cli",
  "actr-config",
@@ -3835,6 +3853,7 @@ dependencies = [
  "actr-service-compat",
  "anyhow",
  "asp-agent",
+ "asp-protocol",
  "async-trait",
  "base64 0.22.1",
  "ed25519-dalek 3.0.0",
@@ -3846,6 +3865,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "uuid",

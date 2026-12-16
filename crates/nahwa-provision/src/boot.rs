@@ -1,0 +1,292 @@
+//! Only an attached read-only partition can carry this boot's authorization.
+//! The operator is delegated by the release anchor, never by the data volume.
+use crate::{enrollment, network, seed, volume};
+use anyhow::{Context, Result, ensure};
+use rustix::fs::{major, minor};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+    process::{Command, ExitCode, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const RUN: &str = "/run/actrium";
+const GATE: &str = "/run/actrium/network-authorized";
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
+
+fn config() -> Result<Option<Vec<u8>>> {
+    let settled = Command::new("/usr/bin/udevadm")
+        .args(["settle", "--timeout=20"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    ensure!(settled.success(), "device discovery incomplete");
+    let mut selected = None;
+    for entry in fs::read_dir("/sys/class/block")? {
+        let sys = entry?.path().canonicalize()?;
+        if sys.starts_with("/sys/devices/virtual") || !sys.join("partition").try_exists()? {
+            continue;
+        }
+        let info = fs::read_to_string(sys.join("uevent"))?;
+        if !info.lines().any(|s| s == "PARTNAME=actrium-config") {
+            continue;
+        }
+        let disk = sys.parent().context("missing config device")?;
+        ensure!(
+            selected.is_none()
+                && fs::read_to_string(disk.join("ro"))?.trim() == "1"
+                && fs::read_to_string(sys.join("ro"))?.trim() == "1"
+                && fs::read_to_string(sys.join("size"))?.trim() == "2048"
+                && fs::read_to_string(sys.join("start"))?.trim() == "2048",
+            "ambiguous or writable provisioning medium"
+        );
+        let path = Path::new("/dev").join(sys.file_name().context("missing configuration")?);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_EXCL)
+            .open(path)?;
+        let md = file.metadata()?;
+        ensure!(
+            md.file_type().is_block_device()
+                && md.uid() == 0
+                && format!("{}:{}", major(md.rdev()), minor(md.rdev()))
+                    == fs::read_to_string(sys.join("dev"))?.trim(),
+            "configuration device changed"
+        );
+        let mut data = vec![0; seed::BYTES];
+        file.read_exact(&mut data)?;
+        selected = Some(data);
+    }
+    Ok(selected)
+}
+
+fn root_hash() -> Result<String> {
+    let cmdline = fs::read_to_string("/proc/cmdline")?;
+    let mut pins = cmdline
+        .split_ascii_whitespace()
+        .filter_map(|s| s.strip_prefix("actrium.rootfs_hash="));
+    let root = pins.next().context("missing OS digest")?;
+    ensure!(pins.next().is_none(), "ambiguous OS digest");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read("/run/actrium/manifest.json")?)?;
+    ensure!(manifest["rootfs"] == root, "boot manifest mismatch");
+    Ok(root.into())
+}
+
+fn store(dir: &Path, name: &str, data: &[u8], mode: u32) -> Result<()> {
+    let mut f = tempfile::NamedTempFile::new_in(dir)?;
+    f.write_all(data)?;
+    f.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    f.as_file().sync_all()?;
+    f.persist(dir.join(name))?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn freshness(dir: &Path, generation: u64, digest: &[u8; 32]) -> Result<()> {
+    // This watermark detects local accidents. ASP independently consumes the
+    // invitation and Loran enforces its own generation after a disk restore.
+    let name = "provision-watermark";
+    let path = dir.join(name);
+    let md = dir.symlink_metadata()?;
+    ensure!(
+        dir.canonicalize()? == dir && md.is_dir() && md.uid() == 0 && md.mode() & 0o7777 == 0o700,
+        "untrusted activation controls"
+    );
+    if path.try_exists()? {
+        let f = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        let m = f.metadata()?;
+        ensure!(
+            m.uid() == 0
+                && m.mode() & 0o7777 == 0o600
+                && m.nlink() == 1
+                && m.len() == 40
+                && m.is_file(),
+            "untrusted activation watermark"
+        );
+        let mut buf = [0u8; 40];
+        (&f).read_exact(&mut buf)?;
+        let last = u64::from_le_bytes(buf[..8].try_into()?);
+        ensure!(
+            generation > last || (generation == last && &buf[8..] == digest),
+            "expired boot generation"
+        );
+        if generation == last {
+            return Ok(());
+        }
+    }
+    store(
+        dir,
+        name,
+        &[generation.to_le_bytes().as_slice(), digest].concat(),
+        0o600,
+    )
+}
+
+fn provision(phase: &mut &'static str) -> Result<&'static str> {
+    *phase = "media";
+    let Some(bytes) = config()? else {
+        return Ok("unenrolled");
+    };
+    *phase = "authority";
+    let key = seed::anchor(&fs::read_to_string("/etc/actrium/runtime.pub")?)?;
+    let (s, frame) = seed::verify(&bytes, &root_hash()?, &key, now()?)?;
+    let e = &s.enrollment;
+    let scope = format!("nahwa-{}", e.service.simple());
+    let binding = e.binding()?;
+    *phase = "volume";
+    let available = e.storage_bytes > 0
+        && s.volume.as_ref().is_some_and(|v| {
+            if e.invitation.is_some() {
+                volume::mount(v, &scope, &binding)
+            } else {
+                volume::resume(v, &scope, &binding)
+            }
+            .is_ok()
+        });
+    let root = if available {
+        Path::new("/data").join(scope)
+    } else {
+        "/run/actrium/registration".into()
+    };
+    let second = root.join(".prepared").try_exists()?;
+    *phase = "inventory";
+    if available {
+        enrollment::prepare(e)?;
+    } else {
+        enrollment::prepare_limited(e)?;
+    }
+    *phase = "generation";
+    freshness(&root.join("control"), s.generation, &frame)?;
+    s.valid_at(now()?)?;
+    if s.mode == seed::Mode::Prepare {
+        return Ok(if !available {
+            "prepared-storage-offline"
+        } else if second {
+            "resumed"
+        } else {
+            "prepared"
+        });
+    }
+    *phase = "hardware";
+    if available {
+        ensure!(
+            Path::new("/dev/tdx_guest")
+                .symlink_metadata()?
+                .file_type()
+                .is_char_device()
+                && Command::new("/usr/bin/systemctl")
+                    .args(["is-active", "--quiet", "actrium-h20.service"])
+                    .env_clear()
+                    .status()?
+                    .success(),
+            "hardware prerequisites unavailable"
+        );
+    }
+    *phase = "network";
+    s.network.as_ref().context("missing uplink")?.connect()?;
+    *phase = "clock";
+    s.valid_at(now()?)?;
+    *phase = "enrollment";
+    if !available {
+        enrollment::activate_limited(e)?;
+        return Ok("registered-storage-offline");
+    }
+    enrollment::activate(e)?;
+    Ok("registered")
+}
+
+fn report(state: &str, network: &str) -> Result<()> {
+    store(
+        Path::new(RUN),
+        "provision.state",
+        format!("{state}\n").as_bytes(),
+        0o644,
+    )?;
+    println!("ACTRIUM_PROVISIONED state={state} network={network}");
+    Ok(())
+}
+
+pub fn execute() -> ExitCode {
+    let Ok(lock) = File::open(RUN) else {
+        return ExitCode::FAILURE;
+    };
+    if lock.try_lock().is_err() || Path::new("/run/actrium/network-authorized.closing").exists() {
+        return ExitCode::FAILURE;
+    }
+    if Path::new(GATE).exists() {
+        // A successful repeat is only a liveness check. Never consume an
+        // invitation twice or infer that a stopped service is authorized.
+        let active = |unit: &str| {
+            Command::new("/usr/bin/systemctl")
+                .args(["is-active", "--quiet", unit])
+                .env_clear()
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if fs::read("/run/actrium/provision.state")
+            .is_ok_and(|s| s == b"registered-storage-offline\n")
+        {
+            return if active("actr-asp-agent.service") && active("systemd-networkd.service") {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        if fs::read("/run/actrium/provision.state").is_ok_and(|s| s == b"registered\n") {
+            return if [
+                "actr-asp-agent.service",
+                "actr-confidential-broker.service",
+                "systemd-networkd.service",
+            ]
+            .iter()
+            .all(|name| active(name))
+            {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        if network::close().is_err() {
+            return ExitCode::FAILURE;
+        }
+    }
+    let mut phase = "startup";
+    match provision(&mut phase) {
+        Ok(state) => {
+            let network = if state.starts_with("registered") {
+                "on"
+            } else {
+                "off"
+            };
+            if report(state, network).is_ok() {
+                return ExitCode::SUCCESS;
+            }
+        }
+        Err(_) => {
+            // Do not log parser errors, certificate content or invitation bytes.
+            eprintln!("ACTRIUM_PROVISION_REJECTED step={phase}");
+            let network = if network::close().is_ok() {
+                "off"
+            } else {
+                "unknown"
+            };
+            let _ = report("denied", network);
+        }
+    }
+    ExitCode::FAILURE
+}

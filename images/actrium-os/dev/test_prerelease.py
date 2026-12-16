@@ -1,4 +1,7 @@
 """Exercise the offline publication boundary without booting or touching a host disk."""
+import json
+import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -11,14 +14,14 @@ from unittest.mock import patch
 import prerelease as preview
 from boot import QCOW, check, prepare
 from export import ARCHIVE, METADATA, export
-from stage import check_runtime, digest, provision
+from stage import COMPONENTS, SPEC, application, check_runtime, digest, provision, provision_inputs
 
 
 class PrereleaseTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name)
+        self.base = Path(temp.name).resolve()
         self.tree = self.base / "root"
         self.runtime = self.base / "runtime"
         for rel in ("tmp", "run", "root", "home", "etc/systemd/system", "usr/local/bin"):
@@ -27,8 +30,20 @@ class PrereleaseTests(unittest.TestCase):
         (self.runtime / "bin/actr").write_bytes(b"runtime")
         (self.runtime / "bin/actr").chmod(0o755)
         (self.tree / "usr/local/bin/actr").symlink_to("/opt/actr/runtime/bin/actr")
-        (self.tree / "usr/local/bin/nahwa-asp-agent").write_bytes(b"agent")
-        (self.tree / "usr/local/bin/nahwa-asp-agent").chmod(0o755)
+        (self.tree / "etc/group").write_text("asp-agent:x:97:\n")
+        # A temporary test tree cannot chown files to synthetic accounts.
+        self.identity = patch("prerelease.agent_identity", return_value=(98, os.getegid()))
+        self.identity.start()
+        self.addCleanup(self.identity.stop)
+        for role, mode in (("agent", 0o750), ("launcher", 0o700)):
+            exe = self.tree / f"opt/actr/{role}/actr"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(role.encode())
+            exe.chmod(mode)
+        program = self.tree / preview.PROVISION
+        program.parent.mkdir(parents=True)
+        program.write_bytes(b"provision")
+        program.chmod(0o700)
         (self.tree / "etc/machine-id").touch()
         (self.tree / "etc/hostname").write_text("actrium-os\n")
         (self.tree / "etc/shadow").write_text("root:!*:1:0:99999:7:::\n")
@@ -122,10 +137,71 @@ class PrereleaseTests(unittest.TestCase):
                 units = dest / "etc/systemd/system"
                 self.assertEqual(
                     {p.name for p in units.iterdir()},
-                    {"actrium-check.service", "actrium-h20.service"},
+                    {"actrium-check.service", "actrium-h20.service", preview.PROVISION_UNIT},
                 )
                 self.assertEqual(list((dest / "etc/actrium").iterdir()), [])
+                self.assertFalse((dest / "etc/systemd/network/20-uplink.network").exists())
+                self.assertEqual({p.name for p in (dest / "usr/lib/actrium").iterdir()},
+                                 set(preview.TEMPLATES))
                 sign.assert_called_once()
+
+    def test_provisioning_gate_and_templates_survive_readback(self):
+        with patch("stage.run"):
+            provision(self.tree, self.base, prerelease=True)
+        extra = Path(__file__).resolve().parents[1] / "mkosi/assembly/mkosi.extra"
+        for rel in ("etc/tmpfiles.d/actrium.conf", "etc/fstab"):
+            (self.tree / rel).parent.mkdir(exist_ok=True)
+            shutil.copy(extra / rel, self.tree / rel)
+        vendor = self.tree / "usr/lib/systemd/system"
+        vendor.mkdir(parents=True)
+        wants = self.units / "multi-user.target.wants"
+        wants.mkdir()
+        for unit in ("actrium-check.service", "actrium-h20.service", preview.PROVISION_UNIT):
+            (wants / unit).symlink_to("../" + unit)
+        for name in preview.NETWORK_UNITS:
+            (vendor / name).write_text("[Unit]\n")
+            (self.units / name).symlink_to("/dev/null")
+            (wants / name).symlink_to("/usr/lib/systemd/system/" + name)
+        alias = self.units / "dbus-org.freedesktop.resolve1.service"
+        alias.symlink_to("/usr/lib/systemd/system/systemd-resolved.service")
+        preview.network_policy(self.tree)
+        assets = provision_inputs(self.tree)
+        self.assertTrue(alias.is_symlink())
+        self.assertIn("etc/systemd/system/actrium-provision.service", assets)
+        for name in preview.NETWORK_UNITS:
+            self.assertFalse((wants / name).is_symlink())
+            path = self.units / (name + ".d") / preview.GATE_FILE
+            path.write_text("[Unit]\n")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "authorization"):
+                provision_inputs(self.tree)
+            path.write_text(preview.NETWORK_GATE)
+        override = path.parent / "99-other.conf"
+        override.write_text("[Unit]\nConditionPathExists=\n")
+        with self.assertRaisesRegex(ValueError, "authorization"):
+            provision_inputs(self.tree)
+        override.unlink()
+        static = self.tree / "etc/systemd/network/20-unapproved.network"
+        static.parent.mkdir()
+        static.touch()
+        with self.assertRaisesRegex(ValueError, "autostart"):
+            provision_inputs(self.tree)
+        static.unlink()
+        alias = wants / "unrelated.service"
+        alias.symlink_to("/usr/lib/systemd/system/systemd-resolved.service")
+        with self.assertRaisesRegex(ValueError, "autostart"):
+            provision_inputs(self.tree)
+        alias.unlink()
+        for name in preview.TEMPLATES:
+            template = self.tree / "usr/lib/actrium" / name
+            text = template.read_text()
+            template.write_text(text + "Environment=EXTRA=1\n")
+            with self.assertRaisesRegex(ValueError, "asset"):
+                provision_inputs(self.tree)
+            template.write_text(text)
+        link = wants / preview.PROVISION_UNIT
+        link.unlink()
+        with self.assertRaisesRegex(ValueError, "boot dependency"):
+            provision_inputs(self.tree)
 
     def test_no_unsigned_runtime_fallback(self):
         preview.masks(self.tree)
@@ -144,37 +220,118 @@ class PrereleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Runtime link"):
             preview.check_tree(self.tree, self.runtime, ())
 
-    def test_runtime_requires_private_agent_roles(self):
-        for last, success in (("--root --deployment", True), ("--deployment", False)):
-            responses = [
-                "--root --config", "--root --service", last,
-                "--directory --ipc --guest-uid --deployment",
-            ]
-            with (
-                patch("stage.output", side_effect=responses) as calls,
-                patch("stage.run") as version,
-            ):
-                if success:
-                    check_runtime(self.tree, self.runtime)
-                    version.assert_called_once()
-                    self.assertEqual(
-                        version.call_args.args[-2:], ("/opt/actr/runtime/bin/actr", "version")
-                    )
-                    self.assertEqual(calls.call_count, 4)
-                    self.assertEqual(
-                        calls.call_args.args[-4:],
-                        ("/opt/actr/runtime/bin/actr", "oci", "managed-relay", "--help"),
-                    )
-                else:
-                    with self.assertRaisesRegex(ValueError, "protected ASP"):
-                        check_runtime(self.tree, self.runtime)
-                    version.assert_not_called()
-                self.assertEqual(
-                    [c.args[-2] for c in calls.call_args_list[:3]], ["run", "broker", "workload"]
-                )
-                for c in calls.call_args_list[:3]:
-                    self.assertEqual(c.args[-3], "/usr/local/bin/nahwa-asp-agent")
-                    self.assertIn("--unshare-all", c.args)
+    def test_no_extra_roles_and_no_writable_or_linked_entry(self):
+        preview.masks(self.tree)
+        preview.check_tree(self.tree, self.runtime, ())
+        for name, mode in (("agent", 0o750), ("launcher", 0o700)):
+            entry = self.tree / f"opt/actr/{name}/actr"
+            entry.chmod(0o755)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                preview.check_tree(self.tree, self.runtime, ())
+            entry.chmod(mode)
+            extra = entry.with_name("operator")
+            extra.touch()
+            with self.assertRaises(ValueError):
+                preview.check_tree(self.tree, self.runtime, ())
+            extra.unlink()
+            copy = self.base / name
+            entry.rename(copy)
+            entry.symlink_to(copy)
+            with self.assertRaises(ValueError):
+                preview.check_tree(self.tree, self.runtime, ())
+            entry.unlink()
+            copy.rename(entry)
+        provisioner = self.tree / preview.PROVISION
+        provisioner.chmod(0o750)
+        with self.assertRaisesRegex(ValueError, "provisioning executable"):
+            preview.check_tree(self.tree, self.runtime, ())
+        provisioner.chmod(0o700)
+        for unit in ("actr-asp-agent.service", "actr-confidential-broker.service",
+                     "asp-workload@.service"):
+            path = self.units / unit
+            self.assertFalse(path.is_symlink())
+            path.touch()
+            with self.assertRaises(ValueError):
+                preview.check_tree(self.tree, self.runtime, ())
+            path.unlink()
+
+    def test_no_manager_operator_or_live_runtime_updater(self):
+        preview.masks(self.tree)
+        self.assertEqual(set(preview.HOST_ROLES), {"actr-agent", "actr-launcher"})
+        for rel in ("opt/actr/manager/actr", "opt/actr/operator/actr",
+                    "etc/systemd/system/actr-runtime-update.service"):
+            path = self.tree / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            with self.subTest(path=rel), self.assertRaises(ValueError):
+                preview.check_tree(self.tree, self.runtime, ())
+            path.unlink()
+            if rel.startswith("opt/"):
+                path.parent.rmdir()
+        preview.check_tree(self.tree, self.runtime, ())
+
+    def test_empty_extra_tree_receives_exactly_the_reviewed_profiles(self):
+        tools, extra, runtime = (self.base / f"staged-{k}" for k in ("tools", "extra", "runtime"))
+        tools.mkdir()
+        for name in COMPONENTS:
+            (tools / name).write_text(name)
+        src = self.base / SPEC["asp"]["source_dir"]
+        src.mkdir(parents=True)
+        (src / "asp.sysusers").write_text("asp-agent")
+        args = SimpleNamespace(actrium=self.base, tools=tools, pins=self.base / "pins")
+        args.pins.write_text(json.dumps({name: digest(tools / name) for name in COMPONENTS}))
+        with patch("stage.run"):
+            binaries = application(extra, runtime, args)
+        self.assertEqual((runtime / "bin/actr").read_text(), "actr")
+        self.assertEqual((extra / "usr/local/bin/actr").readlink(), Path("/opt/actr/runtime/bin/actr"))
+        self.assertEqual(len(COMPONENTS), 9)
+        for row in SPEC["launcher"]["binaries"]:
+            name = row.get("input", row["name"])
+            rel = row["path"].removeprefix("/")
+            self.assertIn(rel, binaries)
+            self.assertEqual((extra / rel).read_text(), name)
+
+    def test_unenrolled_templates_limit_roles_and_bind_the_service_root(self):
+        folder = Path(__file__).parent / "guest"
+        agent, broker, limited = [(folder / name).read_text() for name in SPEC["asp"]["unit_templates"]]
+        self.assertNotIn("/data", limited)
+        self.assertNotIn("broker", limited)
+        self.assertIn("User=asp-agent\n", agent)
+        self.assertIn("User=root\n", broker)
+        self.assertIn("BindPaths=@ROOT@/agent/state:/var/lib/asp-agent\n", agent)
+        self.assertIn("ReadWritePaths=/var/lib/asp-agent\n", agent)
+        self.assertIn("ExecStart=@ROOT@/tools/agent/actr asp-agent run --root @ROOT@ "
+                      "--config @ROOT@/agent/config.toml\n", agent)
+        self.assertIn("ExecStart=@ROOT@/tools/launcher/actr confidential broker --root @ROOT@ "
+                      "--service @SERVICE_UUID@\n", broker)
+        for unit in (agent, broker):
+            self.assertNotIn("[Install]", unit)
+            self.assertIn("NoNewPrivileges=yes\n", unit)
+            self.assertIn("ConditionPathIsMountPoint=/data\n", unit)
+            self.assertEqual(unit.count("ExecStart="), 1)
+
+    def test_runtime_probes_use_the_exact_role_identity(self):
+        self.identity.stop()
+        (self.tree / "etc/passwd").write_text("asp-agent:x:98:97:agent:/nonexistent:/bin/false\n")
+        with patch("stage.run") as run:
+            check_runtime(self.tree, self.runtime)
+        self.assertEqual(run.call_count, 3)
+        for call, expected in zip(run.call_args_list,
+                                  (("agent", "98", "97"), ("launcher", "0", "0"),
+                                   ("runtime", "65534", "65534")), strict=True):
+            args = call.args
+            self.assertEqual(args[-2:], ("/usr/local/libexec/actrium-profiles", expected[0]))
+            self.assertIn("--unshare-all", args)
+            self.assertEqual(args[args.index("--cap-drop") + 1], "ALL")
+            self.assertEqual(args[args.index("--uid") + 1], expected[1])
+            self.assertEqual(args[args.index("--gid") + 1], expected[2])
+        (self.tree / "etc/passwd").write_text("asp-agent:x:0:0:bad:/nonexistent:/bin/false\n")
+        with self.assertRaises(ValueError):
+            check_runtime(self.tree, self.runtime)
+        (self.tree / "etc/group").unlink()
+        (self.tree / "etc/group").symlink_to("passwd")
+        with self.assertRaisesRegex(ValueError, "untrusted ASP account database"):
+            check_runtime(self.tree, self.runtime)
 
     def test_emulator_always_uses_only_the_selected_disk_and_no_network(self):
         args = SimpleNamespace(
@@ -203,6 +360,8 @@ class PrereleaseTests(unittest.TestCase):
 
     def test_emulator_rejects_wrong_image_class(self):
         log = "ACTRIUM_VERITY_OK ACTRIUM_NO_TDX ACTRIUM_OS_READY prerelease admission=none multi-user.target"
+        self.assertFalse(check(log, "nvme", False, prerelease=True))
+        log += "\nACTRIUM_PROVISIONED state=unenrolled network=off\n"
         self.assertTrue(check(log, "nvme", False, prerelease=True))
         with self.assertRaisesRegex(ValueError, "class"):
             check(log, "nvme", False)

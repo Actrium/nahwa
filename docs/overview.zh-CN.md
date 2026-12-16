@@ -7,7 +7,7 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 ## 实施顺序
 
 1. 在获准的 Linux CVM 上验收签名 OCI、远程证明和加密服务。验证 ASP 分配、启动器隔离、真实 Actor 持钥证明、独立 Viewer、模型读取、推理、续期、撤销和清理。[第一阶段](qualification.md#phase-1-end-to-end-remote-attestation)
-2. 使用 Ubuntu 24.04 和 mkosi 26 构建 Actrium OS 0.1.0-rc.1。读回签名镜像并完成隔离启动验证，再在独立原生 CVM 上重新注册、批准新的度量基线和复跑验收。[第二阶段](qualification.md#phase-2-actrium-os-migration) · [中文构建方案](actrium-os-build.zh-CN.md)
+2. 使用 Ubuntu 24.04 和 mkosi 26 构建 Actrium OS 0.1.0-alpha.2。读回签名镜像并完成隔离启动验证，再在独立原生 CVM 上重新注册、批准新的度量基线和复跑验收。[第二阶段](qualification.md#phase-2-actrium-os-migration) · [中文构建方案](actrium-os-build.zh-CN.md)
 
 能力验收可以在本地生成合成输入。测试数据、输出和验收记录保留在受控环境中。[验收方法](qualification.md)
 
@@ -15,13 +15,15 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 | 组件 | 职责 |
 | --- | --- |
-| ASP Agent 和可信启动器 | 核对部署与租约，验签、启动 rootless Syd OCI、隔离设备和回收资源 |
+| `nahwa-provision` | 在首启时验证外置配置盘的两层签名，按授权准备可选存储、配置网络和初始化注册材料 |
+| ASP Agent | 通过 `actr asp-agent run` 注册资源池、接收认证部署并获取签名服务包 |
+| 可信启动器 | 分别用 `actr confidential broker` 和 `actr confidential workload` 处理特权请求和进程生命周期，核对租约与签名，启动 rootless Syd OCI、隔离设备并回收资源 |
 | Nahwa Collector | 在受限子进程中采集经挑战绑定的 CPU 和加速卡证据 |
 | Loran Verifier 和 Nahwa Appraiser | Loran 注入 Rust Appraiser 获取经验证的硬件事实，由 Verifier 作最终准入决定 |
 | 轻量 `actr` Runtime | 由 Nahwa 在独立仓库中组合 Actrium 公开的 Hyper 和协议接口编译，使用 `actr oci managed-relay` 提供中继 |
 | 操作员工具 | 可选构建功能启用 `actr confidential`，提供受限的审批、检查、恢复和证据诊断 |
 
-Runtime 独立版本化，ASP Agent、Collector 与 Loran 继续保持各自的权限边界。Actrium 可独立构建，无需引入 Nahwa。[公开接口](loran-verifier.md#public-integration-points)
+内置 Runtime 保留单独签名、度量和只读分区，与 Agent、Launcher 一起随完整 OS 镜像升级。各角色使用同一套公开 CLI 接口，分别构建并在不同权限下运行。Actrium 可独立构建，无需引入 Nahwa。[公开接口](loran-verifier.md#public-integration-points)
 
 ## 证明结果的两个用途
 
@@ -38,9 +40,15 @@ Runtime 独立版本化，ASP Agent、Collector 与 Loran 继续保持各自的�
 
 签名结果保留已认证的安全公告。缺少必要证据、校验失败、硬件声明相互矛盾、证书撤销或授权过期时拒绝签发有效准入。GPU OCSP 必须返回经核验的有效状态。只有明确批准的特定开发部署才允许缺少其有效期。当前策略适用于获准的公开数据范围，私密提示、私密模型和密钥发放不在该范围内。
 
+## 资源池注册和存储
+
+使用[只读签名配置盘](../images/actrium-os/PROVISIONING.md)授权首启。未提供配置盘时系统保持离线。缺少可用服务数据盘时，只要注册凭据和网络等条件满足，Agent 仍可向 ASP 注册，但只上报零存储和空工作负载配置列表。Broker 保持停止，不能调度服务。临时身份在关机后丢失，下一次冷启动需要新的注册材料。注册本身不授予模型读取权限，也不能证明硬件符合准入条件。
+
 ## 镜像和模型
 
-Actrium OS 提供不可变的基础系统、启动链和独立签名的 Runtime。工作负载使用存于本地 spool 的签名 ZIP64 `.actr` 包，Actrium 对完整归档和 OCI 层解包分别设置 128 GiB 和 256 GiB 的上限。Nahwa 还对代码、模型和运行时分别设置更低的限额。包内包含 OCI 层、工作负载用户空间、模型索引和每份模型资源。启动器校验归档后经 FUSE 从原归档按范围只读提供获准的模型。工作负载自身携带 Python 或其他推理依赖。宿主只提供授权设备和批准的驱动库。[归档和启动契约](rust-migration.md#large-artifacts-and-protected-launch)
+部署需要用户明确批准的可用数据卷。Agent 按服务归档摘要查找本地缓存。缓存未命中时，只有签名配置指定了 ACTR Package 的 HTTPS 来源和可信 CA，且任务、Loran 配置与独立审批的下载地址一致，才可按需拉取。无论归档来自缓存还是下载，都要验证完整包的 SHA-256 和签名。
+
+工作负载使用签名 ZIP64 `.actr` 包。Actrium 对完整归档和 OCI 层解包分别设置 128 GiB 和 256 GiB 的上限。Nahwa 还对代码、模型和运行时分别设置更低的限额。包内包含 OCI 层、工作负载用户空间、模型索引和每份模型资源。启动器校验归档后经 FUSE 从原归档按范围只读提供获准的模型。工作负载自身携带 Python 或其他推理依赖。宿主只提供授权设备和批准的驱动库。[归档和启动契约](rust-migration.md#large-artifacts-and-protected-launch)
 
 发布候选的 QEMU 和磁盘回读验收覆盖明确的预发布范围。原生 CVM 支持和硬件结论由独立原生验收确认。[系统验收](qualification.md#phase-2-actrium-os-migration)
 
@@ -55,6 +63,6 @@ images/actrium-os/actrium-os build --config "$BUILD_CONFIG"
 images/actrium-os/actrium-os verify --config "$VERIFY_CONFIG"
 ```
 
-当前版本为未注册的候选镜像。原生 CVM 验收和二进制再分发审查仍待完成。获准分发的镜像、验证包与摘要将通过 [GitHub Releases](https://github.com/Actrium/nahwa/releases) 提供。已安装到工作盘的[独立 Runtime](runtime-update.md) 可在停止服务、撤销授权并回收设备后切换版本，下一次启动仍须重新度量和授权。
+当前候选镜像未预置注册身份。原生 CVM 验收和二进制再分发审查仍待完成。源码可以独立公开，二进制产物仅供私下开发使用。分发前需另行确认许可和授权。升级时按[整盘更新流程](runtime-update.md)在独立实例上验证新镜像，重新度量并授权。
 
 自有代码采用 [Apache-2.0](../LICENSE)，第三方组件遵循[各自的许可](../THIRD_PARTY.md)。提交前安装[本地检查](../CONTRIBUTING.md)，不要把真实测试输入输出、部署参数或密钥加入版本库。

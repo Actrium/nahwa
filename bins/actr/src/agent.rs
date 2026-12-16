@@ -4,6 +4,7 @@ use asp_agent::{VmControl, VmRequest};
 use serde::Deserialize;
 use std::{
     future::Future,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -15,7 +16,15 @@ use tokio::{
 #[cfg(test)]
 use uuid::Uuid;
 
-struct Control(PathBuf, String);
+mod packages;
+
+const LIMITED: &str = "/run/actrium/registration";
+
+struct Control {
+    root: PathBuf,
+    audience: String,
+    asp_origin: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,38 +61,89 @@ fn response(req: VmRequest, bytes: &[u8], audience: &str) -> Result<Vec<u8>> {
     }
 }
 
+impl Control {
+    async fn exchange(&self, request: &[u8]) -> Result<Vec<u8>> {
+        ensure!(self.root != Path::new(LIMITED), "registration only");
+        ensure!(request.len() <= 2048, "oversized VM request");
+        let mut socket = UnixStream::connect(self.root.join("agent/control.sock")).await?;
+        ensure!(socket.peer_cred()?.uid() == 0, "unexpected VM broker owner");
+        socket.write_all(request).await?;
+        socket.shutdown().await?;
+        let mut bytes = Vec::new();
+        socket.take(8193).read_to_end(&mut bytes).await?;
+        ensure!(bytes.len() <= 8192, "oversized broker response");
+        Ok(bytes)
+    }
+}
+
 impl VmControl for Control {
+    fn storage_bytes(&self) -> Option<u64> {
+        Some(if self.root == Path::new(LIMITED) {
+            0
+        } else {
+            packages::available(&self.root).unwrap_or(0)
+        })
+    }
+
     fn invoke(&self, req: VmRequest) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
         Box::pin(async move {
-            let mut socket = UnixStream::connect(&self.0).await?;
-            ensure!(socket.peer_cred()?.uid() == 0, "unexpected VM broker owner");
-            let request = serde_json::to_vec(&req)?;
-            ensure!(request.len() <= 2048, "oversized VM request");
-            socket.write_all(&request).await?;
-            socket.shutdown().await?;
-            let mut bytes = Vec::new();
-            socket.take(8193).read_to_end(&mut bytes).await?;
-            response(req, &bytes, &self.1)
+            ensure!(self.root != Path::new(LIMITED), "registration only");
+            let local = match req {
+                VmRequest::Start {
+                    service,
+                    operation_id,
+                    revision,
+                } => packages::prepare(self, service, operation_id, revision)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("VM package preparation refused"))?,
+                _ => None,
+            };
+            let bytes = self.exchange(&serde_json::to_vec(&req)?).await?;
+            let reply = response(req, &bytes, &self.audience)
+                .map_err(|_| anyhow::anyhow!("VM broker rejected the request"))?;
+            if let Some(package) = local {
+                package.complete()?;
+            }
+            Ok(reply)
         })
     }
 }
 
 fn validate_root(root: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let md = root.symlink_metadata()?;
     ensure!(
-        root.parent() == Some(Path::new("/data"))
-            && root
-                .file_name()
-                .and_then(|v| v.to_str())
-                .is_some_and(|s| s.starts_with("nahwa-")
+        (root == Path::new(LIMITED)
+            || (root.parent() == Some(Path::new("/data"))
+                && root.file_name().and_then(|v| v.to_str()).is_some_and(|s| s
+                    .starts_with("nahwa-")
+                    && s.len() > 6
                     && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)))
-            && root.canonicalize()? == root
-            && md.is_dir()
-            && md.uid() == 0
-            && md.mode() & 0o022 == 0,
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)))))
+            && root.canonicalize()?.as_os_str() == root.as_os_str(),
         "untrusted service root"
+    );
+    for part in root.ancestors() {
+        let md = part.symlink_metadata()?;
+        ensure!(
+            md.is_dir() && md.uid() == 0 && md.mode() & 0o022 == 0,
+            "untrusted service directory"
+        );
+    }
+    Ok(())
+}
+
+fn registration_only(config: &toml::Value) -> Result<()> {
+    let capacity = config.get("capacity");
+    ensure!(
+        capacity
+            .and_then(|v| v.get("storage_bytes"))
+            .and_then(|v| v.as_integer())
+            == Some(0)
+            && capacity
+                .and_then(|v| v.get("profiles"))
+                .and_then(|v| v.as_array())
+                .is_some_and(Vec::is_empty)
+            && config.get("oci_template").is_none(),
+        "registration must not advertise workload capacity"
     );
     Ok(())
 }
@@ -92,38 +152,77 @@ pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
     use rustix::process::geteuid;
     validate_root(&root)?;
     ensure!(
-        !geteuid().is_root() && config == root.join("agent/config.toml"),
+        !geteuid().is_root() && config.as_os_str() == root.join("agent/config.toml").as_os_str(),
         "invalid Agent principal or config"
     );
-    use std::os::unix::fs::MetadataExt;
     let pin = root.join("agent/provider");
-    for path in [root.join("agent"), pin.clone(), config.clone()] {
-        let m = path.symlink_metadata()?;
-        ensure!(
-            !m.is_symlink() && m.uid() == 0 && m.mode() & 0o022 == 0,
-            "untrusted enrollment input"
-        );
+    let md = root.join("agent").symlink_metadata()?;
+    ensure!(
+        md.is_dir() && md.uid() == 0 && md.mode() & 0o022 == 0,
+        "untrusted enrollment directory"
+    );
+    let parsed: toml::Value = toml::from_str(&packages::root_text(&config, 65536)?)
+        .map_err(|_| anyhow::anyhow!("invalid Agent configuration"))?;
+    if root == Path::new(LIMITED) {
+        registration_only(&parsed)?;
     }
-    let parsed: toml::Value = toml::from_str(&std::fs::read_to_string(&config)?)?;
-    let domain = std::fs::read_to_string(pin)?.trim().to_owned();
+    let domain = packages::root_text(&pin, 256)?.trim().to_owned();
+    let asp_url = parsed
+        .get("asp_url")
+        .and_then(|p| p.as_str())
+        .unwrap_or_default();
     ensure!(
         actr_protocol::uri::ActrUri::from_domain(&domain)?.domain() == domain
             && [18443, 8443]
                 .iter()
-                .any(|port| parsed.get("asp_url").and_then(|p| p.as_str())
-                    == Some(&format!("https://{domain}:{port}/"))),
+                .any(|port| asp_url == format!("https://{domain}:{port}/")),
         "unexpected ASP endpoint"
     );
     asp_agent::run_vm(
         &config,
-        Arc::new(Control(root.join("agent/control.sock"), domain)),
+        Arc::new(Control {
+            root,
+            audience: domain,
+            asp_origin: asp_url.trim_end_matches('/').to_owned(),
+        }),
     )
     .await
+    .map_err(|_| anyhow::anyhow!("VM Agent stopped"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn registration_cannot_schedule_or_probe_workloads() {
+        let control = Control {
+            root: LIMITED.into(),
+            audience: String::new(),
+            asp_origin: String::new(),
+        };
+        assert_eq!(control.storage_bytes(), Some(0));
+        for req in [
+            VmRequest::List,
+            VmRequest::Start {
+                service: Uuid::new_v4(),
+                operation_id: Uuid::new_v4(),
+                revision: 1,
+            },
+        ] {
+            assert_eq!(
+                control.invoke(req).await.unwrap_err().to_string(),
+                "registration only"
+            );
+        }
+        let mut cfg: toml::Value =
+            toml::from_str("[capacity]\nprofiles=[]\nstorage_bytes=0").unwrap();
+        registration_only(&cfg).unwrap();
+        cfg["capacity"]["profiles"] = toml::Value::Array(vec!["actr.container/1".into()]);
+        assert!(registration_only(&cfg).is_err());
+        cfg["capacity"]["profiles"] = toml::Value::Array(vec![]);
+        cfg["capacity"]["storage_bytes"] = toml::Value::Integer(1);
+        assert!(registration_only(&cfg).is_err());
+    }
     #[test]
     fn action_and_ready_identity_cannot_be_substituted() {
         let ready = VmRequest::ReadReady {

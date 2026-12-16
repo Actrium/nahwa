@@ -20,15 +20,17 @@ from build import (
 from stage import (
     BASE,
     BUILD,
-    COMMANDS,
     DRIVER,
-    DRIVER_MOUNTS,
+    ELF_INPUTS,
     KERNEL,
     MOUNT_INPUTS,
     OS_RELEASE,
+    RUNTIME_ABI,
     SYD_SECCOMP,
+    check_components,
     digest,
     launcher_inputs,
+    provision_inputs,
     output,
     require,
     run,
@@ -169,6 +171,7 @@ def verify_files(
         desc["format"] == (preview.FORMAT if prerelease else "nahwa.uefi.dev/2")
         and desc.get("os_version") == preview.OS_VERSION
         and desc.get("runtime_version") == preview.RUNTIME_VERSION
+        and all(desc.get(key) == value for key, value in RUNTIME_ABI.items())
         and desc.get("base") == BASE
         and desc["platform"] == "tdx"
         and desc["profile"] == ("oci_gpu" if prerelease else "oci_h20")
@@ -208,6 +211,7 @@ def verify_files(
         inputs.get("mkosi") == BUILD
         and inputs.get("kernel") == KERNEL
         and inputs.get("driver") == DRIVER
+        and all(inputs.get(key) == value for key, value in RUNTIME_ABI.items())
         and (out / "boot/os-release").read_bytes() == os_release.encode(),
         "unexpected Ubuntu build inputs",
     )
@@ -432,9 +436,13 @@ def _readback(out, key, cert, work, desc, raw_digest, qcow_only, prerelease, nee
     if prerelease:
         preview.verify_catalog(rootfs)
         preview.check_tree(rootfs, work / "runtime", needles)
+    check_components(inputs)
+    if not prerelease:
+        preview.check_host_roles(rootfs)
     launcher_inputs(rootfs)
+    assets = provision_inputs(rootfs)
     require(
-        set((*MOUNT_INPUTS, *COMMANDS, *DRIVER_MOUNTS)) <= inputs["os"].keys(),
+        {*MOUNT_INPUTS, *ELF_INPUTS, *assets} == inputs["os"].keys(),
         "incomplete launcher input commitments",
     )
     for rel, expected in inputs["os"].items():

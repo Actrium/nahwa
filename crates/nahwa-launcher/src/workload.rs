@@ -2,6 +2,7 @@
 //! Separate processes own enrollment, Hyper, the supervisor and the Guest.
 mod authority;
 mod boot;
+pub(crate) use boot::cache_status;
 mod sessions;
 use crate::{
     assessment,

@@ -1,0 +1,22 @@
+[Unit]
+Description=Actrium resource pool agent
+Requires=actrium-check.service actrium-h20.service actr-confidential-broker.service
+After=actrium-check.service actrium-h20.service actr-confidential-broker.service network-online.target
+ConditionPathIsMountPoint=/data
+ConditionPathExists=/dev/tdx_guest
+
+[Service]
+Type=exec
+User=asp-agent
+Group=asp-agent
+WorkingDirectory=@ROOT@/agent
+ExecStart=@ROOT@/tools/agent/actr asp-agent run --root @ROOT@ --config @ROOT@/agent/config.toml
+Environment=HOME=/var/lib/asp-agent
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+PrivateDevices=yes
+ProtectSystem=strict
+BindPaths=@ROOT@/agent/state:/var/lib/asp-agent
+ReadWritePaths=/var/lib/asp-agent
+ProtectHome=yes

@@ -1,0 +1,388 @@
+//! The Agent owns its private key and uses the SDK enrollment protocol.
+//! Persist only the pool pin after validating the returned client identity.
+use super::*;
+use install::{directory, exact, exists, identity, read};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
+const AGENT: &str = "actr-asp-agent.service";
+const BROKER: &str = "actr-confidential-broker.service";
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+const SSL: &str = "/usr/bin/openssl";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Issued {
+    pool_id: Uuid,
+    certificate: String,
+}
+
+pub(super) fn credentials(
+    root: &Path,
+    owner: (u32, u32),
+    has_invitation: bool,
+) -> Result<Option<Uuid>> {
+    let pinned = root.join("control/pool.id");
+    let dir = root.join("agent/state");
+    let record = dir.join("agent-enrollment.json");
+    let key = dir.join("agent-key.pem");
+    if !exists(&record)? {
+        ensure!(
+            has_invitation && !exists(&pinned)?,
+            "missing issued pool identity"
+        );
+        if exists(&key)? {
+            // A crash may have persisted the key before the first response.
+            checked(
+                SSL,
+                &["pkey", "-noout", "-check", "-passin", "pass:"],
+                &read(&key, owner, 0o600, 8192)?,
+            )?;
+        }
+        return Ok(None);
+    }
+    let issued: Issued = serde_json::from_slice(&read(&record, owner, 0o600, 32768)?)?;
+    ensure!(!issued.pool_id.is_nil(), "invalid pool identity");
+    single_certificate(&issued.certificate)?;
+    if !has_invitation || exists(&pinned)? {
+        exact(
+            &pinned,
+            issued.pool_id.to_string().as_bytes(),
+            0o600,
+            0,
+            false,
+        )?;
+    }
+    let ca = root.join("control/agent-ca.pem");
+    let cert = issued.certificate.as_bytes();
+    let mut args = vec![
+        "verify",
+        "-no-CApath",
+        "-no-CAstore",
+        "-purpose",
+        "sslclient",
+        "-CAfile",
+        ca.to_str().context("invalid credential path")?,
+    ];
+    let expired = !run(SSL, &["x509", "-checkend", "0", "-noout"], cert)?
+        .status
+        .success();
+    if expired && has_invitation {
+        // Prove continuity of the old pool identity for recovery only.
+        // The expired certificate never counts as a successful enrollment.
+        args.push("-no_check_time");
+    }
+    checked(SSL, &args, cert)?;
+    let subject = checked(
+        SSL,
+        &["x509", "-subject", "-nameopt", "RFC2253", "-noout"],
+        cert,
+    )?;
+    let public = checked(SSL, &["x509", "-pubkey", "-noout"], cert)?;
+    let actual = checked(
+        SSL,
+        &["pkey", "-pubout", "-passin", "pass:"],
+        &read(&key, owner, 0o600, 8192)?,
+    )?;
+    ensure!(
+        subject == format!("subject=CN={}\n", issued.pool_id).as_bytes() && public == actual,
+        "mismatched Agent credentials"
+    );
+    if expired {
+        ensure!(has_invitation && exists(&pinned)?, "unapproved recovery");
+        Ok(None)
+    } else {
+        Ok(Some(issued.pool_id))
+    }
+}
+
+pub(super) fn render(template: &str, e: &Enrollment) -> Result<String> {
+    let body = template
+        .replace("@ROOT@", e.root().to_str().context("invalid root")?)
+        .replace("@SERVICE_UUID@", &e.service.to_string());
+    ensure!(
+        template.contains("@ROOT@") && !body.contains('@'),
+        "invalid unit template"
+    );
+    Ok(body)
+}
+
+pub(super) fn registration_template(source: &str) -> Result<()> {
+    let start = format!(
+        "ExecStart={AGENT_BIN} asp-agent run --root {LIMITED} --config {LIMITED}/agent/config.toml"
+    );
+    let bind = format!("BindPaths={LIMITED}/agent/state:/var/lib/asp-agent");
+    ensure!(
+        !source.contains(BROKER)
+            && !source.contains("/data")
+            && !source.contains('@')
+            && source
+                .lines()
+                .filter(|line| line.starts_with("ExecStart="))
+                .eq([start.as_str()])
+            && source.lines().any(|line| line == bind),
+        "unexpected registration unit"
+    );
+    Ok(())
+}
+
+fn units(e: &Enrollment, limited: bool) -> Result<()> {
+    let base = Path::new("/run/systemd/system");
+    ensure!(
+        base.canonicalize()? == base
+            && base.metadata()?.uid() == 0
+            && base.metadata()?.mode() & 0o022 == 0,
+        "untrusted runtime unit directory"
+    );
+    let names: &[&str] = if limited { &[AGENT] } else { &[BROKER, AGENT] };
+    if limited {
+        ensure!(!exists(&base.join(BROKER))?, "broker already installed");
+    }
+    for name in names {
+        let file = if limited {
+            "actr-enroll.service.in".to_string()
+        } else {
+            format!("{name}.in")
+        };
+        let template = Path::new("/usr/lib/actrium").join(file);
+        let source = read(&template, (0, 0), 0o644, 8192)?;
+        let source = std::str::from_utf8(&source)?;
+        let unit = if limited {
+            registration_template(source)?;
+            source.to_string()
+        } else {
+            render(source, e)?
+        };
+        exact(&base.join(name), unit.as_bytes(), 0o644, 0, true)?;
+    }
+    let paths: Vec<_> = names.iter().map(|n| base.join(n)).collect();
+    let mut args = vec!["verify"];
+    for path in &paths {
+        args.push(path.to_str().context("invalid unit location")?);
+    }
+    checked("/usr/bin/systemd-analyze", &args, &[])?;
+    checked(SYSTEMCTL, &["daemon-reload"], &[])?;
+    for name in names {
+        let expected = format!("/run/systemd/system/{name}\n");
+        let path = checked(
+            SYSTEMCTL,
+            &["show", "--value", "--property=FragmentPath", name],
+            &[],
+        )?;
+        ensure!(
+            path == expected.as_bytes(),
+            "unit hidden by other configuration"
+        );
+        let extra = checked(
+            SYSTEMCTL,
+            &["show", "--value", "--property=DropInPaths", name],
+            &[],
+        )?;
+        ensure!(
+            extra.iter().all(u8::is_ascii_whitespace),
+            "unexpected service override"
+        );
+    }
+    Ok(())
+}
+
+fn active(root: &Path, name: &str, expected: &str, owner: (u32, u32)) -> Result<()> {
+    let pid = checked(
+        SYSTEMCTL,
+        &["show", "--value", "--property=MainPID", name],
+        &[],
+    )?;
+    let pid = std::str::from_utf8(&pid)?.trim().parse::<u32>()?;
+    ensure!(pid > 1, "inactive service");
+    let dir = Path::new("/proc").join(pid.to_string());
+    let md = dir.metadata()?;
+    let current = dir.join("exe").metadata()?;
+    let pinned = root.join(expected).symlink_metadata()?;
+    ensure!(
+        (md.uid(), md.gid()) == owner
+            && (current.dev(), current.ino()) == (pinned.dev(), pinned.ino())
+            && fs::read_to_string(dir.join("cgroup"))? == format!("0::/system.slice/{name}\n"),
+        "unexpected service identity"
+    );
+    Ok(())
+}
+
+// The invitation must never reach the data volume, command line, environment
+// or journal. ASP accepts retries only for the same CSR during its lifetime.
+struct Invitation;
+impl Drop for Invitation {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(INVITE);
+    }
+}
+
+fn invitation(token: &str, group: u32) -> Result<Invitation> {
+    let base = volatile_root()?;
+    directory(&base.join("agent"), (0, group), 0o710, true)?;
+    let file = Path::new(INVITE);
+    ensure!(!exists(file)?, "stale registration input");
+    let guard = Invitation;
+    exact(file, token.as_bytes(), 0o640, group, true)?;
+    Ok(guard)
+}
+
+pub(super) fn start(e: &Enrollment, root: &Path) -> Result<()> {
+    let limited = root == Path::new(LIMITED);
+    ensure!(
+        limited || root == e.root(),
+        "unexpected registration directory"
+    );
+    let owner = identity("asp-agent")?;
+    let prior = credentials(root, owner, e.invitation.is_some())?;
+    units(e, limited)?;
+    let verify = || -> Result<()> {
+        if !limited {
+            active(root, BROKER, "tools/launcher/actr", (0, 0))?;
+        }
+        active(
+            root,
+            AGENT,
+            if limited {
+                AGENT_BIN
+            } else {
+                "tools/agent/actr"
+            },
+            owner,
+        )
+    };
+    let running = |name| -> Result<bool> {
+        let state = checked(
+            SYSTEMCTL,
+            &["show", "--value", "--property=ActiveState", name],
+            &[],
+        )?;
+        match state.as_slice() {
+            b"active\n" => Ok(true),
+            b"inactive\n" | b"failed\n" => Ok(false),
+            _ => anyhow::bail!("unstable service state"),
+        }
+    };
+    let pool = root.join("control/pool.id");
+    if running(AGENT)? || (!limited && running(BROKER)?) {
+        verify()?;
+        let id = prior.context("incomplete registration")?;
+        return exact(&pool, id.to_string().as_bytes(), 0o600, 0, false);
+    }
+    ensure!(!exists(Path::new(INVITE))?, "stale invitation");
+    let temporary = if prior.is_none() {
+        Some(invitation(
+            e.invitation.as_deref().context("fresh enrollment needed")?,
+            owner.1,
+        )?)
+    } else {
+        None
+    };
+    let start = || -> Result<()> {
+        if !limited {
+            checked(SYSTEMCTL, &["start", BROKER], &[])?;
+        }
+        checked(SYSTEMCTL, &["start", AGENT], &[])?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            verify()?;
+            if let Some(id) = credentials(root, owner, temporary.is_some())? {
+                ensure!(prior.is_none_or(|old| old == id), "wrong pool");
+                if temporary.is_some() {
+                    fs::remove_file(INVITE)?;
+                }
+                exact(&pool, id.to_string().as_bytes(), 0o600, 0, true)?;
+                return verify();
+            }
+            ensure!(Instant::now() < deadline, "registration timed out");
+            thread::sleep(Duration::from_secs(1));
+        }
+    };
+    if start().is_err() {
+        let stop: &[&str] = if limited {
+            &["stop", AGENT]
+        } else {
+            &["stop", AGENT, BROKER]
+        };
+        checked(SYSTEMCTL, stop, &[])?;
+        anyhow::bail!("agent registration did not complete");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn certificate_must_match_the_trusted_issuer_pool_and_agent_key() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let state = root.join("agent/state");
+    fs::create_dir_all(&state)?;
+    fs::create_dir(root.join("control"))?;
+    let owner = (state.metadata()?.uid(), state.metadata()?.gid());
+    assert!(credentials(&root, owner, false).is_err());
+    assert_eq!(credentials(&root, owner, true)?, None);
+    let id = Uuid::new_v4();
+    let key = checked(SSL, &["genpkey", "-algorithm", "ED25519"], &[])?;
+    let cert = checked(
+        SSL,
+        &[
+            "req",
+            "-new",
+            "-x509",
+            "-days",
+            "1",
+            "-key",
+            "/dev/stdin",
+            "-subj",
+            &format!("/CN={id}"),
+            "-addext",
+            "extendedKeyUsage=clientAuth",
+        ],
+        &key,
+    )?;
+    let raw = checked(SSL, &["x509", "-outform", "DER"], &cert)?;
+    let appended = STANDARD.encode(raw.repeat(2));
+    let mut joined = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in appended.as_bytes().chunks(64) {
+        joined.push_str(std::str::from_utf8(chunk)?);
+        joined.push('\n');
+    }
+    joined.push_str("-----END CERTIFICATE-----\n");
+    assert!(certificate(&joined));
+    assert!(single_certificate(&joined).is_err());
+    let save = |name: &str, bytes: &[u8]| -> Result<()> {
+        let path = state.join(name);
+        fs::write(&path, bytes)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    };
+    let enrollment = |id: Uuid| -> Result<()> {
+        let body = serde_json::json!({"pool_id":id,"certificate":std::str::from_utf8(&cert)?});
+        save("agent-enrollment.json", &serde_json::to_vec(&body)?)
+    };
+    save("agent-key.pem", &key)?;
+    enrollment(id)?;
+    assert!(credentials(&root, owner, true).is_err());
+    fs::write(root.join("control/agent-ca.pem"), &cert)?;
+    assert_eq!(credentials(&root, owner, true)?, Some(id));
+    assert!(credentials(&root, owner, false).is_err());
+    if owner == (0, 0) {
+        let pin = root.join("control/pool.id");
+        exact(&pin, id.to_string().as_bytes(), 0o600, 0, true)?;
+        assert_eq!(credentials(&root, owner, false)?, Some(id));
+        fs::write(&pin, Uuid::new_v4().to_string())?;
+        assert!(credentials(&root, owner, false).is_err());
+        fs::remove_file(&pin)?;
+    }
+    enrollment(Uuid::new_v4())?;
+    assert!(credentials(&root, owner, true).is_err());
+    enrollment(id)?;
+    save(
+        "agent-key.pem",
+        &checked(SSL, &["genpkey", "-algorithm", "ED25519"], &[])?,
+    )?;
+    assert!(credentials(&root, owner, true).is_err());
+    Ok(())
+}

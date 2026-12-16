@@ -1,0 +1,17 @@
+[Unit]
+Description=Actrium confidential workload broker
+Requires=actrium-check.service actrium-h20.service
+After=actrium-check.service actrium-h20.service
+ConditionPathIsMountPoint=/data
+ConditionPathExists=/dev/tdx_guest
+
+[Service]
+Type=exec
+User=root
+Group=root
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/tools/launcher/actr confidential broker --root @ROOT@ --service @SERVICE_UUID@
+Environment=HOME=@ROOT@/home TMPDIR=@ROOT@/server-tmp
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0

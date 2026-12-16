@@ -6,11 +6,12 @@ Phase 1 qualifies managed remote attestation and public-scope inference on an ap
 
 ### Phase 1 End-to-end remote attestation
 
-Qualify the signed local archive, protected launch, managed Service registration, direct accelerator assignment and signed `runtime-admission` together. Establish a separate Viewer identity and prove serving and lifecycle behavior before closing end-to-end acceptance.
+Qualify signed Service delivery, protected launch, managed Service registration, direct accelerator assignment and signed `runtime-admission` together. Establish a separate Viewer identity and prove serving and lifecycle behavior before closing end-to-end acceptance.
 
 | Check | Pass condition |
 | --- | --- |
 | Supply chain | Bind the current signed operator approval, whole archive, OCI and runtime layers, model index, approved workload and platform references. Reject any substitution. |
+| Artifact delivery | Check an approved ACTR Package cache miss, a local cache hit and the complete digest and signature on both paths. Deny origin, CA or artifact link substitution. |
 | Placement and isolation | Match ASP operation, deployment revision and slot. Verify the measured Guest, private device nodes, cgroup controls, filesystem views and allowed egress. |
 | Registration and challenge | Check the registered Actor credential and the appropriate role-specific proofs. Consume a fresh challenge and verify the original bound reports. |
 | `runtime-admission` | Verify the Realm signature and exact scope of a current `default-v1` grant. Keep model reads unavailable until admission, then check engine identity against the live placement. |
@@ -25,22 +26,22 @@ Retain the approved profile, component versions, artifact and model commitments,
 
 ### Phase 2 Actrium OS migration
 
-The Actrium OS 0.1.0-rc.1 workflow uses Ubuntu 24.04 and mkosi 26 for offline assembly, signed UKI, separate integrity for the OS and independently versioned Runtime, independent readback and isolated QEMU. Qualify NVMe and virtio Secure Boot and negative boot cases against the exact image used for release. Native CVM support requires separate qualification.
+Actrium OS `0.1.0-alpha.2` uses Ubuntu 24.04 and mkosi 26 for offline assembly. A signed UKI binds separate verity roots for the OS and its embedded, independently signed Runtime. Both ship as one [complete release](runtime-update.md). Qualify NVMe and VirtIO Secure Boot and negative boot cases against the exact candidate. Native CVM support requires separate qualification.
 
 | Gate | Scope and evidence |
 | --- | --- |
 | G0 · Inputs | Verify the pinned Ubuntu Noble packages, mkosi tools, build configuration, independently approved signing anchors and complete component inventory. |
 | G1 · Assembly | Rebuild the root offline and verify users, units, libraries, policy, signed Runtime and release boundary. Inspect files and read back the signed disk independently. |
-| G2 · QEMU | Exercise isolated UEFI and Secure Boot, UKI, both integrity roots, signed OCI smoke where applicable, and failure on damaged, missing or ambiguous inputs. |
-| G3 · Native CVM | Boot the exact image on a fresh canary and verify trusted boot, quote references, fresh enrollment and rejection of prior keys and references. |
+| G2 · QEMU | Require the 12 baseline boot checks. A new build adds 12 offline provisioning boots across 11 scenarios. Verify preparation, same-volume restart, unavailable storage, invalid authorizations and unchanged protected volumes. QEMU makes no registration or hardware claim. |
+| G3 · Native CVM | Boot the exact image on a fresh canary. Verify trusted boot, quote references, signed provisioning, fresh enrollment and rejection of prior keys and references. Check registration without storage separately from workload-capable enrollment. |
 | G4 · Native accelerator | Qualify direct device grants, attributed inference, real evidence, encrypted RPC and cleanup on that natively booted image. |
-| G5 · Release | Repeat approved clean builds, pin signed artifacts and references, check recovery and support rollback without reviving stale authority. |
+| G5 · Release | Repeat approved clean builds, pin signed artifacts and references, check whole-image recovery and rollback without reviving stale authority. Complete privacy and redistribution reviews before distributing binaries. |
 
 An extracted-userspace check uses the running host kernel and driver. Its results apply to that environment. Verify native image measurements on a separately booted canary. [Build gates](../images/actrium-os/BUILD.md#5-implementation-milestones-and-stop-conditions) · [Image acceptance](../images/actrium-os/README.md#image-acceptance)
 
 ## Actrium OS release record
 
-Use the image's independent public anchors and expected release digest. Verify `actrium-os-0.1.0-rc.1-x86_64.qcow2`, signed release and Runtime manifests, UKI, both integrity roots, staged components and effective boot components through disk readback. Record the two phase boundaries and attach the scoped public compatibility and qualification results. Require a new instance when changing measured Runtime or release inputs. [Operator build and verification instructions](../images/actrium-os/dev/PRERELEASE.md)
+Use the image's independent public anchors and expected release digest. Verify `actrium-os-0.1.0-alpha.2-x86_64.qcow2`, signed release and Runtime manifests, UKI, both integrity roots, staged components and effective boot components through disk readback. Keep both phases' acceptance records, generated inputs, logs and hardware observations in the operator-controlled environment. Only reviewed source and synthetic test logic may be public. Binary artifacts remain restricted to private development until independently approved. Require a new instance when changing measured Runtime or release inputs. [Operator build and verification instructions](../images/actrium-os/dev/PRERELEASE.md)
 
 ## Hardware record
 
@@ -50,6 +51,9 @@ Collect the exact product, memory and firmware versions, CPU TEE kind, kernel an
 
 | Condition | Expected outcome |
 | --- | --- |
+| Invalid signature, expired delegation or mismatched OS root on the configuration disk | Refuse authorization before service-volume writes or registration. |
+| No storage authorization, missing, occupied, substituted, unformatted or undersized volume | Preserve existing data. With valid enrollment credentials, expect `registered-storage-offline`, zero storage and an empty profile list. Reject placement and keep the broker stopped. Cold restart needs new credentials. |
+| An authorized cache miss without a trusted source, changed link, wrong CA or corrupt cached object | Reject delivery. Never select another origin or serve unchecked bytes. |
 | Wrong archive, publisher, package selection, OCI or runtime layer, model file or signed resource range | Reject launch or fence the active grant. |
 | Missing permission, stale lease, unsupported CDI input or mismatched device | Expose no accelerator. |
 | Good CPU quote with missing, stale or invalid GPU evidence | Deny admission. |
@@ -63,4 +67,4 @@ Collect the exact product, memory and firmware versions, CPU TEE kind, kernel an
 
 ## Operational follow-up
 
-Reconcile durable GPU leases after node loss and confirm cleanup before releasing a slot. Candidate publication does not close native gates. Keep each signed release and reference set separately pinned. Stage promotion only after the complete qualification required for the deployment.
+Reconcile durable GPU leases after node loss and confirm cleanup before releasing a slot. Local image verification leaves native gates open. Keep each signed release and reference set separately pinned. Stage promotion only after the complete qualification required for the deployment.

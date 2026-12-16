@@ -21,7 +21,9 @@ NOTICE = re.compile(r"^(?:licen[cs]e|copying|copyright|notice|authors|unlicense|
 MIB = 1 << 20
 BINS = {
     "runtime": {"actr": "nahwa-runtime"},
-    "agent": {"nahwa-asp-agent": "nahwa-asp-agent", "jit-guard": "nahwa-asp-agent"},
+    "agent": {"actr": "nahwa-runtime"},
+    "provision": {"nahwa-provision": "nahwa-provision"},
+    "launcher": {"actr": "nahwa-runtime", "jit-guard": "nahwa-runtime"},
     "collector": {"nahwa-collector": "nahwa-collector"},
     "supervisor": {"actr-oci-supervisor": "actr-hyper"},
     "syd": {"syd-oci": "syd"},
@@ -81,10 +83,13 @@ def locked(data):
     return entries
 
 
-def active(path, entries, binaries):
+def active(path, entries, binaries, role=None):
     """Only consume Cargo IDs and features. Do not echo diagnostics or use paths from messages."""
     selected = {}
     found = set()
+    host = False
+    profile = "launcher" if role == "guard" else role
+    has_cli = "actr" in binaries
     done = False
     for line in raw(path, 64 * MIB).splitlines():
         row = json.loads(line)
@@ -111,24 +116,34 @@ def active(path, entries, binaries):
         features = row["features"]
         require(isinstance(features, list) and all(re.fullmatch(r"[a-zA-Z0-9_.+-]+", f)
                                                   for f in features), "invalid feature name")
+        if name == "actr-cli":
+            require(set(features) == {"host"}, "development CLI in image build")
+            host = True
+        if name == "nahwa-runtime":
+            require(profile in ("runtime", "agent", "launcher") and features == [profile],
+                    "unexpected service role")
+        require(name not in ("nahwa-operator", "nahwa-appraiser"),
+                "operator or appraisal dependency in image build")
+        if name == "nahwa-provision":
+            require(profile == "provision" and not features, "unexpected provisioning features")
         selected[key] = sorted(set(selected.get(key, ())).union(features))
         target = row["target"]
         binary = target["name"]
-        if target["kind"] == ["bin"] and binary in binaries:
-            require(row.get("executable") and name == binaries[binary] and binary not in found,
+        if target["kind"] == ["bin"]:
+            require(binary in binaries and row.get("executable")
+                    and name == binaries[binary] and binary not in found,
                     "invalid binary in build record")
             required = {
-                "actr": {"runtime"},
-                "nahwa-asp-agent": {"launcher"},
+                "actr": {profile},
                 "jit-guard": {"launcher"},
                 "actr-oci-supervisor": {"oci-engine"},
                 "syd-oci": {"oci", "log"},
             }
             require(required.get(binary, set()).issubset(features)
-                    and (binary not in ("actr", "syd-oci") or "default" not in features)
-                    and (binary != "actr" or "operator" not in features),
+                    and (binary != "syd-oci" or "default" not in features),
                     "wrong target features")
             found.add(binary)
+    require(not has_cli or host, "missing host CLI dependency")
     require(done and found == binaries.keys() and any(entries[k] for k in selected),
             "incomplete build record")
     return selected
@@ -200,6 +215,11 @@ def inventory(args, dest=None):
     for field in ("actrium_revision", "dstack_revision"):
         require(re.fullmatch("[a-f0-9]{40}", config[field]), "invalid public revision pin")
     require(config["target"] == "x86_64-unknown-linux-gnu", "unexpected build target")
+    embedded = config["runtime_bundle"]
+    require(embedded["delivery"] == "embedded" and embedded["upgrade"] == "replace-image"
+            and embedded["version"] == config["os_version"]
+            and embedded["features"] == ["runtime"] and embedded["default_features"] is False,
+            "expected an image-bound Runtime")
     syd = "syd-" + config["sandbox"]["syd_version"]
     require(re.fullmatch("syd-" + VERSION, syd), "invalid sandbox version")
     blob = raw(args.cache / (syd + ".crate"), 128 * MIB)
@@ -212,7 +232,7 @@ def inventory(args, dest=None):
     }
     jobs = {k: dict(v) for k, v in BINS.items()}
     if (args.records / "guard.jsonl").exists():
-        jobs["guard"] = {"jit-guard": jobs["agent"].pop("jit-guard")}
+        jobs["guard"] = {"jit-guard": jobs["launcher"].pop("jit-guard")}
     registry = {syd: args.syd_sha256}
     builds = {}
     for job, bins in jobs.items():
@@ -221,7 +241,10 @@ def inventory(args, dest=None):
         if job == "syd" and args.syd_deps:
             selected = dep_info(args.syd_deps, entries, syd)
         else:
-            selected = active(args.records / (job + ".jsonl"), entries, bins)
+            selected = active(args.records / (job + ".jsonl"), entries, bins, role=job)
+        if "nahwa-runtime" in bins.values():
+            require("nahwa-runtime-" + embedded["version"] in selected,
+                    "Runtime build does not match image version")
         for key in selected:
             if entries[key]:
                 require(registry.setdefault(key, entries[key]) == entries[key],
@@ -310,6 +333,7 @@ def project_source(data, project, summary):
     if project == "actrium":
         needed.update({"Cargo.toml", "Cargo.lock", "THIRD_PARTY_NOTICES.md",
                        "crates/actr-hyper/src/bin/actr_oci_supervisor.rs",
+                       "crates/actr-cli/src/host.rs", "crates/actr-cli/src/host/parser.rs",
                        "crates/asp-agent/src/lib.rs"})
     else:
         needed.add("dstack/Cargo.toml")
@@ -404,13 +428,20 @@ def verify_inputs(data):
     pins = source["source_pins"]
     paths = {
         "actr-oci-supervisor": "opt/actr/bin/actr-oci-supervisor",
-        "nahwa-asp-agent": "usr/local/bin/nahwa-asp-agent",
+        "actr-agent": "opt/actr/agent/actr",
+        "actr-launcher": "opt/actr/launcher/actr",
+        "nahwa-provision": "usr/local/libexec/nahwa-provision",
         "jit-guard": "usr/local/libexec/jit-guard",
         "nahwa-collector": "usr/local/libexec/nahwa-collector",
         "libseccomp.so.2": "opt/actr/lib/libseccomp.so.2",
         "syd-oci": "opt/actr/bin/syd-oci",
     }
     require(set(pins) == set(paths) | {"actr"}, "unknown or missing binaries")
+    require(all(path in paths.values() for path in source["os"] if path.startswith("opt/actr/")),
+            "unexpected installed Runtime component")
+    roles = ("actr", "actr-agent", "actr-launcher", "nahwa-provision")
+    require(len({pins[k] for k in roles}) == len(roles),
+            "expected distinct service role pins")
     final = {key: pin(source["os"][path]) for key, path in paths.items()}
     final["actr"] = pin(source["runtime"])
     for name, digest in pins.items():

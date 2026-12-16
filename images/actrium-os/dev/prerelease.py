@@ -14,7 +14,7 @@ def versions():
     spec = tomllib.loads(source.read_text())
     values = spec["os_version"], spec["runtime_bundle"]["version"]
     for value in values:
-        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?", value):
+        if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-(?:alpha|rc)\.[1-9][0-9]*)?", value):
             raise ValueError("invalid release version")
     return values
 
@@ -33,18 +33,26 @@ OS_RELEASE = (
 MASKED = (
     "actrium-dev-ssh.service",
     "asp-agent.service",
-    "asp-workload@.service",
     "debug-shell.service",
     "emergency.service",
     "rescue.service",
-    "systemd-networkd.service",
-    "systemd-networkd.socket",
-    "systemd-resolved.service",
-    "systemd-timesyncd.service",
     "ssh@.service",
     "sshd.service",
     "sshd.socket",
 )
+NETWORK_UNITS = (
+    "systemd-networkd.service",
+    "systemd-networkd.socket",
+    "systemd-resolved.service",
+    "systemd-timesyncd.service",
+)
+NETWORK_ALIASES = tuple(f"dbus-org.freedesktop.{name}1.service"
+                        for name in ("network", "resolve", "timesync"))
+NETWORK_GATE = "[Unit]\nConditionPathExists=/run/actrium/network-authorized\n"
+GATE_FILE = "90-actrium-authorization.conf"
+PROVISION = "usr/local/libexec/nahwa-provision"
+PROVISION_UNIT = "actrium-provision.service"
+TEMPLATES = ("actr-enroll.service.in", "actr-asp-agent.service.in", "actr-confidential-broker.service.in")
 OMIT = (
     "etc/ssh",
     "etc/shadow-",
@@ -69,7 +77,20 @@ OMIT = (
     "var/lib/systemd/credential.secret",
     "var/lib/dbus/machine-id",
 )
+# The enrolled agent and broker use separately provisioned units. Static
+# workload templates would conflict with the broker's transient units.
+HOST_ROLES = {
+    "actr-agent": "opt/actr/agent/actr",
+    "actr-launcher": "opt/actr/launcher/actr",
+}
 FORBIDDEN = (
+    *(f"{prefix}/{unit}" for prefix in ("etc/systemd/system", "usr/lib/systemd/system")
+      for unit in ("actr-asp-agent.service", "actr-confidential-broker.service", "asp-workload@.service")),
+    "opt/actr/manager",
+    "opt/actr/operator",
+    *(f"{prefix}/actr-runtime-update.service" for prefix in ("etc/systemd/system", "usr/lib/systemd/system")),
+    "run/actrium/network-authorized",
+    "run/actrium/provision.state",
     "etc/actrium/operator.pub",
     "etc/actrium/sshd_config",
     "etc/asp/agent.toml",
@@ -130,6 +151,71 @@ def check_keys(keys):
             raise ValueError("unprotected signing key")
     if os.path.lexists(keys / "operator.pub"):
         raise ValueError("prerelease forbids an SSH operator key")
+
+
+def network_links(tree):
+    for prefix in ("etc/systemd/system", "usr/lib/systemd/system"):
+        base = tree / prefix
+        if not base.exists():
+            continue
+        if base.resolve(strict=True) != base.absolute():
+            raise ValueError("unsafe systemd directory")
+        for pattern in ("*.wants", "*.requires", "*.upholds"):
+            for folder in base.glob(pattern):
+                if folder.is_symlink() or not folder.is_dir():
+                    raise ValueError("invalid unit dependency directory")
+                for item in folder.iterdir():
+                    names = {item.name}
+                    if item.is_symlink():
+                        names.add(item.readlink().name)
+                    if names.intersection((*NETWORK_UNITS, *NETWORK_ALIASES)) or any(
+                            name.startswith("systemd-networkd-wait-online") for name in names):
+                        yield item
+
+
+def network_policy(tree):
+    """Keep network services available but require explicit, volatile authorization."""
+    for item in network_links(tree):
+        if not item.is_symlink():
+            raise ValueError("unexpected network dependency")
+        item.unlink()
+    base = tree / "etc/systemd/system"
+    for name in NETWORK_UNITS:
+        path = base / name
+        if path.is_symlink() and path.readlink() == Path("/dev/null"):
+            path.unlink()
+        if os.path.lexists(path):
+            raise ValueError("unexpected network unit override")
+        directory = base / (name + ".d")
+        directory.mkdir(mode=0o755, exist_ok=True)
+        if directory.resolve(strict=True) != directory.absolute():
+            raise ValueError("unsafe authorization directory")
+        with (directory / GATE_FILE).open("x") as f:
+            f.write(NETWORK_GATE)
+        (directory / GATE_FILE).chmod(0o644)
+    resolver = tree / "etc/resolv.conf"
+    if resolver.is_symlink() or resolver.is_file():
+        resolver.unlink()
+    resolver.symlink_to("../run/systemd/resolve/stub-resolv.conf")
+
+
+def check_network_policy(tree):
+    base = tree / "etc/systemd/system"
+    if any(network_links(tree)) or any((tree / "etc/systemd/network").glob("*.network")):
+        raise ValueError("network autostart forbidden")
+    for name in NETWORK_UNITS:
+        path = base / (name + ".d") / GATE_FILE
+        unit = tree / "usr/lib/systemd/system" / name
+        if (os.path.lexists(base / name) or not unit.is_file()
+                or unit.resolve(strict=True) != unit.absolute()
+                or path.resolve(strict=True) != path.absolute()
+                or {entry.name for entry in path.parent.iterdir()} != {GATE_FILE}
+                or not path.is_file() or path.stat().st_mode & 0o022
+                or path.read_text() != NETWORK_GATE):
+            raise ValueError("invalid network authorization gate")
+    resolver = tree / "etc/resolv.conf"
+    if not resolver.is_symlink() or resolver.readlink() != Path("../run/systemd/resolve/stub-resolv.conf"):
+        raise ValueError("unexpected resolver link")
 
 
 def masks(tree):
@@ -394,6 +480,49 @@ def blocks(file):
             overlap = block[-1024:]
 
 
+def agent_identity(tree):
+    for path in (tree / "etc/passwd", tree / "etc/group"):
+        md = path.lstat()
+        if (path.resolve(strict=True) != path.absolute() or not stat.S_ISREG(md.st_mode)
+                or md.st_mode & 0o022 or md.st_size > 1 << 20):
+            raise ValueError("untrusted ASP account database")
+    accounts = [row.split(":") for row in (tree / "etc/passwd").read_text().splitlines()
+                if row.startswith("asp-agent:")]
+    groups = [row.split(":") for row in (tree / "etc/group").read_text().splitlines()
+              if row.startswith("asp-agent:")]
+    if (len(accounts) != 1 or len(accounts[0]) != 7 or len(groups) != 1
+            or len(groups[0]) != 4 or groups[0][2] != accounts[0][3]
+            or not all(re.fullmatch("[1-9][0-9]{0,9}", i) for i in accounts[0][2:4])):
+        raise ValueError("invalid ASP identity")
+    uid, gid = map(int, accounts[0][2:4])
+    if max(uid, gid) >= 2**32 - 1:
+        raise ValueError("invalid ASP identity")
+    return uid, gid
+
+
+def check_host_roles(tree):
+    provision = tree / PROVISION
+    meta = provision.lstat()
+    if (provision.absolute() != provision.resolve(strict=True)
+            or not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or not meta.st_size
+            or stat.S_IMODE(meta.st_mode) != 0o700 or meta.st_uid != os.geteuid()
+            or meta.st_gid != os.getegid()):
+        raise ValueError("unsafe provisioning executable")
+    agent_gid = agent_identity(tree)[1]
+    for name, path in HOST_ROLES.items():
+        program = tree / path
+        if (program.parent.resolve(strict=True) != tree.resolve() / Path(path).parent
+                or program.parent.stat().st_mode & 0o022
+                or {entry.name for entry in program.parent.iterdir()} != {"actr"}):
+            raise ValueError("unexpected role directory")
+        meta = program.lstat()
+        mode, gid = (0o750, agent_gid) if name == "actr-agent" else (0o700, os.getegid())
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or not meta.st_size
+                or stat.S_IMODE(meta.st_mode) != mode or meta.st_gid != gid
+                or meta.st_uid != os.geteuid()):
+            raise ValueError("unsafe host role executable")
+
+
 def check_tree(tree, runtime, needles):
     for rel in (*OMIT, *FORBIDDEN):
         if os.path.lexists(tree / rel):
@@ -422,7 +551,7 @@ def check_tree(tree, runtime, needles):
     programs = tree / "usr/local/bin"
     if (
         programs.resolve(strict=True) != tree.resolve(strict=True) / "usr/local/bin"
-        or {p.name for p in programs.iterdir()} != {"actr", "nahwa-asp-agent"}
+        or {p.name for p in programs.iterdir()} != {"actr"}
     ):
         raise ValueError("unexpected OS launcher inventory")
     alias = programs / "actr"
@@ -431,13 +560,11 @@ def check_tree(tree, runtime, needles):
     runtime_files = {p.relative_to(runtime).as_posix() for p in runtime.rglob("*")}
     if runtime_files != {"bin", "bin/actr"} or (runtime / "bin").is_symlink():
         raise ValueError("extra runtime content")
-    for program in (programs / "nahwa-asp-agent", runtime / "bin/actr"):
-        md = program.lstat()
-        if (
-            not stat.S_ISREG(md.st_mode) or md.st_nlink != 1 or not md.st_size
-            or not md.st_mode & 0o111 or md.st_mode & 0o6022
-        ):
-            raise ValueError("unsafe trusted program")
+    check_host_roles(tree)
+    md = (runtime / "bin/actr").lstat()
+    if (not stat.S_ISREG(md.st_mode) or md.st_nlink != 1 or not md.st_size
+            or stat.S_IMODE(md.st_mode) != 0o755 or md.st_uid != os.geteuid()):
+        raise ValueError("unsafe trusted Runtime")
     for root in (tree, runtime):
         for entry in root.rglob("*"):
             rel = entry.relative_to(root)

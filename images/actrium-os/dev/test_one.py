@@ -108,6 +108,16 @@ release_sha256 = "{'a' * 64}"
         self.assertNotIn("keys", str(cmd))
         self.assertIn("--reuid=1001", cmd)
         self.assertIn("--regid=1002", cmd)
+        self.assertLess(cmd.index("--no-new-privs"), cmd.index("bwrap"))
+        self.assertIn("--unshare-user", cmd)
+        self.assertNotIn("--cap-add", cmd)
+        self.assertEqual(cmd[cmd.index("--cap-drop") + 1], "ALL")
+
+    def test_never_mount_the_emulator_view_in_the_host_namespace(self):
+        with patch("os.stat") as stat:
+            stat.return_value.st_ino = 1
+            with self.assertRaisesRegex(ValueError, "private mount namespace"):
+                cli["view"](self.root, self.root / "state")
 
     def test_no_publication_when_only_reverifying_a_download(self):
         run = cli["qualify"]

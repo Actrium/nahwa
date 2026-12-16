@@ -5,8 +5,10 @@ The [operator guide](dev/PRERELEASE.md) describes the supported
 `./actrium-os verify --config "$VERIFY_CONFIG"` commands.
 Use [runtime.toml](runtime.toml) as the reviewed build contract.
 The output is an unenrolled UEFI candidate for a separate canary.
-Actrium OS and its independently versioned Runtime are both
-`0.1.0-rc.1`. Native acceptance remains open.
+Actrium OS and its embedded Runtime are both `0.1.0-alpha.2`. The Runtime
+has its own signed manifest and integrity mapping. The complete OS disk
+is the only upgrade unit. Native acceptance remains open. Reviewed source
+may be public. The executable artifacts remain private development inputs.
 
 ## 1. Select the build
 
@@ -52,7 +54,7 @@ Pin the following together in the private build record.
 * The mkosi source revision, configuration, target architecture, Ubuntu
   snapshot, package manifests, source epoch, kernel and matching module
   sources, headers and build tools.
-* The public Actrium and private Nahwa source revisions, dependency locks,
+* The approved Actrium and Nahwa source revisions, dependency locks,
   toolchain, CPU target, linker inputs, Runtime features and remapping
   of build paths.
 * Reviewed binaries and libraries, driver files and firmware, QEMU tools,
@@ -70,11 +72,11 @@ running system into the guest.
 | --- | --- |
 | Base and tools | mkosi resolves the Ubuntu guest and tools package sets against the same snapshot and records the package inventories. |
 | Guest customization | The [offline assembly project](mkosi/assembly/) selects the prerelease configuration, applies the reviewed guest tree and runs the mkosi finalization hook. Only target files belong in the output directory. |
-| Launch inputs | The builder verifies seven component digests, module compatibility and target ELF resolution. OS and Runtime remain separate. The target loader checks the Runtime and protected agent commands before sealing. |
+| Launch inputs | The builder verifies [nine component pins](dev/README.md#prepared-components), module compatibility and target ELF resolution. The target loader checks the Runtime, Agent and Launcher profiles before sealing. |
 | Sealing | The assembler creates two SquashFS payloads, computes independent verity roots, signs the Runtime manifest and places the two roots and Runtime commitment in early userspace. |
 | UEFI | The matching tools tree runs `ukify build` with Secure Boot signing. The signed PE commits to the pinned kernel, initramfs, command line and OS identity. |
 | Disk | `systemd-repart` consumes [declarative partition definitions](mkosi/repart.d/). It creates the GPT and EFI System Partition and copies the presealed data partitions. The only target is a new regular image file. |
-| Delivery | `qemu-img` converts the sparse RAW to a stand-alone QCOW2. The builder signs the release manifest, independently reads the disk back, boots disposable VMs, then exports the approved files. |
+| Delivery | `qemu-img` converts the sparse RAW to a stand-alone QCOW2. The builder signs the release manifest, independently reads the disk back, runs 12 baseline cases and 12 provisioning boots, then exports the approved files locally. |
 
 ### Kernel and firmware
 
@@ -87,13 +89,21 @@ Never install guest modules into the builder or change its boot order.
 
 ### Runtime and sandbox
 
-The OS contains the protected agent, collector, OCI supervisor, JIT
-guard, Syd and its private library. The separate Runtime contains
+The OS contains separate `actr` builds for the `agent` and `launcher`
+profiles, the Provisioner, Collector, OCI Supervisor, JIT guard, Syd and
+its private library. mkosi assigns the Agent binary to `root:asp-agent`
+with mode `0750` and restricts the Launcher and Provisioner to `root:root`
+with mode `0700`. The signed release binds executable digests, paths,
+the role probe, network gates and unit templates via `inputs.json`.
+The embedded Runtime contains
 `bin/actr` built from `nahwa-runtime` with only the `runtime` feature.
 The same executable supplies `actr version` and `actr oci managed-relay`.
-Keep the Runtime and supervisor revisions compatible. Updating a Runtime
-requires a newly verified binding, a new signed UKI and a new release
-manifest. A matching OS hash alone cannot authorize a new Runtime.
+Build the three profiles from the same approved checkout against the SDK
+revision in [runtime.toml](runtime.toml). Check the Hyper version and
+revision reported by the Runtime against the release and input manifests.
+A change to the Runtime, Agent or Launcher requires a new complete image,
+a new signed UKI and an approved measurement baseline. Never replace a
+single executable on the service volume to perform an upgrade.
 
 The image includes the x86-64 ELF interpreter and libraries for isolated
 unpack. Syd uses a reviewed private libseccomp at
@@ -137,6 +147,35 @@ hash starts after the padded OS payload. The Runtime hash starts at
 offset zero on its own partition. Both filesystems mount read-only.
 Invalid parameters, duplicate labels, bad signatures or damaged data
 stop the boot. The early boot path has no recovery shell.
+
+### Authorized first boot
+
+After the immutable OS and Runtime checks, `actrium-check.service` checks
+role separation, device prerequisites and offline defaults.
+`actrium-h20.service` is conditional on the TDX device.
+`actrium-provision.service` requires the local check and runs after the
+hardware probe. Without media, the guest stays offline. With external
+authorization the Rust provisioner verifies the release authority's
+delegation and the operator's signed seed before inspecting optional
+storage. Only `enroll` can open the volatile network gate. Workload-capable
+enrollment requires TDX and a successful accelerator check. Limited
+registration conveys no hardware qualification. `prepare` runs offline,
+including in QEMU. Neither mode grants application admission.
+
+An absent, uninitialized, occupied or undersized volume cannot block
+registration with valid credentials. The Agent then uses volatile state
+under `/run/actrium/registration`, reports zero storage and cannot request
+workload launches. The broker remains stopped. Deployment requires a
+user-authorized volume. A missing service archive can be fetched from
+ACTR Package. Both cached and downloaded bytes must match the approved
+deployment digest and signature before use.
+
+The OS includes ext4 and VirtIO networking support. Networkd, its socket,
+resolved and timesyncd have no automatic activation links and require a
+volatile authorization marker. A signed network policy selects a single
+NIC and supplies DNS and NTP settings under `/run/systemd`. Operator login
+services remain disabled. See [the provisioning contract](PROVISIONING.md)
+for selection, failure behavior and the separately authenticated Agent.
 
 ### Boot contract
 
@@ -188,7 +227,7 @@ evidence. Only Loran Verifier can make a live decision.
 | --- | --- |
 | G0 · Configuration | Pinned mkosi and Ubuntu snapshot, matching package and build-tool inventories, rejected input substitutions. |
 | G1 · Staging | Reviewed binary digests, driver ABI, target loader checks, separate Runtime, locked identities and credential exclusions. |
-| G2 · Isolated boot | Independent disk readback and disposable QEMU successes and rejections. Record any OCI fixtures exercised separately. A boot-only test does not establish a working service. |
+| G2 · Isolated boot | Independent disk readback and the [QEMU matrix](dev/README.md#disposable-boots). Verify offline preparation, restart, unavailable storage and unchanged disks for rejected or unusable fixtures on new builds. No real enrollment or inference occurs. |
 | G3 · Native CVM | A new candidate boot, externally approved firmware and measurements, fresh enrollment and authenticated CPU evidence. Reject earlier credentials and references. |
 | G4 · Native accelerator | Verified device assignment, CUDA, lease fencing and a complete signed workload through ASP and the authenticated Front. Repeat renewal, cancellation, revocation and teardown. |
 | G5 · Promotion | Independent clean rebuild comparison, approved OS and Runtime pair, tested revocation and rollback, license review and explicit distribution approval. |
