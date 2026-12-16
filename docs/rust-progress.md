@@ -9,8 +9,8 @@ Use Rust 1.95 or newer, Cargo, protoc and separate Actrium and Nahwa source tree
 ```sh
 # ACTRIUM names a new, empty destination outside the Nahwa checkout.
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 71901bdffe63be30247bcff5fb74c03621e6c0de
-git -C "$ACTRIUM" checkout --detach 71901bdffe63be30247bcff5fb74c03621e6c0de
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 8b8cacc53b557261eb8bc0e3cc5b95154515f1aa
+git -C "$ACTRIUM" checkout --detach 8b8cacc53b557261eb8bc0e3cc5b95154515f1aa
 scripts/link-actrium.sh "$ACTRIUM"
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings

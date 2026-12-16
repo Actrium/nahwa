@@ -181,7 +181,8 @@ impl Boot {
         ensure!(
             inventory.digest() == deployment.inventory
                 && hex_bytes::<32>(&inventory.device)? == deployment.device
-                && inventory.tool("nahwa-asp-agent")?
+                && std::env::current_exe()? == root.join("tools/launcher/actr")
+                && inventory.tool("launcher/actr")?
                     == trusted_file_digest(&std::env::current_exe()?, 0)?,
             "host or launcher changed"
         );

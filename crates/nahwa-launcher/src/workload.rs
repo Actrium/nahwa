@@ -331,6 +331,7 @@ pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
     let released = slot.shutdown(drained.is_ok()).await;
     drained?;
     released.context("release exclusive accelerator")?;
+    crate::control::release_notice(&b.root, &b.snapshot)?;
     eprintln!("Accelerator released after complete drain");
     result
 }

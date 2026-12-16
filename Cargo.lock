@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "actr-cli"
+version = "0.13.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "uuid",
+]
+
+[[package]]
 name = "actr-config"
 version = "0.13.0"
 dependencies = [
@@ -3665,7 +3674,6 @@ dependencies = [
  "asp-agent",
  "asp-protocol",
  "clap",
- "libc",
  "nahwa-launcher",
  "rustix 1.1.6",
  "serde",
@@ -3816,8 +3824,9 @@ dependencies = [
 
 [[package]]
 name = "nahwa-runtime"
-version = "0.1.0-rc.1"
+version = "0.1.0-alpha.1"
 dependencies = [
+ "actr-cli",
  "actr-config",
  "actr-framework",
  "actr-hyper",
@@ -3825,14 +3834,17 @@ dependencies = [
  "actr-protocol",
  "actr-service-compat",
  "anyhow",
+ "asp-agent",
  "async-trait",
  "base64 0.22.1",
- "clap",
  "ed25519-dalek 3.0.0",
  "hex",
  "libc",
+ "nahwa-launcher",
  "nahwa-operator",
  "reqwest 0.12.28",
+ "rustix 1.1.6",
+ "serde",
  "serde_json",
  "tokio",
  "toml 1.2.3+spec-1.1.0",

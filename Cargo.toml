@@ -23,6 +23,7 @@ edition = "2024"
 rust-version = "1.95"
 
 [workspace.dependencies]
+actr-cli = { version = "=0.13.0", path = ".local/actrium/crates/actr-cli", default-features = false, features = ["host"] }
 actr-config = { version = "=0.13.0", path = ".local/actrium/crates/actr-config" }
 actr-hyper = { version = "=0.13.0", path = ".local/actrium/crates/actr-hyper" }
 actr-framework = { version = "=0.13.0", path = ".local/actrium/crates/actr-framework" }

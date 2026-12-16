@@ -11,12 +11,7 @@ publish = false
 
 [features]
 default = ["launcher"]
-launcher = ["dep:nahwa-launcher", "dep:libc"]
-
-[[bin]]
-name = "jit-guard"
-path = "src/bin/jit-guard.rs"
-required-features = ["launcher"]
+launcher = ["dep:nahwa-launcher"]
 
 [dependencies]
 actr-protocol.workspace = true
@@ -24,7 +19,6 @@ anyhow.workspace = true
 asp-agent.workspace = true
 asp-protocol.workspace = true
 clap.workspace = true
-libc = { workspace = true, optional = true }
 nahwa-launcher = { path = "../../crates/nahwa-launcher", optional = true }
 rustix.workspace = true
 serde.workspace = true

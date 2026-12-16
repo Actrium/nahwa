@@ -13,7 +13,7 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 use uuid::Uuid;
 
-const AGENT: &str = "nahwa-test-asp-agent.service";
+const AGENT: &str = "actr-asp-agent.service";
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
 fn name(service: Uuid) -> String {
@@ -69,7 +69,7 @@ pub(super) async fn agent(root: &Path) -> Result<Agent> {
     let pid = raw.trim().parse::<u32>()?;
     ensure!(status.success() && pid > 1, "inactive Agent");
     let proc = Path::new("/proc").join(pid.to_string());
-    same_binary(&proc, &root.join("agent/asp-agent"))?;
+    same_binary(&proc, &root.join("tools/agent/actr"))?;
     let md = proc.metadata()?;
     ensure!(
         md.uid() > 0
@@ -233,10 +233,44 @@ pub(super) async fn show(service: Uuid) -> Result<State> {
     Ok(state)
 }
 
-pub(super) async fn stop(service: Uuid) -> Result<()> {
+/// Stop the launcher first. Its supervised IPC child must keep its pipe open
+/// until the Guest is fenced, the exit receipt is read and the lease is released.
+/// A controller timeout still leaves systemd's cgroup kill as a final fence.
+pub(super) async fn stop(executable: &Path, ticket: &Ticket, state: &State) -> Result<()> {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+    use tokio::time::{Instant, sleep};
+    let service = ticket.service;
+    if state.pid > 1 {
+        let pid = Pid::from_raw(i32::try_from(state.pid)?).context("invalid launcher process")?;
+        let handle = pidfd_open(pid, PidfdFlags::empty())?;
+        check_workload(executable, ticket, state)?;
+        let live = show(service).await?;
+        ensure!(
+            live.pid == state.pid
+                && live.invocation == state.invocation
+                && live.cgroup == state.cgroup,
+            "refusing to stop a different invocation"
+        );
+        pidfd_send_signal(&handle, Signal::TERM)?;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let next = show(service).await?;
+            if !next.live() {
+                return Ok(());
+            }
+            ensure!(
+                next.invocation == state.invocation && (next.pid == state.pid || next.pid == 0),
+                "launcher was replaced during stop"
+            );
+            if Instant::now() >= deadline {
+                break;
+            }
+            sleep(Duration::from_millis(300)).await;
+        }
+    }
     let mut cmd = Command::new(SYSTEMCTL);
     cmd.args(["--system", "stop", &name(service)]);
-    ensure!(run(cmd, 95).await?.0.success(), "VM stop failed");
+    ensure!(run(cmd, 25).await?.0.success(), "VM stop failed");
     Ok(())
 }
 
@@ -272,7 +306,7 @@ pub(super) async fn launch(root: &Path, exe: &Path, t: &Ticket, snapshot: &Path)
         "TimeoutStartSec=2100s",
         "TimeoutStopSec=85s",
         "NoNewPrivileges=yes",
-        "KillMode=control-group",
+        "KillMode=mixed",
         "LimitCORE=0",
         "UMask=0077",
     ] {
@@ -285,7 +319,7 @@ pub(super) async fn launch(root: &Path, exe: &Path, t: &Ticket, snapshot: &Path)
         .arg(format!("--setenv=TMPDIR={}/server-tmp", root.display()))
         .arg("--")
         .arg(exe)
-        .args(["workload", "--root"])
+        .args(["confidential", "workload", "--root"])
         .arg(root)
         .arg("--deployment")
         .arg(snapshot);

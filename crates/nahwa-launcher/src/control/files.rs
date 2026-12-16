@@ -333,6 +333,30 @@ pub(super) fn ready(root: &Path, t: &Ticket) -> Result<Ready> {
     )?)?)
 }
 
+fn release_marker(root: &Path, t: &Ticket) -> PathBuf {
+    snapshot_path(root, t).with_file_name("released.json")
+}
+
+pub(super) fn save_release(root: &Path, t: &Ticket, invocation: &str) -> Result<()> {
+    ensure!(
+        !invocation.is_empty() && current(root)?.is_some_and(|c| c.ticket == *t),
+        "unrelated release"
+    );
+    save(&release_marker(root, t), &(t, invocation))
+}
+
+pub(super) fn require_release(root: &Path, t: &Ticket, invocation: &str) -> Result<()> {
+    let path = release_marker(root, t);
+    trusted_dir(path.parent().context("missing operation directory")?, true)?;
+    let (saved, run): (Ticket, String) =
+        serde_json::from_slice(&read_root(&path, true, MAX_CONTROL)?)?;
+    ensure!(
+        saved == *t && run == invocation && !run.is_empty(),
+        "missing confirmed release"
+    );
+    Ok(())
+}
+
 pub(super) fn clean(root: &Path, t: &Ticket) -> Result<()> {
     // Retain immutable snapshots, the anti-replay cursor, signed packages and logs.
     let path = marker(root, t);

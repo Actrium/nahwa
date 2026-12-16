@@ -230,7 +230,8 @@ pub fn measure(root: &Path) -> Result<Inventory> {
         LIBRARY,
         "seccomp/lib/libseccomp.so.2",
         "syd-oci",
-        "nahwa-asp-agent",
+        "launcher/actr",
+        "agent/actr",
     ] {
         let digest = tool_file(&root.join("tools"), name)
             .with_context(|| format!("untrusted host tool {name}"))?;

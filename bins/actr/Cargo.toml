@@ -1,6 +1,7 @@
 [package]
 name = "nahwa-runtime"
-version = "0.1.0-rc.1"
+default-run = "actr"
+version = "0.1.0-alpha.1"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -12,6 +13,11 @@ publish = false
 name = "actr"
 path = "src/main.rs"
 
+[[bin]]
+name = "jit-guard"
+path = "src/bin/jit-guard.rs"
+required-features = ["launcher"]
+
 [features]
 default = ["runtime"]
 runtime = [
@@ -20,14 +26,20 @@ runtime = [
     "dep:reqwest", "dep:serde_json", "dep:toml", "dep:uuid",
 ]
 operator = ["dep:nahwa-operator"]
+agent = ["dep:asp-agent", "dep:actr-protocol", "dep:rustix", "dep:serde", "dep:serde_json", "dep:toml", "dep:uuid"]
+launcher = ["dep:nahwa-launcher", "dep:rustix", "dep:libc"]
 
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
+actr-cli.workspace = true
 tokio = { workspace = true, features = ["full"] }
 nahwa-operator = { path = "../../crates/nahwa-operator", optional = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+asp-agent = { workspace = true, optional = true }
+nahwa-launcher = { path = "../../crates/nahwa-launcher", optional = true }
+rustix = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 actr-framework = { workspace = true, optional = true }
 actr-hyper = { workspace = true, features = ["external-oci"], optional = true }
 actr-config = { workspace = true, optional = true }

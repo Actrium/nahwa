@@ -1,4 +1,4 @@
-//! Privileged VM control for one pre-approved Test Service. Peer credentials
+//! Privileged VM control for one pre-approved Service. Peer credentials
 //! authenticate the Agent. Only the measured workload can publish readiness.
 mod files;
 mod unit;
@@ -201,12 +201,22 @@ impl Broker {
             current.ticket.service == self.service,
             "unrelated VM cursor"
         );
+        let serving = if state.running() {
+            let notice = files::ready(&self.root, &current.ticket)?;
+            state.validate(&current.ticket, &notice)?;
+            Some(notice.invocation)
+        } else {
+            None
+        };
         if state.live() && state.pid > 0 {
             unit::check_workload(&self.executable, &current.ticket, &state)?;
         }
         files::record(&self.root, &current.ticket, true)?;
         if state.live() {
-            unit::stop(self.service).await?;
+            unit::stop(&self.executable, &current.ticket, &state).await?;
+            if let Some(invocation) = serving {
+                files::require_release(&self.root, &current.ticket, &invocation)?;
+            }
         }
         ensure!(!unit::show(self.service).await?.live(), "VM still running");
         if clean {
@@ -296,6 +306,10 @@ pub async fn serve(root: &Path, service: Uuid) -> Result<()> {
         "wrong Service pin"
     );
     let executable = std::env::current_exe()?;
+    ensure!(
+        executable == root.join("tools/launcher/actr"),
+        "unexpected broker executable"
+    );
     files::check_executable(&executable)?;
     let path = root.join("agent/control.sock");
     let _guard = files::singleton(root)?;
@@ -427,6 +441,20 @@ pub fn notify_ready(root: &Path, deployment: &Path, actor_id: &str) -> Result<()
     let sent = UnixDatagram::unbound()?.send_to_addr(frame.as_bytes(), &addr)?;
     ensure!(sent == frame.len(), "truncated readiness notification");
     Ok(())
+}
+
+/// Written only after the hardware authority confirms a complete drain.
+pub(crate) fn release_notice(root: &Path, deployment: &Path) -> Result<()> {
+    files::check_root(root)?;
+    let ticket = files::ticket(
+        &files::read_snapshot(root, deployment)?,
+        files::service_id(root)?,
+    )?;
+    ensure!(
+        deployment == files::snapshot_path(root, &ticket),
+        "unrelated stop snapshot"
+    );
+    files::save_release(root, &ticket, &std::env::var("INVOCATION_ID")?)
 }
 
 pub(crate) async fn offline_service(root: &Path) -> Result<Uuid> {
