@@ -1,9 +1,13 @@
 """Offline release tests. Never contact a service or load a signing key."""
 import json
+import io
 from pathlib import Path
 import runpy
 import subprocess
+import sys
+import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -23,8 +27,13 @@ class ReleaseTests(unittest.TestCase):
         self.bundle = self.folder / "verification.tar.gz"
         self.disk.write_bytes(b"generated disk")
         self.bundle.write_bytes(b"generated bundle")
+        self.attestation = self.folder / "attestation.json"
+        self.attestation.write_bytes(b'{}\n')
+        self.signature = self.folder / "attestation.sig"
+        self.signature.write_bytes(bytes(64))
         self.sums = self.folder / "SHA256SUMS"
-        self.sums.write_text("".join(f"{ci['digest'](p)}  {p.name}\n" for p in (self.disk, self.bundle)))
+        self.sums.write_text("".join(f"{ci['digest'](p)}  {p.name}\n" for p in
+                                     (self.disk, self.bundle, self.attestation, self.signature)))
         self.hashes = ci["asset_set"](self.folder, self.tag)
 
     def test_exact_version_contract(self):
@@ -70,9 +79,9 @@ class ReleaseTests(unittest.TestCase):
     def test_no_overwrite_or_partial_publication(self):
         release = dict(isDraft=True, isPrerelease=True, tagName=self.tag, body="expected", assets=[])
         check = ci["outstanding"]
-        self.assertEqual(len(check(release, self.hashes, self.tag, "expected")), 3)
+        self.assertEqual(len(check(release, self.hashes, self.tag, "expected")), 5)
         asset = dict(name=self.disk.name, state="uploaded", digest="sha256:" + self.hashes[self.disk.name])
-        self.assertEqual(len(check(dict(release, assets=[asset]), self.hashes, self.tag, "expected")), 2)
+        self.assertEqual(len(check(dict(release, assets=[asset]), self.hashes, self.tag, "expected")), 4)
         for fields in (dict(isDraft=False), dict(tagName="other"), dict(body="other"),
                        dict(assets=[asset, asset]), dict(assets=[dict(asset, state="pending")]),
                        dict(assets=[dict(asset, digest="different")]), dict(assets=[dict(asset, name="extra")])):
@@ -108,13 +117,14 @@ class ReleaseTests(unittest.TestCase):
                     draft["assets"].append(dict(name=file.name, state="uploaded",
                                                 digest="sha256:" + ("bad" if fail else ci["digest"](file))))
                 elif action == "edit":
-                    self.assertEqual(len(draft["assets"]), 3)
+                    self.assertEqual(len(draft["assets"]), 5)
                     draft["isDraft"] = False
                 else:
                     self.fail("unknown operation")
 
             with patch.dict(publish.__globals__, gh=github, tag_unchanged=lambda *args: None,
-                            authenticate=lambda *args: None), patch("builtins.print"):
+                            verify_attestation=lambda *args: None,
+                            readback_attestation=lambda *args: None), patch("builtins.print"):
                 if fail:
                     with self.assertRaises(Error):
                         publish(self.work, self.tag, "abc")
@@ -129,6 +139,133 @@ class ReleaseTests(unittest.TestCase):
                         tag_unchanged=lambda *args: None), self.assertRaises(ci["tarfile"].ReadError):
             publish(self.work, self.tag, "abc")
 
+    def test_real_compact_generation_signature_and_tampering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            make_fixture(work)
+            hashes = ci["asset_set"](work / "delivery", self.tag)
+            ci["verify_attestation"](work, self.tag, hashes)
+            body = work / "delivery/attestation.json"
+            self.assertLess(len(body.read_bytes()), 4096)
+            statement = json.loads(body.read_bytes())
+            self.assertEqual(statement["os_version"], self.tag[1:])
+            self.assertNotIn("release.pub", statement)
+            for name in ("attestation.json", "attestation.sig"):
+                target = work / "delivery" / name
+                original = target.read_bytes()
+                target.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                with self.assertRaises((Error, subprocess.CalledProcessError)):
+                    ci["verify_attestation"](work, self.tag, hashes)
+                target.write_bytes(original)
+
+    def test_readback_requires_exact_remote_bytes(self):
+        function = ci["readback_attestation"]
+        def download(action, tag, *args):
+            self.assertEqual(action, "download")
+            folder = Path(args[args.index("--dir") + 1])
+            for name in ("attestation.json", "attestation.sig"):
+                (folder / name).write_bytes((self.folder / name).read_bytes())
+        with patch.dict(function.__globals__, gh=download):
+            function(self.tag, self.hashes)
+            self.attestation.write_bytes(b"different")
+            with self.assertRaises(Error):
+                function(self.tag, self.hashes)
+
+    def test_signed_source_corruption_is_rejected_even_after_rehash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            make_fixture(work)
+            bundle = work / "delivery/verification.tar.gz"
+            with tarfile.open(bundle, "r:gz") as archive:
+                parts = {entry.name: archive.extractfile(entry).read() for entry in archive}
+            signature = parts["runtime/manifest.sig"]
+            parts["runtime/manifest.sig"] = bytes([signature[0] ^ 1]) + signature[1:]
+            with tarfile.open(bundle, "w:gz") as archive:
+                for name, value in sorted(parts.items()):
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(value)
+                    archive.addfile(entry, io.BytesIO(value))
+            folder = work / "delivery"
+            names = (self.disk.name, "verification.tar.gz", "attestation.json", "attestation.sig")
+            (folder / "SHA256SUMS").write_text("".join(
+                f"{ci['digest'](folder / name)}  {name}\n" for name in names))
+            hashes = ci["asset_set"](folder, self.tag)
+            with self.assertRaises((Error, subprocess.CalledProcessError)):
+                ci["verify_attestation"](work, self.tag, hashes)
+
+
+def make_fixture(work):
+    """Generate a disposable release using synthetic inputs and a temporary key."""
+    work.mkdir(parents=True, exist_ok=True)
+    folder = work / "delivery"
+    folder.mkdir()
+    anchors = work / "inputs/anchors"
+    anchors.mkdir(parents=True)
+    tag = "v1.0.0-alpha.1"
+    image = f"actrium-os-{tag[1:]}-x86_64.qcow2"
+    (folder / image).write_bytes(b"synthetic image")
+    repo = Path(__file__).resolve().parent.parent
+    osdir = repo / "images/actrium-os"
+    runtime_version = tomllib.loads((osdir / "runtime.toml").read_text())["runtime_bundle"]["version"]
+    sha = lambda data: __import__("hashlib").sha256(data).hexdigest()
+    boot_names = ("boot/BOOTX64.EFI", "boot/cmdline.txt", "boot/initramfs.cpio.gz", "boot/vmlinuz")
+    parts = {name: ("synthetic " + name).encode() for name in (
+        *boot_names, "boot/os-release", "guest.packages", "inputs.json",
+        "runtime/runtime.squashfs", "runtime/runtime.verity", "tools.packages")}
+    with tempfile.TemporaryDirectory() as tmp:
+        private = Path(tmp) / "synthetic.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", private],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with (anchors / "release.pub").open("wb") as public:
+            subprocess.run(["openssl", "pkey", "-in", private, "-pubout"], check=True,
+                           stdout=public, stderr=subprocess.DEVNULL)
+
+        class Signer:
+            def sign(self, value):
+                src, dst = Path(tmp) / "input", Path(tmp) / "signature"
+                src.write_bytes(value)
+                subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", private,
+                                "-in", src, "-out", dst], check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return dst.read_bytes()
+
+        signer = Signer()
+        parts["release.pub"] = (anchors / "release.pub").read_bytes()
+        root = sha(b"synthetic root")
+        verity = {"hash": sha(b"synthetic runtime root")}
+        runtime = {"format": "nahwa.runtime.preview/1", "version": runtime_version,
+                   "rootfs": root, "admission": "none", "entry": "bin/actr",
+                   "sha256": sha(b"synthetic executable"), "verity": verity}
+        parts["runtime/manifest.json"] = ci["canonical"](runtime)
+        parts["runtime/manifest.sig"] = signer.sign(parts["runtime/manifest.json"])
+        checks = {name: sha(value) for name, value in parts.items()}
+        checks[image] = ci["digest"](folder / image)
+        checks[image[:-6] + ".raw"] = sha(b"synthetic raw disk")
+        parts["SHA256SUMS"] = "".join(f"{checks[name]}  {name}\n" for name in sorted(checks)).encode()
+        boot = {name: "12" * 48 for name in (
+            "pe_sha384", "kernel_pe_sha384", "load_options_sha384", "initrd_sha384")}
+        for field, name in zip(("uki_sha256", "cmdline_sha256", "initrd_sha256", "linux_sha256"), boot_names):
+            boot[field] = checks[name]
+        release = {"format": "nahwa.uefi.preview/1", "private_release": False,
+                   "platform": "tdx", "profile": "oci_gpu", "base": {"architecture": "x86-64"},
+                   "os_version": tag[1:], "runtime_version": runtime_version,
+                   "qcow2": image, "image": image[:-6] + ".raw", "checksums": sha(parts["SHA256SUMS"]),
+                   "rootfs": {"hash": root}, "runtime": verity, "admission": "none", "boot_reference": boot}
+        parts["release.json"] = ci["canonical"](release)
+        parts["release.sig"] = signer.sign(parts["release.json"])
+        with tarfile.open(folder / "verification.tar.gz", "w:gz") as archive:
+            for name, value in sorted(parts.items()):
+                entry = tarfile.TarInfo(name)
+                entry.size = len(value)
+                archive.addfile(entry, io.BytesIO(value))
+        (folder / "SHA256SUMS").write_text("".join(
+            f"{ci['digest'](folder / name)}  {name}\n" for name in (image, "verification.tar.gz")))
+        with patch.dict(ci["authenticate"].__globals__, OS=osdir):
+            ci["create_attestation"](work, tag, signer)
+
 
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--emit-fixture":
+        make_fixture(Path(sys.argv[2]))
+    else:
+        unittest.main()

@@ -68,6 +68,13 @@ if machine.is_symlink():
 machine.write_bytes(b"")
 machine.chmod(0o444)
 
+# Reserve a file for the private per-Service resolver mount on a read-only OS.
+hosts = root / "etc/hosts"
+if hosts.is_symlink() or (hosts.exists() and (not hosts.is_file() or hosts.stat().st_nlink != 1)):
+    sys.exit("Unexpected hosts mount target")
+hosts.write_bytes(b"")
+hosts.chmod(0o444)
+
 units = root / "etc/systemd/system"
 for name in (
     "multi-user.target.wants/ssh.service",

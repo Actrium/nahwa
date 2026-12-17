@@ -2,7 +2,7 @@
 # check-mkosi.py validates the two unextended userspace seeds.
 format = "nahwa.actrium-os.runtime/2"
 name = "Actrium OS"
-os_version = "0.1.0-alpha.10"
+os_version = "0.1.0-rc.1"
 id = "actrium-os"
 target = "x86_64-unknown-linux-gnu"
 workload_profile = "actr.container/1"

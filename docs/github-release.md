@@ -30,7 +30,7 @@ PKCS#8 DER. Treat the body as a private key and keep it out of logs.
 If the secret previously held a Base64 encoding of the entire PEM file,
 replace it with the body of the **same key** before pushing a new tag.
 This preserves the verification anchor. The old format is rejected.
-Alpha.10 uses this key for the release and Runtime manifests and for
+RC.1 uses this key for the release and Runtime manifests and for
 delegating provisioning authority. It requires no UKI signing secret.
 
 Work in a private directory outside the checkout on a trusted workstation.
@@ -112,11 +112,11 @@ read-only repository permissions and never signs or publishes.
 1. Set `os_version` to the intended tag without the leading v. Pin the embedded
    Runtime separately. Both Runtime package versions must match `runtime_bundle.version`.
 2. After the [publication checks](../CONTRIBUTING.md), push a new tag selecting
-   that commit. This example uses OS version `0.1.0-alpha.10` with its independently pinned Runtime.
+   that commit. This example uses OS version `0.1.0-rc.1` with its independently pinned Runtime.
 
 ```bash
-git tag -a v0.1.0-alpha.10 -m "Actrium OS 0.1.0-alpha.10"
-git push origin refs/tags/v0.1.0-alpha.10
+git tag -a v0.1.0-rc.1 -m "Actrium OS 0.1.0-rc.1"
+git push origin refs/tags/v0.1.0-rc.1
 ```
 
 3. Follow the run in Actions. Tags ending in `-alpha.N` or `-rc.N` create
@@ -126,9 +126,23 @@ git push origin refs/tags/v0.1.0-alpha.10
 
 The job validates tag ancestry and version, compiles the host, builds an unsigned UKI
 and embedded Runtime, verifies the disk and runs the isolated boot suite.
-Only after export and signature checks can it upload the named QCOW2,
-`verification.tar.gz` and `SHA256SUMS` to a draft. GitHub generates source
-archives automatically. Check both downloads with `sha256sum -c SHA256SUMS`.
+After the disk and complete QEMU qualification, the job authenticates the
+exported release and Runtime manifests against the independently prepared
+release key and checks their signed inventories. It creates the allowlisted,
+versioned `attestation.json` from those verified inputs and signs its exact
+canonical bytes with the same Ed25519 key in a detached `attestation.sig`.
+The document binds the OS and Runtime versions, release and image digests,
+both verity roots, Runtime integrity and the four boot measurements. It does
+not include guest evidence, deployment data or credentials.
+
+Only after the new statement has been compared with the authenticated export
+and its detached signature reverified can the job upload the named QCOW2,
+`verification.tar.gz`, `attestation.json`, `attestation.sig` and `SHA256SUMS`
+to a draft. Before publishing, it reads back both compact assets and compares
+their digests with the locally verified copies. GitHub generates source
+archives automatically. Download the four named payloads and check them with
+`sha256sum -c SHA256SUMS`. Independently provision the release verification
+key; the full verification bundle remains available for separate auditing.
 No raw image, signing directory, builder logs or general-purpose Actions
 artifact is published.
 

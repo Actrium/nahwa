@@ -106,7 +106,7 @@ def prepare_keys(keys, anchors, release):
     (keys / "exclude").write_bytes(b"\n".join(forbidden) + b"\n")
 
 
-def sign_and_build(work, release):
+def sign_and_build(work, release, tag):
     data = work / "inputs"
     components = work / "components"
     require({p.name for p in components.iterdir()} == set(SOURCE), "unexpected build output")
@@ -156,21 +156,36 @@ def sign_and_build(work, release):
             finally:
                 command("sudo", "chown", "-R", owner, keys)
     command("sudo", "chown", "-R", f"{os.getuid()}:{os.getgid()}", work / "delivery")
+    create_attestation(work, tag, release)
 
 
-def asset_set(folder, tag):
+def asset_set(folder, tag, *, compact=True):
     require(re.fullmatch(VERSION, tag), "invalid release tag")
     image = f"actrium-os-{tag[1:]}-x86_64.qcow2"
-    names = [image, "verification.tar.gz", "SHA256SUMS"]
+    payloads = [image, "verification.tar.gz"]
+    if compact:
+        payloads += ["attestation.json", "attestation.sig"]
+    names = payloads + ["SHA256SUMS"]
     require({p.name for p in folder.iterdir()} == set(names), "unexpected delivery contents")
     for name in names:
         md = (folder / name).lstat()
-        require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1 and 0 < md.st_size < 2**31,
+        limit = 65536 if name == "attestation.json" else 2**31 - 1
+        require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1 and 0 < md.st_size <= limit
+                and (name != "attestation.sig" or md.st_size == 64),
                 "invalid release file")
     hashes = {name: digest(folder / name) for name in names}
-    expected = "".join(f"{hashes[n]}  {n}\n" for n in names[:2]).encode()
-    require((folder / names[2]).read_bytes() == expected, "invalid export checksums")
+    expected = "".join(f"{hashes[n]}  {n}\n" for n in payloads).encode()
+    require((folder / "SHA256SUMS").read_bytes() == expected, "invalid export checksums")
     return hashes
+
+
+def canonical(value):
+    return (json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
+
+
+def valid_hash(value, bits):
+    return (isinstance(value, str) and re.fullmatch(r"[a-f0-9]{%d}" % (bits // 4), value)
+            and value != "0" * (bits // 4))
 
 
 def authenticate(work, tag, hashes):
@@ -199,14 +214,24 @@ def authenticate(work, tag, hashes):
                 (Path(tmp) / ("doc" + ext)).write_bytes(tar.extractfile(member).read())
             command("openssl", "pkeyutl", "-verify", "-pubin", "-inkey", anchors / "release.pub",
                     "-rawin", "-in", Path(tmp) / "doc.json", "-sigfile", Path(tmp) / "doc.sig")
-        release = json.load(tar.extractfile("release.json"))
-        runtime = json.load(tar.extractfile("runtime/manifest.json"))
+        release_bytes = tar.extractfile("release.json").read()
+        runtime_bytes = tar.extractfile("runtime/manifest.json").read()
+        release = json.loads(release_bytes)
+        runtime = json.loads(runtime_bytes)
+        require(release_bytes == canonical(release) and runtime_bytes == canonical(runtime),
+                "noncanonical signed metadata")
         spec = tomllib.loads((OS / "runtime.toml").read_text())
-        require(release["os_version"] == tag[1:]
+        require(release["format"] == "nahwa.uefi.preview/1"
+                and release["private_release"] is False and release["platform"] == "tdx"
+                and release["profile"] == "oci_gpu" and release["base"]["architecture"] == "x86-64"
+                and runtime["format"] == "nahwa.runtime.preview/1" and runtime["entry"] == "bin/actr"
+                and release["os_version"] == tag[1:]
                 and release["runtime_version"] == runtime["version"] == spec["runtime_bundle"]["version"]
+                and re.fullmatch(VERSION, "v" + runtime["version"])
                 and release["qcow2"] == image and release["image"] == image[:-6] + ".raw"
                 and release["checksums"] == actual["SHA256SUMS"]
                 and release["rootfs"]["hash"] == runtime["rootfs"]
+                and release["runtime"] == runtime["verity"]
                 and release["admission"] == runtime["admission"] == "none",
                 "incorrect signed release or Runtime pairing")
         require(tar.getmember("SHA256SUMS").size <= 8192, "oversized inventory")
@@ -218,6 +243,72 @@ def authenticate(work, tag, hashes):
             checks[name] = pin
         require(checks.keys() == names | {image, release["image"]} and checks[image] == hashes[image]
                 and all(actual[name] == checks[name] for name in names), "signed contents do not match")
+        for field, name in (("uki_sha256", "boot/BOOTX64.EFI"),
+                            ("cmdline_sha256", "boot/cmdline.txt"),
+                            ("initrd_sha256", "boot/initramfs.cpio.gz"),
+                            ("linux_sha256", "boot/vmlinuz")):
+            require(release["boot_reference"][field] == checks[name], "boot payload mismatch")
+        boot = {field: release["boot_reference"][field] for field in (
+            "pe_sha384", "kernel_pe_sha384", "load_options_sha384", "initrd_sha384")}
+        require(all(valid_hash(v, 384) for v in boot.values()), "invalid boot measurements")
+        data = {
+            "format": "nahwa.os-attestation/1", "os_version": tag[1:],
+            "architecture": "x86-64", "platform": "tdx", "profile": "oci_gpu",
+            "admission": "none", "os_release_sha256": actual["release.json"],
+            "image_sha256": checks[image], "rootfs_verity_sha256": runtime["rootfs"],
+            "runtime_version": runtime["version"],
+            "runtime_manifest_sha256": actual["runtime/manifest.json"],
+            "runtime_binary_sha256": runtime["sha256"],
+            "runtime_squashfs_sha256": checks["runtime/runtime.squashfs"],
+            "runtime_verity_tree_sha256": checks["runtime/runtime.verity"],
+            "runtime_verity_sha256": runtime["verity"]["hash"],
+            "boot_reference": boot,
+        }
+        require(all(valid_hash(data[n], 256) for n in (
+            "os_release_sha256", "image_sha256", "rootfs_verity_sha256", "runtime_manifest_sha256",
+            "runtime_binary_sha256", "runtime_squashfs_sha256", "runtime_verity_tree_sha256",
+            "runtime_verity_sha256")), "invalid signed digest")
+        return data
+
+
+def create_attestation(work, tag, key):
+    """Sign only the allowlisted facts from the authenticated, fully qualified export."""
+    folder = work / "delivery"
+    hashes = asset_set(folder, tag, compact=False)
+    body = canonical(authenticate(work, tag, hashes))
+    require(len(body) <= 65536, "oversized attestation")
+    with (folder / "attestation.json").open("xb") as stream:
+        stream.write(body)
+    with (folder / "attestation.sig").open("xb") as stream:
+        stream.write(key.sign(body))
+    names = [f"actrium-os-{tag[1:]}-x86_64.qcow2", "verification.tar.gz",
+             "attestation.json", "attestation.sig"]
+    sums = "".join(f"{digest(folder / name)}  {name}\n" for name in names)
+    (folder / "SHA256SUMS").write_text(sums, encoding="ascii")
+    hashes = asset_set(folder, tag)
+    verify_attestation(work, tag, hashes)
+
+
+def verify_attestation(work, tag, hashes):
+    folder = work / "delivery"
+    require((folder / "attestation.json").read_bytes() == canonical(authenticate(work, tag, hashes)),
+            "attestation differs from authenticated release")
+    command("openssl", "pkeyutl", "-verify", "-pubin", "-inkey", work / "inputs/anchors/release.pub",
+            "-rawin", "-in", folder / "attestation.json", "-sigfile", folder / "attestation.sig")
+
+
+def readback_attestation(tag, hashes):
+    with tempfile.TemporaryDirectory(prefix="os-release-readback-") as tmp:
+        gh("download", tag, "--pattern", "attestation.json", "--pattern", "attestation.sig", "--dir", tmp)
+        files = Path(tmp)
+        require({p.name for p in files.iterdir()} == {"attestation.json", "attestation.sig"},
+                "unexpected readback contents")
+        for name in ("attestation.json", "attestation.sig"):
+            path = files / name
+            md = path.lstat()
+            require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1
+                    and md.st_size <= 65536 and digest(path) == hashes[name],
+                    "attestation readback mismatch")
 
 
 def tag_unchanged(tag, sha):
@@ -247,9 +338,10 @@ def outstanding(release, hashes, tag, notes):
 def publish(work, tag, sha):
     folder = work / "delivery"
     hashes = asset_set(folder, tag)
-    authenticate(work, tag, hashes)
+    verify_attestation(work, tag, hashes)
     notes = (f"Actrium OS {tag[1:]} for x86-64 UEFI systems. Built from {sha}.\n\n"
-             "Download the QCOW2 disk and verification.tar.gz. Check both with "
+             "This unenrolled image has no SSH access. The UKI is unsigned. Native CVM qualification remains open.\n\n"
+             "Download the QCOW2 disk, verification.tar.gz and the attestation files. Check them with "
              "`sha256sum -c SHA256SUMS` and verify the signatures with independent trust anchors.\n\n"
              f"[Provisioning](https://github.com/{REPO}/blob/{tag}/images/actrium-os/PROVISIONING.md) · "
              f"[Third-party notices](https://github.com/{REPO}/blob/{tag}/THIRD_PARTY.md)\n")
@@ -266,6 +358,7 @@ def publish(work, tag, sha):
     for name in outstanding(draft, hashes, tag, notes):
         gh("upload", tag, folder / name)
     require(not outstanding(view(), hashes, tag, notes), "missing uploaded assets")
+    readback_attestation(tag, hashes)
     tag_unchanged(tag, sha)
     gh("edit", tag, "--draft=false", "--verify-tag")
     result = view()
@@ -283,7 +376,7 @@ def main():
     if action in ("qualify", "publish"):
         work = Path(os.environ["OS_WORK"]).resolve(strict=True)
     if action == "qualify":
-        sign_and_build(work, release)
+        sign_and_build(work, release, tag)
     elif action == "publish":
         publish(work, tag, sha)
     else:

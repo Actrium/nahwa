@@ -12,7 +12,7 @@ The unprivileged `actr asp-agent run` process receives authenticated deployment 
 
 The signed Runtime delivers the thin `actr` binary from `bins/actr` in the `nahwa-runtime` package. `actr oci managed-relay` reuses Actrium Hyper in an independent process. Hyper authenticates each caller and enforces the exact same-Realm ACL and channel authorization. Keep evidence inspection and audit in a separate tools build that enables the `operator` Cargo feature. `actr confidential evidence inspect` checks framing. `actr confidential evidence verify` checks a bounded vendor report. `actr confidential evidence audit` verifies saved signed receipts and their chain. These commands cannot authorize admission or establish current liveness.
 
-Actrium OS `0.1.0-alpha.10` embeds Hyper Runtime `0.1.0-alpha.2`. Keep a separate signature, measurement and read-only partition for the Runtime. Upgrade the Agent, Launcher and Runtime through [complete OS replacement](runtime-update.md). Seal the exact pairing in release metadata. The [Actrium OS pre-release workflow](../images/actrium-os/dev/PRERELEASE.md) uses offline mkosi 26 assembly, signature checks, disk readback and isolated QEMU cases. Qualify native CVM boots separately.
+Actrium OS `0.1.0-rc.1` embeds Hyper Runtime `0.1.0-alpha.2`. Keep a separate signature, measurement and read-only partition for the Runtime. Upgrade the Agent, Launcher and Runtime through [complete OS replacement](runtime-update.md). Seal the exact pairing in release metadata. The [Actrium OS pre-release workflow](../images/actrium-os/dev/PRERELEASE.md) uses offline mkosi 26 assembly, signature checks, disk readback and isolated QEMU cases. Qualify native CVM boots separately.
 
 ## Protected architecture
 

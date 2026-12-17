@@ -44,6 +44,7 @@ class PrereleaseTests(unittest.TestCase):
         program.parent.mkdir(parents=True)
         program.write_bytes(b"provision")
         program.chmod(0o700)
+        (self.tree / "etc/hosts").touch()
         (self.tree / "etc/machine-id").touch()
         (self.tree / "etc/hostname").write_text("actrium-os\n")
         (self.tree / "etc/shadow").write_text("root:!*:1:0:99999:7:::\n")
@@ -74,6 +75,7 @@ class PrereleaseTests(unittest.TestCase):
         preview.check_tree(self.tree, self.runtime, ())
         for path, payload in [
             (self.tree / "etc/shadow", b"root::1::::::\n"),
+            (self.tree / "etc/hosts", b"unexpected mapping"),
             (self.tree / "etc/machine-id", b"another-guest"),
             (self.runtime / "client", b"unexpected"),
             (self.runtime / "bin/actr", b"-----BEGIN PRIVATE KEY-----\nfixture"),

@@ -531,6 +531,9 @@ def check_tree(tree, runtime, needles):
         path = tree / "etc/systemd/system" / name
         if not path.is_symlink() or path.readlink() != Path("/dev/null"):
             raise ValueError("missing mask on unprovisioned guest")
+    hosts = tree / "etc/hosts"
+    if hosts.is_symlink() or not hosts.is_file() or hosts.stat().st_nlink != 1 or hosts.stat().st_size:
+        raise ValueError("unsafe hosts mount target")
     machine = tree / "etc/machine-id"
     if machine.is_symlink() or machine.read_bytes():
         raise ValueError("persistent machine identity")
