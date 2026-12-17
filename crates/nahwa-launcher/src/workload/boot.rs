@@ -52,12 +52,10 @@ pub(super) struct Boot {
     pub spec: crate::spec::Workload,
     pub client: Client,
     pub verifier: VerifyingKey,
-    pub peer: Option<SigningKey>,
     pub deployment_signature: [u8; 64],
     pub asp: asp_protocol::Deployment,
     profile: Vec<u8>,
     approval: SignedRelease,
-    front: Vec<u8>,
 }
 fn read(path: &Path, limit: u64, secret: bool) -> Result<Vec<u8>> {
     let md = path.symlink_metadata()?;
@@ -124,7 +122,8 @@ fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Resu
     let profile = read(&release.join("profile.json"), 512 * 1024, false)?;
     ensure!(
         deployment.profile == hash_bytes(&profile)
-            && deployment.service == service
+            && r.service_id == service
+            && deployment.service == r.service_id
             && deployment.realm == asp.realm
             && deployment.profile_sequence == asp.profile_sequence
             && !asp.open_join
@@ -148,6 +147,7 @@ fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Resu
     ensure!(
         document["app"]["name"] == asp.realm
             && document["provider"]["id"] == domain
+            && document["service_caller"].as_str() == Some(r.caller_type.as_str())
             && selected["sha256"] == r.package.service.sha256
             && document["sequence"] == asp.profile_sequence,
         "unrelated App Profile"
@@ -185,18 +185,15 @@ impl Boot {
             profile,
         } = authorize(root, service, &asp)?;
         let control = root.join("control");
-        let release = control.join("release");
-        let front = read(&release.join("front.actr"), 16 << 20, false)?;
-        let signer = |name: &str, expected: &[u8; 32]| -> Result<SigningKey> {
-            let key =
-                SigningKey::from_bytes(read(&control.join(name), 32, true)?.as_slice().try_into()?);
-            ensure!(
-                key.verifying_key().as_bytes() == expected,
-                "different local authority"
-            );
-            Ok(key)
-        };
-        let key = signer("launcher.key", &deployment.launcher)?;
+        let key = SigningKey::from_bytes(
+            read(&control.join("launcher.key"), 32, true)?
+                .as_slice()
+                .try_into()?,
+        );
+        ensure!(
+            key.verifying_key().as_bytes() == &deployment.launcher,
+            "different local authority"
+        );
         let verifier = VerifyingKey::from_bytes(&deployment.verifier)?;
         let client = Client::new(service, deployment.realm.clone(), key, verifier)?;
         let raw = read(&control.join("workload.json"), 65536, false)?;
@@ -205,12 +202,9 @@ impl Boot {
         let inventory = inventory::measure(root)?;
         ensure!(
             hex::encode(hash_bytes(&raw)) == inventory.workload
+                && spec.caller_type == approval.release.caller_type
                 && spec.service == asp.package.service.actor_type
-                && asp
-                    .package
-                    .front
-                    .as_ref()
-                    .is_some_and(|a| a.actor_type == spec.front),
+                && asp.package.front.is_none(),
             "different workload allowance"
         );
         ensure!(
@@ -221,13 +215,6 @@ impl Boot {
                     == trusted_file_digest(&std::env::current_exe()?, 0)?,
             "host or launcher changed"
         );
-        // The signed inventory chooses the mode. A missing local key can
-        // never switch a co-located deployment into external operation.
-        let peer = match spec.front_mode.as_str() {
-            "co-located" => Some(signer("peer.key", &deployment.peer)?),
-            "external" => None,
-            _ => anyhow::bail!("unrecognized Front placement"),
-        };
         let instance = Uuid::new_v4();
         let run = root.join(format!("run-{}", instance.simple()));
         let unit = format!("nahwa-{}", instance.simple());
@@ -259,12 +246,10 @@ impl Boot {
             spec,
             profile,
             client,
-            peer,
             deployment_signature,
             verifier,
             asp,
             approval,
-            front,
         })
     }
     pub(super) fn check(&self) -> Result<()> {
@@ -330,7 +315,7 @@ impl Boot {
         let operator = VerifyingKey::from_bytes(&hex_bytes(&self.accounts.operator)?)?;
         self.approval
             .verify(&operator, d.pool, &r.audience, now_ms())?
-            .verify_metadata(package.manifest(), package.signature(), &self.front)?;
+            .verify_metadata(package.manifest(), package.signature())?;
         ensure!(
             package.model_digest() == d.model
                 && package.model_bytes() > 0
@@ -375,6 +360,9 @@ impl Boot {
                 deployment: &self.asp,
                 profile: &self.profile,
                 profile_sha256: self.deployment.profile,
+                hardware_profile: self.deployment.hardware_profile,
+                instance: self.instance,
+                deployment_digest: self.deployment.digest().map_err(anyhow::Error::msg)?,
                 publisher: pkg.publisher(),
                 verifier: &self.verifier,
                 manifest: pkg.manifest(),

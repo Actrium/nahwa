@@ -1,5 +1,5 @@
 //! One operator-scoped authorization stream. No prompts, session secrets or
-//! data-plane RPCs are accepted here. The Front owns both its signing key
+//! data-plane RPCs are accepted here. The peer owns both its signing key
 //! and the X25519 private key paired with the requested channel.
 use super::*;
 use actr_protocol::{app_profile::jcs, signed_json};
@@ -117,8 +117,6 @@ impl Connection {
         ensure!(
             self.active()
                 && self.key != auth.launch.guest_dh
-                && auth.boot.peer.is_none()
-                && auth.boot.spec.front_mode == "external"
                 && previous.is_none_or(|g| g.challenge.peer_dh == Some(self.key)),
             "invalid external session"
         );

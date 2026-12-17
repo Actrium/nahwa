@@ -312,6 +312,20 @@ user authorization for an eligible volume and issue an updated signed
 configuration. Requalify the canary with that volume, fresh credentials
 and the deployment controls before enabling any workload.
 
+Reserve a unique nonzero Service UUID before signing first-boot media.
+Use it for `enrollment.service`, the local release’s `service_id`, ASP placement
+and the deployment’s `service`. Reject mismatched assignments. The externally
+provisioned, root-owned `control/service-client/identity.json` must contain the
+matching managed Service credential. Protect it from Agent and Guest writes.
+The launcher passes this secret to Hyper via systemd credentials.
+
+The proposed [standalone Service path](../../docs/serving-sessions.md) requires
+the matching SDK, a new signed OS and fresh approvals. Use one Service in the
+invite-only Profile and sign the release under `actrium/asp-local-release/2`.
+Bind `rpc_sha256` to the exact contract bytes. Match the signed Profile’s
+`service_caller` to the release and workload policy `caller_type`. Keep the session signer's private key off the deployment host.
+Machine registration cannot grant a serving session.
+
 Pre-positioning a service `.actr` is optional. Use the complete Service
 archive SHA-256 from the authenticated assignment as the cache key. A hit
 must still pass the deployment digest, package signature, identity and
@@ -344,7 +358,8 @@ reports the provisioner's control state only.
 Registration supplies no application assignment or hardware admission.
 Complete [native qualification](dev/README.md#native-cutover-gate) with
 approved measurements, authenticated CDI and deployment inputs, a
-verified signed archive, fresh Loran challenges and a separate authenticated Front.
+verified signed archive and fresh Loran challenges. Verify Service readiness
+without any caller, then check an authorized encrypted peer session.
 Before shutdown, drain work through ASP, confirm revocation, device
 reclamation and clean unmounts, then use the trusted control plane for
 a graceful poweroff. Confirm the VM has stopped before detaching disks.

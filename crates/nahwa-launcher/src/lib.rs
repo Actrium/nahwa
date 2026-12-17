@@ -15,16 +15,12 @@ pub mod package;
 pub mod recover;
 #[cfg(unix)]
 pub mod relay;
-#[cfg(any(target_os = "linux", all(unix, test)))]
-mod rpc;
 #[cfg(target_os = "linux")]
 pub mod runtime;
 pub mod sandbox;
 #[cfg(any(target_os = "linux", all(unix, test)))]
 pub mod slot;
 pub mod spec;
-#[cfg(any(target_os = "linux", all(unix, test)))]
-mod transport;
 #[cfg(target_os = "linux")]
 mod view;
 #[cfg(target_os = "linux")]

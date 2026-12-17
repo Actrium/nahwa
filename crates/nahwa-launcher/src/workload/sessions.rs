@@ -1,47 +1,23 @@
-//! Serving channels. External authorization is separate from the authenticated
-//! Hyper RPC connection. Only the isolated local fixture accepts RPC input.
+//! Resource authorization only. Hyper handles authenticated application traffic.
 #[path = "peer.rs"]
 mod peer;
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use tokio::{
     net::UnixListener,
-    task::JoinHandle,
     time::{MissedTickBehavior, interval},
 };
 
-enum Owner {
-    Local {
-        transport: Arc<RelayTransport>,
-        rpc: JoinHandle<Result<()>>,
-    },
-    External(peer::Connection),
-}
 struct Session {
     grant: Grant,
-    owner: Owner,
-}
-impl Drop for Session {
-    fn drop(&mut self) {
-        if let Owner::Local { transport, rpc } = &self.owner {
-            transport.revoke_all();
-            rpc.abort();
-        }
-    }
+    peer: peer::Connection,
 }
 
 impl Session {
     fn inactive(&mut self) -> bool {
-        match &mut self.owner {
-            Owner::Local { transport, rpc } => rpc.is_finished() || transport.check().is_err(),
-            Owner::External(peer) => !peer.active(),
-        }
+        !self.peer.active()
     }
     async fn retire(&self, auth: &Auth<'_>, guest: &mut Guest) -> Result<()> {
-        if let Owner::Local { transport, rpc } = &self.owner {
-            transport.revoke(0)?;
-            rpc.abort();
-        }
         auth.close(guest, &self.grant).await?;
         eprintln!("Serving grant revoked and its channel closed");
         Ok(())
@@ -53,32 +29,22 @@ impl Session {
         runtime: &Grant,
     ) -> Result<bool> {
         let dh = self.grant.challenge.peer_dh.context("missing client key")?;
-        let proof = match &mut self.owner {
-            Owner::External(peer) => match peer.proof(auth, runtime, Some(&self.grant)).await {
-                Ok(proof) => Some(proof),
-                Err(_) => return Ok(false),
-            },
-            Owner::Local { .. } => None,
+        let Ok(proof) = self.peer.proof(auth, runtime, Some(&self.grant)).await else {
+            return Ok(false);
         };
-        let (next, verified) = auth
+        // Retire the replacement grant if delivery fails after the rotation.
+        self.grant = auth
             .session(host.guest, runtime, dh, Some(&self.grant), proof)
             .await?;
-        // Retirement must target the replacement even when delivery fails.
-        self.grant = next;
-        match &mut self.owner {
-            Owner::Local { transport, .. } => transport.renew(0, &verified)?,
-            Owner::External(peer) => {
-                if peer.publish(auth, runtime, &self.grant).await.is_err() {
-                    return Ok(false);
-                }
-            }
+        if self.peer.publish(auth, runtime, &self.grant).await.is_err() {
+            return Ok(false);
         }
         eprintln!("Serving grant renewed on its existing channel");
         Ok(true)
     }
 }
 
-async fn accept_external(
+async fn accept_peer(
     socket: tokio::net::UnixStream,
     auth: &Auth<'_>,
     host: &mut Host<'_>,
@@ -100,17 +66,14 @@ async fn accept_external(
         return Ok(None);
     };
     host.check(auth.boot)?;
-    let (grant, _) = auth
-        .session(host.guest, runtime, peer.key(), None, Some(proof))
+    let grant = auth
+        .session(host.guest, runtime, peer.key(), None, proof)
         .await?;
     if peer.publish(auth, runtime, &grant).await.is_err() {
         auth.close(host.guest, &grant).await?;
         return Ok(None);
     }
-    Ok(Some(Session {
-        grant,
-        owner: Owner::External(peer),
-    }))
+    Ok(Some(Session { grant, peer }))
 }
 
 pub(super) struct Endpoint {
@@ -119,7 +82,7 @@ pub(super) struct Endpoint {
 }
 impl Endpoint {
     pub(super) fn bind(boot: &Boot) -> Result<Self> {
-        let path = boot.run.join("front.sock");
+        let path = boot.run.join("session.sock");
         let listener = UnixListener::bind(&path)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         Ok(Self { listener, path })
@@ -138,7 +101,6 @@ impl Endpoint {
         let mut timer = interval(Duration::from_secs(6));
         timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_measure = Instant::now();
-        let external = auth.boot.spec.front_mode == "external";
         let mut next_open = tokio::time::Instant::now();
         let mut watch = interval(Duration::from_millis(250));
         watch.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -154,7 +116,7 @@ impl Endpoint {
                 },
                 _=renew.recv()=>refresh=true,
                 _=timer.tick()=>{},
-                _=watch.tick(),if external && !connected.is_empty()=>{
+                _=watch.tick(),if !connected.is_empty()=>{
                     if !connected.iter_mut().any(Session::inactive){continue;}
                 },
                 sock=async {
@@ -169,19 +131,10 @@ impl Endpoint {
                         drop(socket);
                         continue;
                     }
-                    let session=if external {
-                        let Some(s)=accept_external(socket,auth,host,&runtime,&connected).await? else{
-                            // Keep abandoned challenge reservations below the
-                            // verifier limit across the 120-second window.
-                            next_open=tokio::time::Instant::now()+Duration::from_secs(2);
-                            continue;
-                        };
-                        s
-                    }else{
-                        host.check(auth.boot)?;
-                        let (grant,transport)=auth.open(host.guest,&runtime).await.context("verify serving channel")?;
-                        let rpc=tokio::spawn(rpc::serve(socket,transport.clone(),auth.boot.spec.routes.clone()));
-                        Session{grant,owner:Owner::Local{transport,rpc}}
+                    let Some(session)=accept_peer(socket,auth,host,&runtime,&connected).await? else {
+                        // Bound abandoned challenge reservations during the verifier window.
+                        next_open=tokio::time::Instant::now()+Duration::from_secs(2);
+                        continue;
                     };
                     connected.push(session);
                     eprintln!("Serving channel established");
@@ -217,9 +170,7 @@ impl Endpoint {
                 }
                 if auth.current(&session.grant).await.is_err() {
                     let old = connected.remove(index);
-                    if let Owner::Local { transport, .. } = &old.owner {
-                        transport.revoke_all();
-                    }
+                    auth.fence_session(&old.grant).await?;
                     host.guest
                         .revoke_session(
                             auth.context(&old.grant)?.channel_digest,

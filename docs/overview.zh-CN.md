@@ -6,7 +6,7 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 ## 实施顺序
 
-1. 在获准的 Linux CVM 上验收签名 OCI、远程证明和加密服务。验证 ASP 分配、启动器隔离、真实 Actor 持钥证明、独立 Viewer、模型读取、推理、续期、撤销和清理。[第一阶段](qualification.md#phase-1-end-to-end-remote-attestation)
+1. 在获准的 Linux CVM 上验收签名 OCI、远程证明和加密服务。验证 ASP 分配、启动器隔离、真实 Actor 持钥证明、无调用方时的服务就绪、调用方认证、模型读取、推理、续期、撤销和清理。[第一阶段](qualification.md#phase-1-end-to-end-remote-attestation)
 2. 使用 Ubuntu 24.04 和 mkosi 26 构建 Actrium OS 0.1.0-alpha.9。读回签名镜像并完成隔离启动验证，再在独立原生 CVM 上重新注册、批准新的度量基线和复跑验收。[第二阶段](qualification.md#phase-2-actrium-os-migration) · [中文构建方案](actrium-os-build.zh-CN.md)
 
 能力验收可以在本地生成合成输入。测试数据、输出和验收记录保留在受控环境中。[验收方法](qualification.md)
@@ -27,7 +27,9 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 ## 证明结果的两个用途
 
-启动器用 `runtime-admission` 授权只读模型视图。模型和引擎就绪后，`serve-session` 需要独立的挑战、当前运行时准入记录和精确的 Peer–Guest 通道绑定。共置验证模式使用独立注册的 Viewer 和经认证的 Hyper 线路。[外部 Front](external-front.md) 独立持有私钥，必须匹配同一 Realm 和获准的 Actor 类型，每次续期都需重新证明持钥。
+启动器用 `runtime-admission` 授权只读模型视图。模型和引擎就绪后，`serve-session` 需要独立的挑战、当前运行时准入记录和精确的 Peer–Guest 通道绑定。服务无需客户端在线即可注册、取证、准入和就绪。Hyper 从真实请求中认证调用方，检查同一 Realm 内的精确 Actor 类型权限、路由和有效会话。会话对端另用 Ed25519 私钥证明持钥，每次续期均需新挑战。
+
+[独立服务审批与会话协议](serving-sessions.md) 依赖正在开发的配套 Actrium SDK。签名域为 `actrium/asp-local-release/2`，`rpc_sha256` 绑定签名清单指定的 RPC 契约文件原始字节。受邀加入的 Realm 只选择一个 Service 包。Profile 的 `service_caller`、签名发布审批和主机工作负载策略的 `caller_type` 必须完全一致。类型白名单不能代替实际调用方身份认证。首启前预留非零 Service UUID，首启配置、签名发布审批、ASP 分配和部署签名均须绑定同一值。授权方仍需通过外部安全流程提供该 Service 的 Realm 凭据，不能直接信任 Agent 可写目录中的文件。旧审批不得复用，现有发行版和调试镜像均不能证明这条路径已通过验收。
 
 `default-v1` 对每次挑战产生一个决策。满足其他必要检查时，适用以下四种组合。[完整策略](loran-verifier.md#default-v1-admission)
 

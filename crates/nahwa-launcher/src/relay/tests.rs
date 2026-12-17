@@ -1,12 +1,11 @@
 use super::*;
-use actr_pack::{ActrPackOptions, pack_actr_package};
 use actr_protocol::app_profile::sign_document;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::Value;
 
 const TEST: &str = "test.example";
 const SERVICE: &str = "example.org/tiny-solver@2.3.4";
-const FRONT: &str = "example.org/tiny-front@3.0.2";
+const CALLER: &str = "example.org/document-client@3.0.2";
 const PROTO: &str = "schema/solver.proto";
 const SOURCE: &str = r#"syntax="proto3";package sample;
 message Data { uint32 id=1; }
@@ -15,14 +14,11 @@ service Tiny { rpc Solve(Data) returns (Data); rpc Other(Data) returns (Data); }
 fn policy() -> Workload {
     Workload {
         service: SERVICE.into(),
-        front: FRONT.into(),
+        caller_type: CALLER.into(),
         entry: "/app/tiny".into(),
         oci: "bin/tiny-solver.oci.tar".into(),
         contract: PROTO.into(),
-        front_entry: "ui/solver.js".into(),
-        front_mode: "external".into(),
         runtime_dir: "/opt/engine".into(),
-        dependency: "service".into(),
         index: "assets/shards.sha256".into(),
         model_prefix: "assets/weights/".into(),
         runtime: "assets/runtime.squashfs".into(),
@@ -46,8 +42,7 @@ fn fixture() -> (Deployment, Value) {
         "open_join":false, "profile_sequence":2,
         "cpu_millis":1000, "memory_bytes":1024, "storage_bytes":4096,
         "package":{
-            "name":"runtime", "profile":"actr.container/1", "service":package(SERVICE,"ab".repeat(32)),
-            "front":package(FRONT,"cd".repeat(32))
+            "name":"runtime", "profile":"actr.container/1", "service":package(SERVICE,"ab".repeat(32))
         }
     })).unwrap();
     deployment.service_href = "https://sealed.example/must-not-be-forwarded".into();
@@ -58,9 +53,8 @@ fn fixture() -> (Deployment, Value) {
         "provider":{"id":TEST,"ice":[],"signaling":[{"url":deployment.signaling,"priority":1,"control_plane_id":"test","ticket_audience":"test"}]},
         "policy":{"membership":"invite-only"},
         "issued_at":"2026-12-01T00:00:00Z",
-        "primary_package":"service","front_package":"ui",
-        "packages":{"service":{"href":"https://test.example/s.actr","sha256":"ab".repeat(32),"type":SERVICE},
-        "ui":{"href":"https://test.example/f.actr","sha256":"cd".repeat(32),"type":FRONT,"dependencies":{"service":"service"}}}
+        "primary_package":"service","service_caller":CALLER,
+        "packages":{"service":{"href":"https://test.example/s.actr","sha256":"ab".repeat(32),"type":SERVICE}}
     });
     (deployment, profile)
 }
@@ -71,26 +65,36 @@ fn signed(mut p: Value) -> Vec<u8> {
 }
 
 #[test]
-fn deployment_is_bound_to_current_profile_and_both_artifacts() {
+fn deployment_is_bound_to_current_profile_and_service() {
     let (mut d, p) = fixture();
     let raw = signed(p.clone());
     let spec = policy();
     let pin = hash_bytes(&raw);
     d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
     selection(&spec, &d, &raw, pin).unwrap();
+    let mut altered = policy();
+    altered.caller_type = "example.org/other-client@3.0.2".into();
+    assert!(selection(&altered, &d, &raw, pin).is_err());
+    let mut absent = p.clone();
+    absent.as_object_mut().unwrap().remove("service_caller");
+    let missing = signed(absent);
+    d.realm_profile = Some(String::from_utf8(missing.clone()).unwrap());
+    assert!(selection(&spec, &d, &missing, hash_bytes(&missing)).is_err());
+    d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
     let mut changed = raw.clone();
     changed.push(b' ');
     assert!(selection(&spec, &d, &changed, pin).is_err());
     for (pointer, replacement) in [
         ("/policy/membership", json!("open")),
         ("/sequence", json!(1)),
+        ("/service_caller", json!("example.org/other-client@3.0.2")),
+        ("/service_caller", json!(SERVICE)),
+        ("/service_caller", Value::Null),
         ("/app/name", json!(format!("other@{TEST}"))),
         ("/app/status", json!("retired")),
         ("/provider/id", json!("unrelated.example")),
         ("/packages/service/sha256", json!("dc".repeat(32))),
-        ("/packages/ui/dependencies", json!({})),
-        ("/packages/ui/type", json!("example.org/unrelated@0.1.0")),
-        ("/packages/ui/sha256", json!("ff".repeat(32))),
+        ("/packages/service/type", json!(CALLER)),
     ] {
         let mut bad = p.clone();
         *bad.pointer_mut(pointer).unwrap() = replacement;
@@ -106,6 +110,9 @@ fn deployment_is_bound_to_current_profile_and_both_artifacts() {
     d.open_join = true;
     assert!(selection(&spec, &d, &raw, pin).is_err());
     d.open_join = false;
+    d.package.front = Some(d.package.service.clone());
+    assert!(selection(&spec, &d, &raw, pin).is_err());
+    d.package.front = None;
     d.profile_sequence = 3;
     assert!(selection(&spec, &d, &raw, pin).is_err());
 }
@@ -126,47 +133,19 @@ fn reject_unrelated_authorities_and_paths() {
     assert!(test_url(&format!("wss://{TEST}:443/ws"), "wss", TEST));
 }
 
-fn lock() -> String {
-    let service = build_self_contained_service_spec(
-        "tiny-solver",
-        ProtoFile {
-            name: "solver.proto".into(),
-            content: SOURCE.into(),
-            path: None,
-        },
-    )
-    .unwrap();
-    format!(
-        r#"[metadata]
-version=2
-[[dependency]]
-name="tiny-solver"
-alias="service"
-actr_type="{SERVICE}"
-fingerprint="{}"
-files=[{{path="{PROTO}",fingerprint="{}"}}]
-"#,
-        service.fingerprint, service.protobufs[0].fingerprint
-    )
-}
-
 #[test]
-fn dependency_lock_has_one_exact_service_and_contract() {
-    let mut spec = policy();
-    let raw = lock();
-    front_lock(raw.as_bytes(), &spec, "tiny-solver", SOURCE).unwrap();
-    for bad in [
-        raw.replace(PROTO, "wrong.proto"),
-        raw.replace(SERVICE, FRONT),
-        raw.replace("version=2", "version=1"),
-        raw.replace("semantic:", "semantic:f"),
-        raw.replace("alias=\"service\"", "alias=\"wrong\""),
-        format!("{raw}[[dependency]]\nname='extra'\n"),
-    ] {
-        assert!(front_lock(bad.as_bytes(), &spec, "tiny-solver", SOURCE).is_err());
+fn reject_legacy_placement_and_unbounded_caller_types() {
+    let v = json!(policy());
+    for name in ["front_mode", "front", "front_entry", "dependency"] {
+        let mut legacy = v.clone();
+        legacy[name] = json!("legacy");
+        assert!(serde_json::from_value::<Workload>(legacy).is_err());
     }
-    spec.routes.push("sample.Tiny.NotInContract".into());
-    assert!(front_lock(raw.as_bytes(), &spec, "tiny-solver", SOURCE).is_err());
+    for caller in ["", "*", SERVICE, "example.org/caller@*"] {
+        let mut spec = policy();
+        spec.caller_type = caller.into();
+        assert!(spec.validate().is_err());
+    }
 }
 
 fn entry(path: &str, role: &str, media: &str, payload: &[u8]) -> Value {
@@ -176,34 +155,10 @@ fn entry(path: &str, role: &str, media: &str, payload: &[u8]) -> Value {
 
 #[test]
 fn authenticated_detached_metadata() -> Result<()> {
-    let (mut deployment, mut profile) = fixture();
+    let (mut deployment, profile) = fixture();
     let spec = policy();
     let signer = SigningKey::from_bytes(&[3; 32]);
     let key = signer.verifying_key();
-    let guest = b"function main(){}";
-    let lock = lock();
-    let f: ActrPackageManifest = serde_json::from_value(json!({
-        "format":"actr-package/2",
-        "actr":{"publisher":"example.org","name":"tiny-front","version":"3.0.2"},
-        "workload":{"profile":"keel.guest/1","entry":spec.front_entry,
-                "keel":{"runtime":"js","guest-api":"keel.guest/1"}},
-        "host":{"profile":"actr.host/1","api":"1.0.0","required-capabilities":["service.call"]},
-        "dependencies":{"service":{"actr":"example.org/tiny-solver","version":"=2.3.4","contract":PROTO}},
-        "signature":{"algorithm":"ed25519","key-id":"placeholder"},
-        "files":[entry(&spec.front_entry,"workload","text/javascript",guest),
-              entry(PROTO,"contract","text/plain",SOURCE.as_bytes()),
-              entry("manifest.lock.toml","lock","application/toml",lock.as_bytes())]
-    }))?;
-    let front = pack_actr_package(&ActrPackOptions {
-        manifest: f,
-        signing_key: signer.clone(),
-        payloads: [
-            (spec.front_entry.clone(), guest.to_vec()),
-            (PROTO.into(), SOURCE.as_bytes().to_vec()),
-            ("manifest.lock.toml".into(), lock.into_bytes()),
-        ]
-        .into(),
-    })?;
     let m: ActrPackageManifest = serde_json::from_value(json!({
         "format":"actr-package/2",
         "actr":{"publisher":"example.org","name":"tiny-solver","version":"2.3.4"},
@@ -222,9 +177,6 @@ fn authenticated_detached_metadata() -> Result<()> {
     }))?;
     let manifest = m.to_toml()?;
     let signature = signer.sign(manifest.as_bytes()).to_bytes();
-    let front_digest = hex::encode(hash_bytes(&front));
-    deployment.package.front.as_mut().unwrap().sha256 = front_digest.clone();
-    profile["packages"]["ui"]["sha256"] = json!(front_digest);
     let raw = signed(profile);
     deployment.realm_profile = Some(String::from_utf8(raw.clone())?);
     let verifier = SigningKey::from_bytes(&[7; 32]).verifying_key();
@@ -241,14 +193,17 @@ fn authenticated_detached_metadata() -> Result<()> {
         deployment: &deployment,
         profile: &raw,
         profile_sha256: hash_bytes(&raw),
+        hardware_profile: [8; 32],
+        instance: uuid::Uuid::new_v4(),
+        deployment_digest: [9; 32],
         publisher: &key,
         verifier: &verifier,
         manifest: manifest.as_bytes(),
         signature: &signature,
         proto: SOURCE.as_bytes(),
     };
-    let values = launch.metadata(&front)?;
-    assert_eq!(values.len(), 10);
+    let values = launch.metadata()?;
+    assert_eq!(values.len(), 8);
     let lookup = |name: &str| {
         values
             .iter()
@@ -262,18 +217,22 @@ fn authenticated_detached_metadata() -> Result<()> {
         hex::encode(launch.relay_sha256).as_bytes()
     );
     assert_eq!(lookup("profile.json"), raw);
-    assert_eq!(lookup("front.actr"), front);
-    for (name, target) in [("front.toml", SERVICE), ("actr.toml", FRONT)] {
-        let document: toml::Value = toml::from_str(std::str::from_utf8(lookup(name))?)?;
-        let rules = document["acl"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0]["type"].as_str(), Some(target));
-        assert_eq!(rules[0]["realm"].as_str(), Some("self"));
-    }
+    assert!(!values.iter().any(|(name, _)| name.starts_with("front.")));
+    let document: toml::Value = toml::from_str(std::str::from_utf8(lookup("actr.toml"))?)?;
+    let rules = document["acl"]["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0]["type"].as_str(), Some(CALLER));
+    assert_eq!(rules[0]["realm"].as_str(), Some("self"));
     let wire = signed_json::parse(lookup("deployment.json"))?;
     assert_eq!(lookup("contract.proto"), SOURCE.as_bytes());
     assert_eq!(wire["routes"], json!(spec.routes));
-    assert_eq!(wire["front_mode"], "external");
+    assert!(wire.get("front_mode").is_none());
+    assert!(wire["package"].get("front").is_none());
+    assert_eq!(wire["caller_type"], CALLER);
+    assert_eq!(
+        wire["hardware_profile"],
+        hex::encode(launch.hardware_profile)
+    );
     assert_eq!(wire["model_index"], spec.index);
     assert_eq!(wire["audience"], TEST);
     assert_eq!(wire["open_join"], false);
@@ -284,7 +243,6 @@ fn authenticated_detached_metadata() -> Result<()> {
         cfg["deployment"]["realm"].as_str(),
         Some(deployment.realm.as_str())
     );
-    assert!(launch.metadata(&front[..front.len() - 1]).is_err());
     let mut different = spec.clone();
     different.entry = "/app/other".into();
     assert!(
@@ -292,24 +250,24 @@ fn authenticated_detached_metadata() -> Result<()> {
             spec: &different,
             ..launch
         }
-        .metadata(&front)
+        .metadata()
         .is_err()
     );
     different = spec.clone();
-    different.front_mode = "co-located".into();
+    different.routes.push("sample.Tiny.NotInContract".into());
     assert!(
         Launch {
             spec: &different,
             ..launch
         }
-        .metadata(&front)
-        .is_ok()
+        .metadata()
+        .is_err()
     );
     let original = launch.proto;
     launch.proto = b"unapproved";
-    assert!(launch.metadata(&front).is_err());
+    assert!(launch.metadata().is_err());
     launch.proto = original;
     launch.signature = &[0; 64];
-    assert!(launch.metadata(&front).is_err());
+    assert!(launch.metadata().is_err());
     Ok(())
 }

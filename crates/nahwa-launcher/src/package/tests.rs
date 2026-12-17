@@ -9,14 +9,11 @@ use std::{
 fn workload() -> Workload {
     Workload {
         service: "example.org/caption-worker@3.2.1".into(),
-        front: "example.org/caption-client@2.4.0".into(),
+        caller_type: "example.org/caption-client@2.4.0".into(),
         entry: "/app/caption".into(),
         oci: "bin/caption-image.oci.tar".into(),
         contract: "proto/caption.proto".into(),
-        front_entry: "ui/main.js".into(),
-        front_mode: "external".into(),
         runtime_dir: "/opt/engine".into(),
-        dependency: "worker".into(),
         index: "assets/index.sha256".into(),
         model_prefix: "assets/model/".into(),
         runtime: "assets/worker.squashfs".into(),

@@ -12,11 +12,9 @@ use crate::{
     inventory,
     package::{self, Package},
     relay::{self, Relay},
-    rpc,
     runtime::Runtime,
     sandbox::{self, Sandbox},
     slot::Slot,
-    transport::RelayTransport,
     view::Volume,
 };
 use actr_protocol::verifier::{
@@ -152,10 +150,6 @@ impl Running {
             }
         }
         let engine = host.engine(b).context("exclusive engine and bundled ABI")?;
-        if b.spec.front_mode == "co-located" {
-            auth.viewer().await.context("independent Viewer")?;
-            eprintln!("Independent Viewer Front connected to the managed Service");
-        }
         host.check(b)?;
         auth.ready(&grant).await?;
         let endpoint = sessions::Endpoint::bind(b)?;

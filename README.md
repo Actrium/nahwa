@@ -2,9 +2,11 @@
 
 [简体中文](docs/overview.zh-CN.md) · [Architecture](docs/architecture.md) · [Qualification](docs/qualification.md) · [Actrium OS](images/actrium-os/README.md)
 
-Nahwa runs signed Actrium OCI services inside a confidential VM. Its Rust launcher checks the deployment and archive, assigns one accelerator and starts the Guest under Syd. Loran Verifier decides whether that specific Guest may read the model and whether an independently authenticated Front may open a session.
+Nahwa runs signed Actrium OCI services inside a confidential VM. Its Rust launcher checks the deployment and archive, assigns one accelerator and starts the Guest under Syd. Loran Verifier decides whether that specific Guest may read the model and whether a peer may open an encrypted session. The Service can reach readiness without any caller online.
 
 **Current scope** · Linux x86-64, Intel TDX and one confidential NVIDIA H20. The policy covers approved public data. Private models, confidential prompts and key release are outside this scope. Actrium OS `0.1.0-alpha.9` ships with a signed Runtime, Hyper, ASP Agent and launcher. Native CVM qualification and binary distribution review remain open.
+
+**Standalone Service integration on main** uses the pinned public SDK and requires fresh v2 approvals. The Alpha.9 tag predates this integration. Build and qualify a new image before enabling it. See [Service approval and serving sessions](docs/serving-sessions.md) before preparing an assignment.
 
 ## How a request reaches the Guest
 
@@ -17,14 +19,16 @@ flowchart LR
     Launcher --> Collector["Isolated collector"]
     Collector -->|Challenge-bound evidence| Verifier["Loran Verifier + Rust appraiser"]
     Verifier -->|Signed runtime and session grants| Launcher
-    Front["Independent Viewer Front"] <-->|Encrypted peer RPC| Hyper["Actrium Hyper"]
+    Caller["Authenticated caller"] <-->|Encrypted peer RPC| Hyper["Actrium Hyper"]
+    Launcher -->|Admitted channel and revocation| Hyper
     Hyper <--> Guest
 ```
 
 1. **Place the service.** ASP supplies authenticated deployment metadata and a complete archive digest. The Agent fetches the Service from the approved ACTR Package origin on demand. On every launch the worker checks the archive signature and deployment digest, including on cache hits.
 2. **Authenticate the launch.** The launcher checks the operator approval, signed package, resource index, OCI entry, RPC contract and host inventory. It starts a rootless Guest under a device-specific lease. The model view stays hidden.
 3. **Admit the runtime.** The collector binds the CPU quote, boot log and GPU report to a fresh challenge. The appraiser returns verified facts. Loran binds its decision to the Actor, measured launch, policy, deployment and lease. Only a current `runtime-admission` grant exposes read-only model ranges.
-4. **Authorize each session.** A separate `serve-session` challenge proves the peer's key and binds the encrypted channel to the admitted Guest. Expiry or revocation closes access. Teardown must drain the process group and remove private device nodes before reuse. Incomplete cleanup leaves the device quarantined.
+4. **Report Service readiness.** Verify engine health and device ownership under the live admission. ASP can report a ready Service with no active sessions.
+5. **Authorize each session.** Hyper authenticates the caller and checks the exact same-Realm ACL and route. A separate `serve-session` challenge proves the peer's key and binds the encrypted channel to the admitted Guest. Expiry or revocation closes access. Teardown must drain the process group and remove private device nodes before reuse. Incomplete cleanup leaves the device quarantined.
 
 The signed ZIP64 `.actr` carries the OCI layer, workload userspace, model index and weights. Actrium caps the complete archive at **128 GiB** and expanded OCI layers at **256 GiB**. Nahwa applies tighter limits to the code, model and runtime. Disk and memory quotas remain independent. The launcher reads model ranges from the authenticated archive through FUSE. A Python inference engine brings its own interpreter and dependencies in the signed runtime layer. The host supplies the approved driver and leased devices. [Archive and launch contract](docs/rust-migration.md#large-artifacts-and-protected-launch)
 
@@ -41,13 +45,13 @@ Missing or invalid evidence, stale challenges, invalid or revoked certificates, 
 
 ## Build from source
 
-Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C toolchain, pkg-config, OpenSSL development files and protoc. Use an empty directory for the public Actrium checkout. The [image contract](images/actrium-os/runtime.toml) pins both Actrium and the unmodified dstack sources. The Actrium interfaces are available in [upstream PR #788](https://github.com/Actrium/actrium/pull/788). Actrium builds independently of Nahwa.
+Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C toolchain, pkg-config, OpenSSL development files and protoc. Use an empty directory for the public Actrium checkout. The [image contract](images/actrium-os/runtime.toml) pins both Actrium and the unmodified dstack sources. The commands below describe the pinned release baseline. The standalone Service branch requires a matching SDK revision before a clean release build. Actrium builds independently of Nahwa.
 
 ```sh
 export ACTRIUM="$PWD/../actrium-sdk"
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git ef4bce94d765b721f367d06cad1ac5bacd8a1ac1
-git -C "$ACTRIUM" checkout --detach ef4bce94d765b721f367d06cad1ac5bacd8a1ac1
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 55aa9f425f34bf9b1619ff1a5969af6fd334b24f
+git -C "$ACTRIUM" checkout --detach 55aa9f425f34bf9b1619ff1a5969af6fd334b24f
 scripts/link-actrium.sh "$ACTRIUM"
 python3 -B crates/nahwa-collector/prepare.py
 cargo build --release --locked -p nahwa-runtime --no-default-features --features runtime
@@ -68,11 +72,11 @@ target/operator/release/actr confidential --help
 scripts/check.sh --collector
 ```
 
-[Build prerequisites](docs/rust-progress.md#build-prerequisites) · [Inspect, verify and audit evidence](docs/evidence-cli.md) · [External Front authorization](docs/external-front.md) · [Runtime updates](docs/runtime-update.md)
+[Build prerequisites](docs/rust-progress.md#build-prerequisites) · [Inspect, verify and audit evidence](docs/evidence-cli.md) · [Serving sessions](docs/serving-sessions.md) · [Runtime updates](docs/runtime-update.md)
 
 ## Build or verify Actrium OS
 
-Actrium OS uses Ubuntu 24.04 LTS and mkosi 26. The signed Unified Kernel Image binds the verified OS and separately signed Runtime. Prepare the [builder and external signing inputs](images/actrium-os/dev/PRERELEASE.md) first. Run the appropriate command from the repository root.
+Actrium OS uses Ubuntu 24.04 LTS and mkosi 26. The signed release manifest commits to the measured, unsigned Unified Kernel Image and the separately signed Runtime. Prepare the [builder and external signing inputs](images/actrium-os/dev/PRERELEASE.md) first. Run the appropriate command from the repository root.
 
 ```sh
 images/actrium-os/actrium-os build --config "$BUILD_CONFIG"

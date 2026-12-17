@@ -8,7 +8,7 @@ mod agent;
 #[cfg(all(feature = "runtime", target_os = "linux", target_arch = "x86_64"))]
 mod discovery;
 #[cfg(all(feature = "runtime", target_os = "linux", target_arch = "x86_64"))]
-mod front;
+mod inputs;
 #[cfg(all(feature = "runtime", target_os = "linux", target_arch = "x86_64"))]
 mod managed;
 #[cfg(all(feature = "runtime", target_os = "linux", target_arch = "x86_64"))]

@@ -36,6 +36,11 @@ struct Pins {
     gid: u32,
 }
 
+fn matches_service(pin: &[u8], approved: Uuid) -> bool {
+    !approved.is_nil()
+        && std::str::from_utf8(pin).is_ok_and(|s| s.trim_end_matches('\n') == approved.to_string())
+}
+
 pub(super) async fn check(root: &Path, policy: &Path) -> Result<Value> {
     ensure!(
         root.canonicalize()? == root
@@ -93,15 +98,17 @@ pub(super) async fn check(root: &Path, policy: &Path) -> Result<Value> {
     let signed: SignedRelease = serde_json::from_slice(&read(&dir.join("approval.json"), 65_536)?)?;
     let valid = signed.verify(&operator, pins.pool, &pins.audience, now_ms())?;
     let release = valid.release();
+    let service_id = read(&root.join("control/service.id"), 64)?;
+    ensure!(
+        matches_service(&service_id, release.service_id),
+        "approval does not match the provisioned Service"
+    );
     ensure!(
         release.policy == pins.policy
             && release.public_only
+            && release.caller_type == spec.caller_type
             && release.package.service.actor_type == spec.service
-            && release
-                .package
-                .front
-                .as_ref()
-                .is_some_and(|f| f.actor_type == spec.front)
+            && release.package.front.is_none()
             && release.hardware_profile_sha256 == pins.hardware,
         "wrong public Test policy"
     );
@@ -131,8 +138,7 @@ pub(super) async fn check(root: &Path, policy: &Path) -> Result<Value> {
         },
         current,
     )?;
-    let front = read(&dir.join("front.actr"), 16 << 20)?;
-    valid.verify_metadata(package.manifest(), package.signature(), &front)?;
+    valid.verify_metadata(package.manifest(), package.signature())?;
     package
         .unpack(
             Unpack {
@@ -155,4 +161,20 @@ pub(super) async fn check(root: &Path, policy: &Path) -> Result<Value> {
         "archive_bytes":release.size,"manifest_sha256":release.manifest_sha256,
         "archive_sha256":release.package.service.sha256,"model_published":false,"admission":false}),
     )
+}
+
+#[test]
+fn spool_requires_the_reserved_service_identity() {
+    let id = Uuid::from_u128(19);
+    assert!(matches_service(id.to_string().as_bytes(), id));
+    assert!(matches_service(format!("{id}\n").as_bytes(), id));
+    assert!(!matches_service(id.simple().to_string().as_bytes(), id));
+    assert!(!matches_service(
+        id.to_string().as_bytes(),
+        Uuid::from_u128(20)
+    ));
+    assert!(!matches_service(
+        Uuid::nil().to_string().as_bytes(),
+        Uuid::nil()
+    ));
 }

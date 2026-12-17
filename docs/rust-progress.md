@@ -4,19 +4,19 @@ Use the [migration plan](rust-migration.md) for ownership and the full qualifica
 
 ## Build prerequisites
 
-Use Rust 1.95 or newer, Cargo, Python 3.12 or newer, protoc and separate Actrium and Nahwa source trees. Follow the [Linux build recipe](../images/actrium-os/RUST-SOURCES.md#capture-the-actual-build) for image inputs. Use a separate clean checkout of the public commit pinned in [runtime.toml](../images/actrium-os/runtime.toml). The protected-runtime interfaces are available in [the upstream pull request](https://github.com/Actrium/actrium/pull/788). The selector checks the exact Git commit, tracked changes and untracked source before creating the ignored link. It never changes the selected checkout. Ordinary Actrium builds resolve no Nahwa dependency. Review ignored build inputs independently.
+Use Rust 1.95 or newer, Cargo, Python 3.12 or newer, protoc and separate Actrium and Nahwa source trees. Follow the [Linux build recipe](../images/actrium-os/RUST-SOURCES.md#capture-the-actual-build) for image inputs. Use a separate clean checkout of the public commit pinned in [runtime.toml](../images/actrium-os/runtime.toml). The following commands target the pinned release baseline. The standalone Service changes need a newer, matching Actrium SDK. Update the pin and requalify the complete pairing before distribution. The selector checks the exact Git commit, tracked changes and untracked source before creating the ignored link. It never changes the selected checkout. Ordinary Actrium builds resolve no Nahwa dependency. Review ignored build inputs independently.
 
 ```sh
 # ACTRIUM names a new, empty destination outside the Nahwa checkout.
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git ef4bce94d765b721f367d06cad1ac5bacd8a1ac1
-git -C "$ACTRIUM" checkout --detach ef4bce94d765b721f367d06cad1ac5bacd8a1ac1
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 55aa9f425f34bf9b1619ff1a5969af6fd334b24f
+git -C "$ACTRIUM" checkout --detach 55aa9f425f34bf9b1619ff1a5969af6fd334b24f
 scripts/link-actrium.sh "$ACTRIUM"
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-See [diagnostic input and trust configuration](evidence-cli.md), [external client enrollment](external-front.md) and [whole-image upgrades](runtime-update.md). The optional operator build enables `actr confidential` and its `profile`, `inventory`, `approve`, `sign-deployment`, `check-spool`, `recover`, `evidence inspect`, `evidence verify` and `evidence audit` commands. The ordinary Runtime uses `actr oci managed-relay`. Keep the ASP Agent, Collector and Loran in their respective permission domains.
+See [diagnostic input and trust configuration](evidence-cli.md), [Service approvals and session authorization](serving-sessions.md) and [whole-image upgrades](runtime-update.md). The optional operator build enables `actr confidential` and its `profile`, `inventory`, `approve`, `sign-deployment`, `check-spool`, `recover`, `evidence inspect`, `evidence verify` and `evidence audit` commands. The ordinary Runtime uses `actr oci managed-relay`. Keep the ASP Agent, Collector and Loran in their respective permission domains.
 
 Prepare the collector's independently pinned source snapshot through `crates/nahwa-collector/prepare.py`. Use the Linux environment for kernel and filesystem integration tests. Build and test Actrium OS separately through its [preflight and offline build](../images/actrium-os/dev/PRERELEASE.md).
 
@@ -38,7 +38,7 @@ The launcher compares the signed model inventory, membership, sizes and hashes. 
 
 ## M3 · Protected launch
 
-The `agent` build runs `actr asp-agent run` as an unprivileged principal. The `launcher` build runs `actr confidential broker` and `actr confidential workload` as separate privileged processes. The trusted launcher rechecks the signed deployment, host inventory and measured OCI configuration, then grants private GPU access under the supervisor. Qualify protected launch with independently provisioned Service and Viewer credentials. Co-located validation uses an enrolled Viewer and an authenticated Hyper route. Qualify external peer routing separately. The embedded `actr` Runtime composes public Hyper and protocol APIs for `actr oci managed-relay`.
+The `agent` build runs `actr asp-agent run` as an unprivileged principal. The `launcher` build runs `actr confidential broker` and `actr confidential workload` as separate privileged processes. The trusted launcher rechecks the signed deployment, host inventory and measured OCI configuration, then grants private GPU access under the supervisor. Qualify the Service without a companion archive or connected caller. Then prove an authenticated same-Realm caller can reach an approved route only with an active serving grant. Preserve challenge, channel and replay checks at renewal and after revocation. The embedded `actr` Runtime composes public Hyper and protocol APIs for `actr oci managed-relay`.
 
 ## M4 · Signed ZIP64 delivery and deployment
 

@@ -259,7 +259,7 @@ library and issues the sole live decision.
 4. Verify fresh CPU evidence, event-log replay and GPU evidence on the
    new host. Require the matching driver, protected device mode and
    exclusive lease. Record hardware observations and warnings exactly.
-5. Repeat the full signed workload and Front lifecycle. Check an ACTR
+5. Verify Service readiness before connecting a caller. Then establish an authorized session over Hyper. Check an ACTR
    Package cache miss, a verified cache hit and rejection of tampered
    bytes. Exercise cancellation, renewal, revocation and cleanup. Follow the
    [qualification gates](../BUILD.md#5-implementation-milestones-and-stop-conditions).

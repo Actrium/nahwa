@@ -1,5 +1,5 @@
 //! Systemd confines the relay to its authenticated IPC and public metadata.
-use super::{Launch, MAX_FRONT};
+use super::Launch;
 use actr_protocol::verifier::canonical_actr_id;
 use anyhow::{Context, Result, ensure};
 use nahwa_integrity::tree::trusted_file_digest;
@@ -152,14 +152,10 @@ fn install(spec: &Launch<'_>) -> Result<IpAddr> {
         trusted_dir(path)?;
     }
     private_dir(&root.join("actor-state"), uid, gid, 0o700)?;
-    let colocated = spec.spec.front_mode == "co-located";
-    if colocated {
-        private_dir(&root.join("actor-state/front"), uid, gid, 0o700)?;
-    }
-    for client in std::iter::once("identity.json").chain(colocated.then_some("front.json")) {
+    {
         let secret = control
             .join("service-client")
-            .join(client)
+            .join("identity.json")
             .symlink_metadata()?;
         ensure!(
             secret.is_file()
@@ -184,8 +180,7 @@ fn install(spec: &Launch<'_>) -> Result<IpAddr> {
         md.mode() & 0o6000 == 0 && trusted_file_digest(&exe, 0)? == spec.relay_sha256,
         "unapproved Actr executable"
     );
-    let front = file(&control.join("release/front.actr"), 0, MAX_FRONT)?;
-    let metadata = spec.metadata(&front)?;
+    let metadata = spec.metadata()?;
     let managed = run.join("managed");
     fs::create_dir(&managed)?;
     for (name, data) in metadata {
@@ -260,12 +255,6 @@ fn command(spec: &Launch<'_>, unit: &str, addr: IpAddr, parent: Option<&str>) ->
         format!("StandardError=append:{run}/relay.log"),
     ] {
         cmd.arg("-p").arg(prop);
-    }
-    if spec.spec.front_mode == "co-located" {
-        cmd.args([
-            "-p",
-            &format!("LoadCredential=front-client.json:{root}/control/service-client/front.json"),
-        ]);
     }
     cmd.args([
         format!("--setenv=HOME={state}"),

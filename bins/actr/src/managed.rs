@@ -1,12 +1,16 @@
-//! The managed actor accepts only encrypted RPCs from the registered Front.
+//! The Service accepts only Hyper-authenticated RPCs on live verified channels.
 use crate::{
     Stage, discovery,
-    front::{check_config, load},
+    inputs::{check_config, load},
 };
 use actr_framework::{Bytes, Context as ActrContext, MessageDispatcher, Workload};
-use actr_hyper::{ActrRef, Dest, Node, issuer_client::RealmClientKey, oci::ExternalGuest};
+use actr_hyper::{
+    ActrRef, Node,
+    issuer_client::RealmClientKey,
+    oci::{ExternalGuest, exact_acl},
+};
 use actr_protocol::{
-    ActrError, ActrId, ActrResult, PayloadType, ReplyMode, RpcEnvelope,
+    ActrError, ActrResult, ReplyMode, RpcEnvelope,
     app_profile::AppProfile,
     verifier::{decode_digest, hash_bytes},
 };
@@ -14,64 +18,25 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::{
-    collections::BTreeSet,
-    fs,
-    os::unix::fs::MetadataExt,
-    path::Path,
-    sync::{Arc, OnceLock},
-};
+use std::{collections::BTreeSet, fs, os::unix::fs::MetadataExt, path::Path, sync::Arc};
 use tokio::sync::Mutex;
 
 type Shared = Arc<Mutex<Option<ExternalGuest>>>;
-pub(super) type Routes = Arc<BTreeSet<String>>;
-
-/// A local test Front requires its own enrolled Viewer. In external mode
-/// the runtime authenticates each incoming peer against the exact type ACL.
-#[derive(Clone)]
-pub(super) enum Access {
-    External,
-    CoLocated(Arc<OnceLock<ActrId>>),
-}
-
-impl Access {
-    fn from_metadata(value: &Value) -> Result<Self> {
-        match value.as_str() {
-            Some("external") => Ok(Self::External),
-            Some("co-located") => Ok(Self::CoLocated(Arc::new(OnceLock::new()))),
-            _ => anyhow::bail!("invalid Front mode"),
-        }
-    }
-
-    fn caller(&self, service: &ActrId, caller: Option<&ActrId>) -> ActrResult<ActrId> {
-        let denied = || ActrError::PermissionDenied("unauthorized Front".into());
-        let peer = caller
-            .filter(|id| id.realm == service.realm && *id != service)
-            .ok_or_else(denied)?;
-        if let Self::CoLocated(bound) = self
-            && bound.get() != Some(peer)
-        {
-            return Err(denied());
-        }
-        Ok(peer.clone())
-    }
-}
+type Routes = BTreeSet<String>;
 
 struct Actor {
     relay: Shared,
-    access: Access,
     routes: Routes,
 }
 
 pub(super) struct Registration {
     pub actor: ActrRef,
-    pub profile: AppProfile,
-    pub publisher: [u8; 32],
-    pub service_key: String,
+    pub profile: u64,
+    pub hardware_profile: [u8; 32],
+    pub deployment_digest: [u8; 32],
+    pub instance: uuid::Uuid,
     pub model: [u8; 32],
     pub archive: [u8; 32],
-    pub routes: Routes,
-    pub access: Access,
     pub capabilities: Vec<String>,
 }
 
@@ -104,7 +69,7 @@ fn approved_routes(value: &Value, proto: &[u8]) -> Result<Routes> {
             "undeclared or duplicate route"
         );
     }
-    Ok(Arc::new(routes))
+    Ok(routes)
 }
 
 #[async_trait]
@@ -118,7 +83,6 @@ impl MessageDispatcher for Dispatch {
         env: RpcEnvelope,
         ctx: &C,
     ) -> ActrResult<Bytes> {
-        let caller = service.access.caller(ctx.self_id(), ctx.caller_id())?;
         if !service.routes.contains(&env.route_key) {
             return Err(ActrError::UnknownRoute(env.route_key));
         }
@@ -128,7 +92,7 @@ impl MessageDispatcher for Dispatch {
         let mut guest = lock
             .take()
             .ok_or_else(|| ActrError::Unavailable("Guest unavailable".into()))?;
-        let reply = guest.dispatch(env, caller).await;
+        let reply = guest.dispatch_authenticated(env, ctx).await;
         // A cancelled dispatch never returns the stream to the transport.
         // ExternalGuest retires itself on malformed replies or I/O errors.
         *lock = Some(guest);
@@ -138,6 +102,48 @@ impl MessageDispatcher for Dispatch {
 
 pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<Registration> {
     let meta = actr_protocol::signed_json::parse(&load(input, "deployment.json", 65536)?)?;
+    let fields = [
+        "format",
+        "audience",
+        "realm",
+        "instance",
+        "deployment_digest",
+        "issuer",
+        "signaling",
+        "open_join",
+        "profile_sequence",
+        "routes",
+        "model_index",
+        "caller_type",
+        "package",
+        "profile_sha256",
+        "hardware_profile",
+    ];
+    ensure!(
+        meta["format"] == "nahwa.managed-service/2"
+            && meta.as_object().is_some_and(|obj| obj.len() == fields.len()
+                && fields.iter().all(|name| obj.contains_key(*name)))
+            && meta["package"]
+                .as_object()
+                .is_some_and(|package| package.len() == 1 && package.contains_key("service")),
+        "unexpected managed profile"
+    );
+    let caller_type = meta["caller_type"].as_str().context("missing caller ACL")?;
+    let ty = actr_protocol::ActrType::from_string_repr(caller_type)?;
+    ty.validate()?;
+    ensure!(
+        caller_type == ty.to_string_repr(),
+        "noncanonical caller type"
+    );
+    let pin = |name: &str| -> Result<[u8; 32]> {
+        decode_digest(meta[name].as_str().context("missing pin")?)
+            .filter(|d| *d != [0; 32])
+            .context("invalid pin")
+    };
+    let hardware_profile = pin("hardware_profile")?;
+    let deployment_digest = pin("deployment_digest")?;
+    let instance: uuid::Uuid = serde_json::from_value(meta["instance"].clone())?;
+    ensure!(!instance.is_nil(), "invalid launch instance");
     let domain = meta["audience"]
         .as_str()
         .context("missing approved audience")?;
@@ -167,7 +173,7 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
     let sig = load(input, "manifest.sig", 64)?;
     let proto = load(input, "contract.proto", 1 << 20)?;
     let selection = profile.selection.as_ref().context("missing selection")?;
-    let (pkg, front) = selection.selected().map_err(anyhow::Error::msg)?;
+    let pkg = selection.primary_service().map_err(anyhow::Error::msg)?;
     let ty = pkg.actr_type().map_err(anyhow::Error::msg)?;
     let public: [u8; 32] = STANDARD
         .decode(
@@ -190,7 +196,6 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
             && entry.sha256 == hex::encode(hash_bytes(&proto))),
         "unverified RPC contract"
     );
-    let access = Access::from_metadata(&meta["front_mode"])?;
     let routes = approved_routes(&meta["routes"], &proto)?;
     let index = meta["model_index"]
         .as_str()
@@ -217,25 +222,16 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
             && meta["profile_sequence"] == profile.sequence
             && pkg.r#type == manifest.actr_type()
             && meta["package"]["service"]["actor_type"] == pkg.r#type
-            && meta["package"]["front"]["actor_type"] == front.r#type
+            && selection.service_caller.as_deref() == Some(caller_type)
+            && caller_type != pkg.r#type
             && meta["package"]["service"]["sha256"]
                 == pkg.fixed_digest().context("unpinned service")?
-            && meta["package"]["front"]["sha256"]
-                == front.fixed_digest().context("unpinned Front")?
-            && meta["package"]["front"]["public_key"] == STANDARD.encode(public)
             && meta["package"]["service"]["key_id"] == id
-            && meta["package"]["front"]["key_id"] == id
             && manifest.signature.key_id == id,
         "unapproved profile or artifacts"
     );
-    check_config(
-        input,
-        &public,
-        fs::metadata(dir)?.uid(),
-        matches!(access, Access::CoLocated(_)),
-    )?;
-    let client_key = credential(dir, "realm-client.json", &profile)?;
-    let client_id = client_key.key_id();
+    check_config(input, &public, fs::metadata(dir)?.uid())?;
+    let client_key = credential(dir, &profile)?;
     let node = Node::from_config_file(input.join("actr.toml"))
         .await
         .context(Stage("service configuration"))?;
@@ -252,21 +248,13 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
                     .signaling
                     .iter()
                     .any(|s| s.url == config.signaling_url.as_str())
-                && front
-                    .dependencies
-                    .values()
-                    .any(|package| package == &selection.primary_package)
-                && same_realm_acl(config, &front.r#type),
-            "invalid protected Service endpoints or Front ACL"
+                && exact_acl(config.acl.as_ref(), &config.realm, caller_type),
+            "invalid protected Service endpoints or caller ACL"
         );
     }
     let node = node
         .with_actr_type(ty)
-        .link(Actor {
-            relay,
-            access: access.clone(),
-            routes: routes.clone(),
-        })
+        .link(Actor { relay, routes })
         .await?
         .with_detached_oci_runtime(raw, sig, public, proto)
         .await
@@ -279,39 +267,24 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
     let live = node.start().await.context(Stage("service startup"))?;
     let id = live.actr_id().to_string_repr();
     ensure!(live.actr_id().realm == realm, "wrong actor realm");
-    write_id(dir, "managed-id", &id)?;
+    write_id(dir, &id)?;
     Ok(Registration {
         actor: live,
-        profile,
-        publisher: public,
-        service_key: client_id,
+        profile: profile.sequence,
+        hardware_profile,
+        deployment_digest,
+        instance,
         archive,
         model,
-        routes,
-        access,
         capabilities,
     })
 }
 
-pub(super) fn same_realm_acl(config: &actr_config::RuntimeConfig, peer_type: &str) -> bool {
-    exact_acl(config.acl.as_ref(), &config.realm, peer_type)
-}
-
-fn exact_acl(acl: Option<&actr_protocol::Acl>, realm: &str, peer_type: &str) -> bool {
-    use actr_protocol::acl_rule::{Permission, SourceRealm};
-    let Some([rule]) = acl.map(|acl| acl.rules.as_slice()) else {
-        return false;
-    };
-    rule.permission == Permission::Allow as i32
-        && rule.from_type.to_string_repr() == peer_type
-        && matches!(&rule.source_realm, Some(SourceRealm::Realm(name)) if name == realm)
-}
-
-pub(super) fn credential(dir: &Path, name: &str, profile: &AppProfile) -> Result<RealmClientKey> {
+fn credential(dir: &Path, profile: &AppProfile) -> Result<RealmClientKey> {
     let key_path = std::path::PathBuf::from(
         std::env::var_os("CREDENTIALS_DIRECTORY").context("credentials missing")?,
     )
-    .join(name);
+    .join("realm-client.json");
     // systemd presents LoadCredential files on a private, read-only mount.
     // Parse the issued key in memory without making a second on-disk copy.
     let owner = fs::metadata(dir)?;
@@ -345,43 +318,13 @@ pub(super) fn credential(dir: &Path, name: &str, profile: &AppProfile) -> Result
     Ok(RealmClientKey::new(file.realm, file.provider_id, secret))
 }
 
-pub(super) async fn request(
-    actor: &ActrRef,
-    target: &ActrId,
-    value: &Value,
-    routes: &Routes,
-) -> Result<Value> {
-    let method = value["method"].as_str().context("missing method")?;
-    ensure!(
-        routes.contains(method) && !actor.is_shutting_down(),
-        "unavailable managed service"
-    );
-    let body = hex::decode(value["data"].as_str().context("missing ciphertext")?)?;
-    match actor
-        .app_context()
-        .await
-        .call_raw(
-            &Dest::Peer(target.clone()),
-            method.to_owned(),
-            PayloadType::RpcReliable,
-            body.into(),
-            30000,
-        )
-        .await
-    {
-        Ok(bytes) => Ok(serde_json::json!({"data":hex::encode(bytes)})),
-        Err(ActrError::PermissionDenied(_)) => Ok(serde_json::json!({"denied":5})),
-        Err(e) => Err(e.into()),
-    }
-}
-
-pub(super) fn write_id(dir: &Path, name: &str, id: &str) -> Result<()> {
+fn write_id(dir: &Path, id: &str) -> Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(dir.join(name))?;
+        .open(dir.join("managed-id"))?;
     file.write_all(id.as_bytes())?;
     Ok(())
 }
@@ -406,63 +349,6 @@ mod tests {
         ] {
             assert!(approved_routes(&bad, proto).is_err());
         }
-        Ok(())
-    }
-
-    #[test]
-    fn signed_peer_type_and_realm_are_exact() -> Result<()> {
-        use actr_protocol::{
-            Acl, AclRule, ActrType,
-            acl_rule::{Permission, SourceRealm},
-        };
-        let realm = "demo@provider.example";
-        let peer_type = "provider.example/client@1.2.0";
-        let mut acl = Acl {
-            rules: vec![AclRule {
-                permission: Permission::Allow as i32,
-                from_type: ActrType::from_string_repr(peer_type)?,
-                source_realm: Some(SourceRealm::Realm(realm.into())),
-            }],
-        };
-        assert!(exact_acl(Some(&acl), realm, peer_type));
-        assert!(!exact_acl(None, realm, peer_type));
-        assert!(!exact_acl(Some(&acl), "other@provider.example", peer_type));
-        assert!(!exact_acl(
-            Some(&acl),
-            realm,
-            "provider.example/client@1.2.1"
-        ));
-        acl.rules.push(acl.rules[0].clone());
-        assert!(!exact_acl(Some(&acl), realm, peer_type));
-        acl.rules.pop();
-        acl.rules[0].source_realm = Some(SourceRealm::AnyRealm(true));
-        assert!(!exact_acl(Some(&acl), realm, peer_type));
-        Ok(())
-    }
-
-    #[test]
-    fn external_and_co_located_callers_cannot_cross_scopes() -> Result<()> {
-        let service = ActrId::from_string_repr("1.demo@provider.example")?;
-        let same = ActrId::from_string_repr("2.demo@provider.example")?;
-        let wrong = ActrId::from_string_repr("3.other@provider.example")?;
-        let unrelated = ActrId::from_string_repr("4.demo@provider.example")?;
-        let external = Access::from_metadata(&json!("external"))?;
-        let local = Access::from_metadata(&json!("co-located"))?;
-        for access in [&external, &local] {
-            assert!(access.caller(&service, None).is_err());
-            assert!(access.caller(&service, Some(&service)).is_err());
-            assert!(access.caller(&service, Some(&wrong)).is_err());
-        }
-        assert_eq!(external.caller(&service, Some(&same))?, same);
-        assert!(local.caller(&service, Some(&same)).is_err());
-        let Access::CoLocated(bound) = &local else {
-            panic!("wrong mode")
-        };
-        bound.set(same.clone()).unwrap();
-        assert_eq!(local.caller(&service, Some(&same))?, same);
-        assert!(local.caller(&service, Some(&unrelated)).is_err());
-        assert!(Access::from_metadata(&Value::Null).is_err());
-        assert!(Access::from_metadata(&json!("internal")).is_err());
         Ok(())
     }
 }

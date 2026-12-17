@@ -229,7 +229,7 @@ evidence. Only Loran Verifier can make a live decision.
 | G1 · Staging | Reviewed binary digests, driver ABI, target loader checks, separate Runtime, locked identities and credential exclusions. |
 | G2 · Isolated boot | Independent disk readback and the [QEMU matrix](dev/README.md#disposable-boots). Verify offline preparation, restart, unavailable storage and unchanged disks for rejected or unusable fixtures on new builds. No real enrollment or inference occurs. |
 | G3 · Native CVM | A new candidate boot, externally approved firmware and measurements, fresh enrollment and authenticated CPU evidence. Reject earlier credentials and references. |
-| G4 · Native accelerator | Verified device assignment, CUDA, lease fencing and a complete signed workload through ASP and the authenticated Front. Repeat renewal, cancellation, revocation and teardown. |
+| G4 · Native accelerator | Verified device assignment, CUDA, lease fencing and a complete signed workload through ASP. Check readiness without a client, then verify encrypted inference from a separately authenticated caller. Repeat renewal, cancellation, revocation and teardown. |
 | G5 · Promotion | Independent clean rebuild comparison, approved OS and Runtime pair, tested revocation and rollback, license review and explicit distribution approval. |
 
 Run the release pipeline on a dedicated builder with the reviewed

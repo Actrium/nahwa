@@ -114,7 +114,7 @@ device grant. ASP supplies authenticated deployment metadata. The Agent
 can fetch a missing `.actr` from [ACTR Package](PROVISIONING.md#deploy-a-signed-service)
 on demand using the approved origin and CA. Every use,
 including a cache hit, must match the deployment SHA-256 and pass package
-signature checks. The Front and Service use separate identities. See [Loran verification](../../docs/loran-verifier.md).
+signature checks. The [standalone Service integration](../../docs/serving-sessions.md) separates Service readiness from caller and session authentication. It requires a matching SDK and fresh qualification. See [Loran verification](../../docs/loran-verifier.md).
 
 ## Image acceptance
 

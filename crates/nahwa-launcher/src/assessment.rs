@@ -319,9 +319,8 @@ impl Inputs<'_> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) enum Origin<'a> {
+pub(crate) enum Origin {
     Runtime,
-    Local([u8; 32], &'a ed25519_dalek::SigningKey),
     Remote(PeerProof),
 }
 
@@ -332,7 +331,7 @@ pub(crate) async fn request(
     input: Inputs<'_>,
     guest: &mut crate::guest::Guest,
     relay: &crate::relay::Relay,
-    origin: Origin<'_>,
+    origin: Origin,
 ) -> Result<Grant> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let d = input.deployment;
@@ -349,24 +348,6 @@ pub(crate) async fn request(
     relay.live()?;
     let (issued, peer_dh, peer_signature) = match origin {
         Origin::Runtime => (input.issue(None).await?, None, None),
-        Origin::Local(agreement_key, peer) => {
-            ensure!(
-                peer.verifying_key().to_bytes() == d.peer,
-                "wrong local signer"
-            );
-            let issued = input.issue(Some(agreement_key)).await?;
-            let ctx = input.transcript(&issued)?;
-            let proof = issued.verify(
-                &ctx,
-                &VerifyingKey::from_bytes(&d.verifier)?,
-                Some(agreement_key),
-                now_ms(),
-            )?;
-            let sig = proof
-                .sign(Possession::Peer { agreement_key }, peer, now_ms())
-                .map_err(anyhow::Error::msg)?;
-            (issued, Some(agreement_key), Some(sig))
-        }
         Origin::Remote(peer) => (peer.issued, Some(peer.agreement_key), Some(peer.signature)),
     };
     let challenge = &issued.challenge;

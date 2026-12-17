@@ -8,15 +8,13 @@ use std::collections::BTreeSet;
 #[serde(deny_unknown_fields)]
 pub struct Workload {
     pub service: String,
-    pub front: String,
+    /// Exact same-Realm caller ACL from the operator-approved host inventory.
+    pub caller_type: String,
     /// Absolute path to the only executable allowed inside the private app directory.
     pub entry: String,
     pub runtime_dir: String,
     pub oci: String,
     pub contract: String,
-    pub front_entry: String,
-    pub front_mode: String,
-    pub dependency: String,
     pub index: String,
     pub model_prefix: String,
     pub runtime: String,
@@ -36,7 +34,7 @@ fn path(s: &str) -> bool {
 }
 impl Workload {
     pub fn validate(&self) -> Result<()> {
-        for name in [&self.service, &self.front] {
+        for name in [&self.service, &self.caller_type] {
             let ty = ActrType::from_string_repr(name)?;
             ty.validate()?;
             ensure!(ty.to_string_repr() == *name, "invalid Actor Type");
@@ -45,15 +43,12 @@ impl Workload {
             self.runtime_dir
                 .strip_prefix("/opt/")
                 .is_some_and(component)
-                && self.service != self.front
-                && matches!(self.front_mode.as_str(), "co-located" | "external")
+                && self.service != self.caller_type
                 && self.entry.strip_prefix("/app/").is_some_and(component)
                 && path(&self.oci)
                 && self.oci.ends_with(".tar")
                 && path(&self.contract)
                 && self.contract.ends_with(".proto")
-                && path(&self.front_entry)
-                && component(&self.dependency)
                 && path(&self.index)
                 && path(&self.runtime)
                 && self.runtime.ends_with(".squashfs")

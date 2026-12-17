@@ -70,7 +70,7 @@ guest as part of a build or qualification check.
 ## 3. Establish fresh authority
 
 Check the new pool identity, eligible profiles, hardware inventory, signed
-Service and Front selection, and independently approved deployment. Start
+Service selection, caller ACL and independently approved deployment. Start
 through ASP with a fresh assignment, fencing generation, launch identity
 and endpoint keys. Require a new `runtime-admission` before exposing the
 model and a new `serve-session` before handling user data. Verify renewal,

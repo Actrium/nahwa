@@ -1,6 +1,6 @@
 # Nahwa architecture
 
-Nahwa uses selected Rust libraries from dstack and preserves Actrium's own workload and identity boundaries. The first hardware profile targets TDX and one exclusive confidential accelerator. A signed OCI Service and signed Front define the first workload. Actrium OS packages the trusted execution environment for a separately booted native canary. [Attestation](loran-verifier.md) · [Qualification sequence](qualification.md#work-sequence)
+Nahwa uses selected Rust libraries from dstack and preserves Actrium's own workload and identity boundaries. The first hardware profile targets TDX and one exclusive confidential accelerator. A signed OCI Service defines the workload. The standalone Service integration requires a matching public SDK revision and separate qualification. Actrium OS packages the trusted execution environment for a separately booted native canary. [Attestation](loran-verifier.md) · [Qualification sequence](qualification.md#work-sequence)
 
 ## Execution and trust boundaries
 
@@ -34,7 +34,7 @@ flowchart TB
     O --> G
     H <-->|"authenticated OCI IPC"| G
   end
-  F["Independently enrolled Viewer Front"]
+  F["Authenticated caller"]
   D["Exclusive accelerator"]
   C --> B
   ASP --> N
@@ -42,6 +42,7 @@ flowchart TB
   W <-->|"signed challenges and evidence"| L
   H <--> I
   H -->|"current Actor proof"| W
+  W -->|"verified receipts and revocations"| H
   F <-->|"encrypted peer RPC"| H
   G -->|"private devices and approved driver"| D
 ```
@@ -104,6 +105,6 @@ The [configuration disk](../images/actrium-os/PROVISIONING.md) is distinct from 
 
 Provision independently approved boot and launch references, keys and artifact metadata for the current CVM. The signed deployment pins the archive, policy, references, workload specification and participants. The trusted launcher measures the live execution before claiming readiness. A bootstrap or package check does not grant `serve-session`.
 
-The co-located validation mode enrolls an independent Viewer Front and checks the real Hyper peer route. The external mode restricts inbound RPCs to authenticated same-Realm peers of the approved Actor type and disables the co-located RPC socket. External serving acceptance remains open. [Qualification status](qualification.md)
+The launch path has no client placement mode. The Service can complete proof, admission and readiness without an online caller. Use the [v2 approval and session protocol](serving-sessions.md). Hyper authenticates each caller and checks the same-Realm Actor type ACL, the approved contract route and the active channel. The launcher verifies the separate peer proof and Loran grants. The Guest validates the signed ticket and authenticated frame. A gateway forwards authorization only. Application traffic has no local fallback. Run any client fixture outside the protected host composition. [Qualification status](qualification.md)
 
 Actrium OS native enrollment requires a separate canary with new trust anchors and measurements. A QEMU boot or extracted-userspace check has its own qualification scope. [Actrium OS build gates](../images/actrium-os/BUILD.md#5-implementation-milestones-and-stop-conditions)

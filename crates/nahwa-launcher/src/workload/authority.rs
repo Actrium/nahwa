@@ -5,8 +5,7 @@ use crate::assessment::{Inputs, Pins};
 use actr_protocol::verifier::compute::{context::Context as Transcript, proofs::CurrentResult};
 use nahwa_attestation::{
     authorization::{LiveGrant, Trust},
-    channel::{ClientHandshake, SessionScope, VerifiedSession},
-    multiplex::MultiplexChannel,
+    channel::{SessionScope, VerifiedSession},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -16,23 +15,23 @@ pub(super) struct Auth<'a> {
     pub launch: Launch,
     pub registry: Registration,
 }
-async fn identity(relay: &Relay, front: bool) -> Result<Value> {
+async fn control_request(relay: &Relay, request: &Value) -> Result<Value> {
     let mut socket = relay.connect().await?;
     let mut reply = Vec::new();
-    timeout(Duration::from_secs(if front { 119 } else { 10 }), async {
-        let op = if front { "front-identity" } else { "identity" };
-        socket
-            .write_all(format!("{}\n", json!({"op":op})).as_bytes())
-            .await?;
+    let mut raw = serde_json::to_vec(request)?;
+    raw.push(b'\n');
+    ensure!(raw.len() <= 131072, "oversized control request");
+    timeout(Duration::from_secs(10), async {
+        socket.write_all(&raw).await?;
         BufReader::new(socket)
             .take(131072)
             .read_until(b'\n', &mut reply)
             .await
     })
     .await
-    .context("identity timeout")??;
-    ensure!(reply.last() == Some(&b'\n'), "incomplete identity response");
-    actr_protocol::signed_json::parse(&reply).context("invalid identity")
+    .context("control request timeout")??;
+    ensure!(reply.last() == Some(&b'\n'), "incomplete control response");
+    actr_protocol::signed_json::parse(&reply).context("invalid control response")
 }
 pub(super) fn subject(g: &Grant) -> Value {
     json!({"instance":g.ticket["claims"]["instance"],"challenge":g.challenge,"id":g.claims.id})
@@ -61,7 +60,7 @@ impl<'a> Auth<'a> {
             sandbox: "syd-oci/1".into(),
         };
         launch.digest(d).map_err(anyhow::Error::msg)?;
-        let service = identity(&relay, false).await?;
+        let service = control_request(&relay, &json!({"op":"identity"})).await?;
         ensure!(service["id"] == launch.actor, "different managed identity");
         let payload = json!({"launch":launch,"credential":service["credential"]});
         let registry = serde_json::from_value(boot.client.call("registration", payload).await?)?;
@@ -88,17 +87,21 @@ impl<'a> Auth<'a> {
             },
         })
     }
-    pub(super) async fn viewer(&self) -> Result<()> {
-        let f = identity(&self.relay, true).await?;
-        let id =
-            actr_protocol::verifier::canonical_actr_id(f["id"].as_str().context("missing viewer")?)
-                .map_err(anyhow::Error::msg)?;
+    async fn authorize_relay(&self, grant: &Grant) -> Result<()> {
+        let request = json!({"op":"authorize","claims":grant.claims,"assessment":grant.assessment,
+            "signature":grant.signature,"current":grant.current});
         ensure!(
-            f["target"] == self.launch.actor
-                && f["id"] != self.launch.actor
-                && id.realm == self.boot.deployment.realm
-                && f["credential"].as_str().is_some_and(|s| !s.is_empty()),
-            "wrong Front identity"
+            control_request(&self.relay, &request).await? == json!({"ok":true}),
+            "relay rejected authorization"
+        );
+        Ok(())
+    }
+    pub(super) async fn fence_session(&self, grant: &Grant) -> Result<()> {
+        let request = json!({"op":"revoke","channel":hex::encode(self.context(grant)?.channel_digest),
+            "id":hex::encode(grant.claims.id)});
+        ensure!(
+            control_request(&self.relay, &request).await? == json!({"ok":true}),
+            "relay rejected revocation"
         );
         Ok(())
     }
@@ -131,7 +134,7 @@ impl<'a> Auth<'a> {
     async fn request(
         &self,
         guest: &mut Guest,
-        origin: assessment::Origin<'_>,
+        origin: assessment::Origin,
         previous: Option<&Grant>,
     ) -> Result<Grant> {
         self.boot.check()?;
@@ -162,6 +165,7 @@ impl<'a> Auth<'a> {
         );
         guest.admit(&grant.ticket).await?;
         self.current(&grant).await?;
+        self.authorize_relay(&grant).await?;
         view.authorize(grant.claims.not_after_ms)?;
         eprintln!(
             "{}",
@@ -226,42 +230,20 @@ impl<'a> Auth<'a> {
         parent: &Grant,
         dh: [u8; 32],
         previous: Option<&Grant>,
-        remote: Option<assessment::PeerProof>,
-    ) -> Result<(Grant, VerifiedSession)> {
-        let origin = match (
-            self.boot.spec.front_mode.as_str(),
-            self.boot.peer.as_ref(),
-            remote,
-        ) {
-            ("co-located", Some(key), None) => assessment::Origin::Local(dh, key),
-            ("external", None, Some(proof)) => assessment::Origin::Remote(proof),
-            _ => anyhow::bail!("unapproved session signer"),
-        };
-        let grant = self.request(guest, origin, previous).await?;
+        proof: assessment::PeerProof,
+    ) -> Result<Grant> {
+        let grant = self
+            .request(guest, assessment::Origin::Remote(proof), previous)
+            .await?;
         self.current(parent).await?;
-        let checked = self.verify(parent, &grant, dh)?;
+        self.verify(parent, &grant, dh)?;
         guest.serve(&grant.ticket).await?;
         self.current(&grant).await?;
-        Ok((grant, checked))
-    }
-    pub(super) async fn open(
-        &self,
-        guest: &mut Guest,
-        parent: &Grant,
-    ) -> Result<(Grant, Arc<RelayTransport>)> {
-        ensure!(
-            self.boot.spec.front_mode == "co-located",
-            "local Front disabled"
-        );
-        let handshake = ClientHandshake::new()?;
-        let (grant, verified) = self
-            .session(guest, parent, handshake.public_key(), None, None)
-            .await?;
-        let channel = MultiplexChannel::bind(handshake, self.scope(), &verified, now_ms())?;
-        let t = RelayTransport::new(self.relay.clone(), vec![channel])?;
-        Ok((grant, Arc::new(t)))
+        self.authorize_relay(&grant).await?;
+        Ok(grant)
     }
     pub(super) async fn close(&self, guest: &mut Guest, grant: &Grant) -> Result<()> {
+        self.fence_session(grant).await?;
         ensure!(
             self.boot
                 .client
