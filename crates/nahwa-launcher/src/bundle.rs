@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "driver_contract.rs"]
+mod driver_contract;
 #[path = "policy.rs"]
 mod syd;
 pub use syd::policy;
@@ -323,7 +325,10 @@ pub fn driver_files() -> Result<Vec<(&'static str, PathBuf)>> {
         .map(|name| {
             let base = Path::new(driver_dir(name));
             let source = base.join(name).canonicalize()?;
-            ensure!(source.parent() == Some(base), "unexpected driver directory");
+            ensure!(
+                source == driver_contract::source(name)?,
+                "unexpected driver source"
+            );
             for ancestor in base.ancestors() {
                 trusted(ancestor, true)?;
             }
@@ -334,6 +339,7 @@ pub fn driver_files() -> Result<Vec<(&'static str, PathBuf)>> {
                     && (name != "nvidia-smi" || md.mode() & 0o111 != 0),
                 "unsafe driver file"
             );
+            driver_contract::check_elf(name, fs::File::open(&source)?)?;
             Ok((name, source))
         })
         .collect()
@@ -375,6 +381,7 @@ pub(crate) fn check_runtime(root: &Path) -> Result<String> {
     let name = installed_runtime(&root.join("opt"))?;
     let prefix = root.join("opt").join(&name);
     trusted(&prefix, true)?;
+    driver_contract::check_links(root)?;
     ensure!(
         fs::read_link(root.join("opt/cuda-link/libcudart.so"))?
             == Path::new("/opt")
@@ -392,18 +399,6 @@ pub(crate) fn check_runtime(root: &Path) -> Result<String> {
         ensure!(
             src.canonicalize()? == src && trusted(&src, false)?.mode() & 0o001 != 0,
             "invalid runtime executable"
-        );
-    }
-    // The links are absolute inside the Guest. Never follow them on the host.
-    for name in driver_names() {
-        if name == CC_HELPER {
-            continue;
-        }
-        let dir = root.join(&driver_dir(name)[1..]);
-        ensure!(
-            dir.canonicalize()? == dir
-                && fs::read_link(dir.join(name))? == Path::new("/run/driver").join(name),
-            "bad driver link"
         );
     }
     Ok(name)

@@ -91,6 +91,47 @@ The collector prepares an independently pinned, unmodified dstack v0.6.8 source 
 
 The approved evidence profile selects infrastructure, CPU TEE and evidence format, accelerator kind, count and format before parsing. CPU and accelerator checks authenticate their own observations. Platform, format and reference substitution fail closed. Additional profiles require independently reviewed measurements, vendor validation and qualification. [Platform providers](rust-migration.md#platform-providers)
 
+## Actrium OS and workload delivery boundary
+
+| Artifact | Contents |
+| --- | --- |
+| Actrium OS | Linux, the embedded Actrium Runtime with Hyper, ASP Agent, Nahwa, sandbox and device support. The GPU image includes the matching kernel modules, firmware and user-mode driver libraries. |
+| Signed `.actr` package | The application and its contracts. An inference Service also carries its complete inference environment, model weights, tokenizer, configuration and dependencies in the same signed archive. |
+
+The embedded [Actrium Runtime](../images/actrium-os/runtime.toml) runs the
+host. The workload runtime layer (for example, `resources/runtime.squashfs`)
+belongs to the package. It supplies the interpreter, inference engine,
+frameworks, CUDA application libraries and required JIT tools. For example,
+the OS supplies `libcuda.so.1` and the package supplies `libcudart`. A
+compatible host must be able to start the complete package offline without
+a host Python environment, package installation or a separate model download.
+Device access still requires authorization and an exclusive lease.
+
+### Reducing duplicate OCI libraries
+
+The current GPU path exposes approved drivers read-only. The launcher
+checks the architecture and approved source of each driver and rejects
+conflicting driver files, loader overrides and unexpected aliases in the
+runtime image. Use the [offline ELF inventory](../images/actrium-os/dev/LIBRARY-INVENTORY.md)
+to review the verified OS and workload trees. The inventory has no authority
+to grant access. Keep ordinary base libraries in the workload until all of
+the following conditions can be enforced.
+
+- Inventory the files actually loaded, including transitive dependencies and
+  dynamic loads. A matching filename or SONAME alone cannot establish compatibility.
+- Omit a Guest copy only when the signed package declares the required host
+  ABI and the approved OS inventory authenticates the exact implementation.
+  Check architecture, symbol versions, loader compatibility and file digests.
+  Keep the loader and libc together. Bundle incompatible or application-specific
+  libraries in the package.
+- Resolve only approved files from the verified OS into a read-only Guest view.
+  Bind the selected inventory to the measured launch plan. Reject missing,
+  changed or shadowed dependencies before execution. Never expose the host's
+  entire library tree or accept package-selected host paths.
+- Compare the compressed runtime and complete archive sizes before and after
+  pruning. Verify offline cold start, JIT, inference and teardown in the actual
+  sandbox. Test missing libraries, ABI mismatches and tampering explicitly.
+
 ## Direct GPU and artifact path
 
 1. The Agent authenticates the assignment and looks up the complete archive SHA-256 in the service cache. On a miss it can fetch the Service from the approved ACTR Package origin with the enrolled CA. The assignment, Loran profile and independent approval must agree on the exact artifact link. Verify the full digest and signature for both paths. The launcher verifies the signed manifest, OCI descriptor, bundled runtime and model inventory. Actrium limits the complete archive to 128 GiB and expanded OCI layers to 256 GiB. The launcher also checks the approved file size and the tighter [resource budgets](rust-migration.md#resource-contract).
