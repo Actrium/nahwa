@@ -85,6 +85,13 @@ utilities remain a runner trust assumption. Updating the snapshot requires
 reviewing the distribution and kernel pins, early userspace and hardware
 database digests together.
 
+Both branch and tag jobs probe Bubblewrap as the compiler user and the
+unprivileged QEMU user. On hosted Ubuntu runners that restrict user
+namespaces, the job can load a temporary AppArmor profile for
+`/usr/bin/bwrap` alone. It leaves the system-wide restriction in place.
+Both probes must confirm an isolated network with only loopback, no
+effective capabilities and no privilege escalation before the job proceeds.
+
 ## Cache and permissions
 
 Pushes to main affecting the workflow or build inputs warm the default-branch

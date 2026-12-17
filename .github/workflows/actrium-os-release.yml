@@ -39,6 +39,7 @@ jobs:
           /usr/bin/python3 -IB scripts/test_os_release.py
           /usr/bin/python3 -IB scripts/test_os_sources.py
           bash -n scripts/os_compile.sh
+          bash -n scripts/os_sandbox.sh
 
   warm:
     if: github.ref == 'refs/heads/main'
@@ -56,6 +57,10 @@ jobs:
           restore-keys: os-amd64-v1-
       - name: Verify public inputs and warm the default-branch cache
         run: /usr/bin/python3 -IB scripts/os_sources.py
+      - name: Exercise compiler and QEMU isolation
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: bash scripts/os_sandbox.sh
 
   release:
     if: github.ref_type == 'tag'
@@ -78,6 +83,10 @@ jobs:
         with: *download-cache
       - name: Verify public inputs and build the Ubuntu seed and kernel modules
         run: /usr/bin/python3 -IB scripts/os_sources.py
+      - name: Exercise compiler and QEMU isolation
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: bash scripts/os_sandbox.sh
       - name: Compile pinned host roles from source
         run: bash scripts/os_compile.sh
       - name: Sign manifests, read back, boot and export
