@@ -319,14 +319,14 @@ provisioned, root-owned `control/service-client/identity.json` must contain the
 matching managed Service credential. Protect it from Agent and Guest writes.
 The launcher passes this secret to Hyper via systemd credentials.
 
-The [paired Realm path](../../docs/serving-sessions.md) requires the matching
-SDK, verified image measurements and fresh approvals. Sign the local release
-under `actrium/asp-local-release/3`. The invite-only Profile pins the Front
-and the Service, including the Front's direct dependency on the Service.
-Bind `rpc_sha256` to the exact contract bytes. Match the approved Front type
-to the host workload policy. Only the Service is installed on the worker.
-Keep the session signer's private key and the Viewer on the browser device.
-Machine registration cannot grant a serving session.
+The [Service approval path](../../docs/serving-sessions.md) requires a matching
+SDK and verified image measurements. Sign each Service approval under
+`actrium/asp-local-release/4`. Bind the exact contract bytes, Service identity,
+package reference and approved pool. Sign the complete Profile commitment,
+sequence, reference and measured host assignment under
+`actrium/compute-deployment/2`. The Realm can select multiple Services.
+The worker never runs the Front. Only the signed direct Front dependency
+can authorize a browser serving session. Machine registration is insufficient.
 
 Pre-positioning a service `.actr` is optional. Use the complete Service
 archive SHA-256 from the authenticated assignment as the cache key. A hit

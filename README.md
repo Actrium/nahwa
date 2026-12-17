@@ -6,7 +6,7 @@ Nahwa runs signed Actrium OCI services inside a confidential VM. Its Rust launch
 
 **Current scope** · Linux x86-64, Intel TDX and one confidential NVIDIA H20. The policy covers approved public data. Private models, confidential prompts and key release are outside this scope. Actrium OS `0.1.0-alpha.10` ships with a signed Runtime, Hyper, ASP Agent and launcher. Native CVM qualification and binary distribution review remain open.
 
-**Realm package pairing** · This source tree binds a signed Front and Service in the same Realm Profile. Only the browser runs the Front. The VM runs the Service and can become ready with no caller online. Hyper checks each caller against the Front type, Realm and serving grant. Previous approvals require replacement with a new v3 release and signed deployment. See [Service approval and serving sessions](docs/serving-sessions.md) before preparing an assignment.
+**Realm placement** · Approve each protected Service independently. The signed Realm Profile can include several Services, each with its own placement and resource budget. The VM can become ready with no caller online. Browser calls require a signed direct dependency, an authenticated Viewer and a live encrypted session. Reissue earlier approvals using the [v4 approval and session protocol](docs/serving-sessions.md).
 
 ## How a request reaches the Guest
 
@@ -50,8 +50,8 @@ Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C
 ```sh
 export ACTRIUM="$PWD/../actrium-sdk"
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git c9275dfc7bf5193aa3f97077a53602f4b72e849d
-git -C "$ACTRIUM" checkout --detach c9275dfc7bf5193aa3f97077a53602f4b72e849d
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 8aca08f380fec1fbd5c6762e5bd909639a0164d8
+git -C "$ACTRIUM" checkout --detach 8aca08f380fec1fbd5c6762e5bd909639a0164d8
 scripts/link-actrium.sh "$ACTRIUM"
 python3 -B crates/nahwa-collector/prepare.py
 cargo build --release --locked -p nahwa-runtime --no-default-features --features runtime

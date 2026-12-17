@@ -9,7 +9,6 @@ use std::{
 fn workload() -> Workload {
     Workload {
         service: "example.org/caption-worker@3.2.1".into(),
-        caller_type: "example.org/caption-client@2.4.0".into(),
         entry: "/app/caption".into(),
         oci: "bin/caption-image.oci.tar".into(),
         contract: "proto/caption.proto".into(),

@@ -4,7 +4,7 @@
 
 Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actrium 提供签名包、OCI IPC、调度和 Realm 身份等通用接口。Loran Verifier 根据当前部署、租约、身份和证据作出准入决定。首个硬件配置面向 Linux x86-64、TDX 和一张独占的 NVIDIA H20 机密计算加速卡。[架构与依赖](architecture.md)
 
-当前源码使用双包 Realm Profile，同时绑定签名 Front 和 OCI Service。浏览器运行 Front 并持有独立的 Viewer 凭据。CVM 只启动 Service，可在没有调用方在线时完成准入和就绪。迁移时须重新签发 [v3 审批和部署授权](serving-sessions.md)。
+当前源码沿用 Realm Profile 原有格式，每个受保护 Service 独立审批，目标可以是非主包。浏览器独立运行 Front，CVM 无需在线调用方即可完成运行时准入。升级时须重新签发 [v4 审批及 v2 部署授权](serving-sessions.md)。
 
 ## 实施顺序
 
@@ -31,7 +31,7 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 启动器用 `runtime-admission` 授权只读模型视图。模型和引擎就绪后，`serve-session` 需要独立的挑战、当前运行时准入记录和精确的 Peer–Guest 通道绑定。服务无需客户端在线即可注册、取证、准入和就绪。Hyper 从真实请求中认证调用方，检查同一 Realm 内的精确 Actor 类型权限、路由和有效会话。会话对端另用 Ed25519 私钥证明持钥，每次续期均需新挑战。
 
-[双包审批与会话协议](serving-sessions.md) 要求使用配套 Actrium SDK。签名域为 `actrium/asp-local-release/3`，`rpc_sha256` 绑定 Service 清单指定的 RPC 契约文件原始字节。受邀加入的 Realm 固定两个包的完整摘要、地址和类型，Front 必须通过签名依赖直接引用主 Service。主机策略中的 `caller_type` 必须与已批准的 Front 类型一致。命中预置 Service 缓存时免下载，每次启动仍须核对完整归档、签名和模型资源。类型白名单不能代替实际调用方身份认证。首启前预留非零 Service UUID，首启配置、签名发布审批、ASP 分配和部署签名均须绑定同一值。授权方仍需通过外部安全流程提供该 Service 的 Realm 凭据，不能直接信任 Agent 可写目录中的文件。旧审批不得复用，现有发行版和调试镜像均不能证明这条路径已通过验收。
+[审批与会话协议](serving-sessions.md) 使用 `actrium/asp-local-release/4` 和 `actrium/compute-deployment/2`。核对目标引用、Service ID、完整 Profile 摘要与序列号、依赖锁和资源池。命中本地归档时仍须验签和验证模型。浏览器调用须具备直接依赖、同 Realm 身份及有效会话。当前未开放受保护 Service 间的调用。
 
 `default-v1` 对每次挑战产生一个决策。满足其他必要检查时，适用以下四种组合。[完整策略](loran-verifier.md#default-v1-admission)
 

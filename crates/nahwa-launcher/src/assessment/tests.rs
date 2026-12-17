@@ -39,6 +39,7 @@ impl Fixture {
     fn new(peer_dh: Option<[u8; 32]>) -> Self {
         let now = now_ms();
         let d = Deployment {
+            package_ref: "backend".into(),
             realm: "testapp1@example.invalid".into(),
             service: Uuid::from_u128(2),
             pool: Uuid::from_u128(3),

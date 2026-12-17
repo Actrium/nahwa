@@ -581,6 +581,7 @@ mod tests {
 
     fn deployment() -> Deployment {
         Deployment {
+            package_ref: "backend".into(),
             realm: "example1@example.invalid".into(),
             service: Uuid::from_u128(1),
             pool: Uuid::from_u128(2),

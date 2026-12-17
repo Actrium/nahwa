@@ -6,11 +6,11 @@ Phase 1 qualifies managed remote attestation and public-scope inference on an ap
 
 ### Phase 1 End-to-end remote attestation
 
-Qualify signed Service delivery, protected launch, managed Service registration, direct accelerator assignment and signed `runtime-admission` together. First start the Service with no Front archive on the worker and no caller online. Then load the signed Front in the Actrium browser, join as an independent Viewer and qualify the encrypted serving session. Use a paired Realm Profile and matching v3 approval. A debug image, writable diagnostic volume or client fixture cannot qualify the protected deployment.
+Qualify signed Service delivery, protected launch, managed Service registration, direct accelerator assignment and signed `runtime-admission` together. First start the Service with no Front archive on the worker and no caller online. Then load the signed Front in the Actrium browser, join as an independent Viewer and qualify the encrypted serving session. Use an authenticated Realm Profile and matching v4 approval for each target. A debug image, writable diagnostic volume or client fixture cannot qualify the protected deployment.
 
 | Check | Pass condition |
 | --- | --- |
-| Supply chain | Bind the v3 operator approval, signed Front dependency, both archive digests, signed RPC file digest, OCI and runtime layers, model index, approved workload, caller ACL and platform references. Reject any substitution. |
+| Supply chain | Bind the v4 operator approval, signed direct dependency, complete Profile, target reference and archive digests, signed RPC file digest, OCI and runtime layers, model index, approved workload, caller ACL and platform references. Reject any substitution. |
 | Artifact delivery | Check an approved ACTR Package cache miss, zero Service bytes fetched on a local hit, and the complete digest and signature on both paths. Deny origin, CA or artifact link substitution. |
 | Placement and isolation | Match the reserved Service UUID across provisioning, signed release, ASP and deployment. Reject collisions. Verify the externally provisioned Service credential. Match ASP operation, deployment revision and slot. Verify the measured Guest, private device nodes, cgroup controls, filesystem views and allowed egress. |
 | Registration and challenge | Check the registered Actor credential and the appropriate role-specific proofs. Consume a fresh challenge and verify the original bound reports. |

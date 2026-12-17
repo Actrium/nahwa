@@ -106,11 +106,7 @@ pub(super) async fn check(root: &Path, policy: &Path) -> Result<Value> {
     ensure!(
         release.policy == pins.policy
             && release.public_only
-            && release
-                .package
-                .front
-                .as_ref()
-                .is_some_and(|front| front.actor_type == spec.caller_type)
+            && release.package.front.is_none()
             && release.package.service.actor_type == spec.service
             && release.hardware_profile_sha256 == pins.hardware,
         "wrong public Test policy"

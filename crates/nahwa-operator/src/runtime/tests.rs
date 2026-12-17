@@ -147,6 +147,7 @@ fn executable_selection_cannot_modify_the_supervisor() {
 #[test]
 fn requires_fresh_operator_authorization_after_retirement() {
     let old = Deployment {
+        package_ref: "backend".into(),
         service: Uuid::from_u128(10),
         pool: Uuid::from_u128(11),
         realm: "runtime1@example.invalid".into(),

@@ -7,7 +7,7 @@ use nahwa_gpu::device::DevicePlan;
 use serde_json::{Value, json};
 use std::{
     fs::{self, Metadata, Permissions},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
@@ -134,6 +134,7 @@ impl Layout<'_> {
         check_rootfs(&root, self.entry)?;
         let mounts = self.mounts()?;
         prepare_targets(&root, &mounts)?;
+        prepare_nvrtc_alias(&root, self.runtime, self.runtime_dir, 0)?;
         self.spec(&root, &mounts, &json!(plan.nodes()))
     }
 
@@ -479,10 +480,58 @@ fn prepare_targets(root: &Path, mounts: &[Mount]) -> Result<()> {
     Ok(())
 }
 
+/// Expose the signed application's CUDA JIT linker name inside the read-only
+/// Guest root. The caller has already verified the Runtime's read-only mount.
+fn prepare_nvrtc_alias(root: &Path, runtime: &Path, prefix: &str, owner: u32) -> Result<()> {
+    let name = runtime_name(prefix)?;
+    ensure!(runtime.canonicalize()? == runtime, "runtime path changed");
+    let relative = Path::new("opt")
+        .join(name)
+        .join(TOOLKIT)
+        .join("lib/libnvrtc.so.13");
+    let mut source = runtime.to_path_buf();
+    let components: Vec<_> = relative.components().collect();
+    for (index, component) in components.iter().enumerate() {
+        source.push(component.as_os_str());
+        let md = match source.symlink_metadata() {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            md.uid() == owner && md.mode() & 0o022 == 0,
+            "untrusted signed Runtime JIT path"
+        );
+        if index + 1 == components.len() {
+            ensure!(
+                md.is_file() && md.mode() & 0o6000 == 0 && md.mode() & 0o004 != 0,
+                "invalid signed Runtime JIT library"
+            );
+        } else {
+            ensure!(
+                md.is_dir() && md.mode() & 0o001 != 0,
+                "invalid signed Runtime JIT directory"
+            );
+        }
+    }
+    ensure!(source.canonicalize()? == source, "escaped Runtime JIT path");
+    driver_contract::check_elf("libnvrtc.so.13", fs::File::open(&source)?)?;
+
+    let dir = root.join("run/driver");
+    let md = dir.symlink_metadata()?;
+    ensure!(
+        md.uid() == owner && md.is_dir() && md.mode() & 0o022 == 0 && dir.canonicalize()? == dir,
+        "untrusted Guest driver directory"
+    );
+    let target = Path::new("/").join(relative);
+    symlink(&target, dir.join("libnvrtc.so"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeSet, os::unix::fs::symlink};
+    use std::collections::BTreeSet;
 
     fn layout() -> Layout<'static> {
         Layout {
@@ -862,6 +911,76 @@ mod tests {
             prepare_targets(&root, &[Mount::bind("/../injected", "bad".into(), true)]).is_err()
         );
         assert!(!base.path().join("injected").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn jit_link_uses_only_the_signed_runtime_and_rejects_replacements() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let runtime = base.join("runtime");
+        let root = base.join("rootfs");
+        fs::create_dir(&runtime)?;
+        fs::create_dir_all(root.join("run/driver"))?;
+        fs::set_permissions(root.join("run/driver"), Permissions::from_mode(0o755))?;
+        let uid = rustix::process::geteuid().as_raw();
+        let alias = root.join("run/driver/libnvrtc.so");
+        // No host fallback when this optional Runtime library is absent.
+        prepare_nvrtc_alias(&root, &runtime, "/opt/engine", uid)?;
+        assert_eq!(
+            alias.symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let lib = runtime
+            .join("opt/engine")
+            .join(TOOLKIT)
+            .join("lib/libnvrtc.so.13");
+        fs::create_dir_all(lib.parent().unwrap())?;
+        for dir in lib.parent().unwrap().ancestors() {
+            if !dir.starts_with(&runtime) {
+                break;
+            }
+            fs::set_permissions(dir, Permissions::from_mode(0o755))?;
+        }
+        let mut elf = [0_u8; 20];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16] = 3;
+        elf[18] = 62;
+        fs::write(&lib, elf)?;
+        fs::set_permissions(&lib, Permissions::from_mode(0o444))?;
+        assert!(prepare_nvrtc_alias(&root, &runtime, "/opt/engine", uid ^ 1).is_err());
+        prepare_nvrtc_alias(&root, &runtime, "/opt/engine", uid)?;
+        assert_eq!(
+            fs::read_link(&alias)?,
+            Path::new("/opt/engine")
+                .join(TOOLKIT)
+                .join("lib/libnvrtc.so.13")
+        );
+        assert!(prepare_nvrtc_alias(&root, &runtime, "/opt/engine", uid).is_err());
+        fs::remove_file(&alias)?;
+
+        fs::set_permissions(&lib, Permissions::from_mode(0o666))?;
+        assert!(prepare_nvrtc_alias(&root, &runtime, "/opt/engine", uid).is_err());
+        fs::set_permissions(&lib, Permissions::from_mode(0o444))?;
+        fs::remove_file(&lib)?;
+        symlink("/etc/passwd", &lib)?;
+        assert!(prepare_nvrtc_alias(&root, &runtime, "/opt/engine", uid).is_err());
+        fs::remove_file(&lib)?;
+        fs::write(&lib, b"not an ELF library")?;
+        assert!(prepare_nvrtc_alias(&root, &runtime, "/opt/engine", uid).is_err());
+        fs::remove_file(&lib)?;
+        fs::write(&lib, elf)?;
+        let parent = lib.parent().unwrap();
+        let moved = base.join("moved-lib");
+        fs::rename(parent, &moved)?;
+        symlink(&moved, parent)?;
+        assert!(prepare_nvrtc_alias(&root, &runtime, "/opt/engine", uid).is_err());
+        assert_eq!(
+            alias.symlink_metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(prepare_nvrtc_alias(&root, &runtime, "/opt/../engine", uid).is_err());
         Ok(())
     }
 }

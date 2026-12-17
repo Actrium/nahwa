@@ -116,15 +116,7 @@ struct Broker {
 impl Broker {
     fn ticket(&self, request: &Request, uid: u32) -> Result<(Ticket, Vec<u8>)> {
         let raw = files::agent_deployment(&self.root, self.service, uid)?;
-        let ticket = files::ticket(&raw, self.service)?;
-        let pinned = provider(&self.root)?;
-        ensure!(
-            ticket
-                .realm
-                .split_once('@')
-                .is_some_and(|(_, domain)| domain == pinned),
-            "unapproved deployment domain"
-        );
+        let ticket = files::ticket(&raw, self.service, &files::asp_origin(&self.root)?)?;
         ensure!(
             Some(ticket.operation_id) == request.operation_id
                 && Some(ticket.revision) == request.revision,
@@ -377,7 +369,7 @@ pub async fn serve(root: &Path, service: Uuid) -> Result<()> {
     }
 }
 
-fn provider(root: &Path) -> Result<String> {
+pub(crate) fn provider(root: &Path) -> Result<String> {
     let path = root.join("agent/provider");
     let md = path.symlink_metadata()?;
     ensure!(
@@ -403,11 +395,9 @@ pub(crate) fn assignment(
     files::check_root(root)?;
     let service = files::service_id(root)?;
     let bytes = files::read_snapshot(root, path)?;
-    let t = files::ticket(&bytes, service)?;
-    let domain = provider(root)?;
+    let t = files::ticket(&bytes, service, &files::asp_origin(root)?)?;
     ensure!(
-        path == files::snapshot_path(root, &t)
-            && t.realm.split_once('@').is_some_and(|(_, d)| d == domain),
+        path == files::snapshot_path(root, &t),
         "unapproved deployment"
     );
     files::require_current(root, &t)?;
@@ -428,7 +418,11 @@ pub fn notify_ready(root: &Path, deployment: &Path, actor_id: &str) -> Result<()
     };
     files::check_root(root)?;
     let service = files::service_id(root)?;
-    let ticket = files::ticket(&files::read_snapshot(root, deployment)?, service)?;
+    let ticket = files::ticket(
+        &files::read_snapshot(root, deployment)?,
+        service,
+        &files::asp_origin(root)?,
+    )?;
     ensure!(
         deployment == files::snapshot_path(root, &ticket),
         "unexpected deployment path"
@@ -461,6 +455,7 @@ pub(crate) fn release_notice(root: &Path, deployment: &Path) -> Result<()> {
     let ticket = files::ticket(
         &files::read_snapshot(root, deployment)?,
         files::service_id(root)?,
+        &files::asp_origin(root)?,
     )?;
     ensure!(
         deployment == files::snapshot_path(root, &ticket),

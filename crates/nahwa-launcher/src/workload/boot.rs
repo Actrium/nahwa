@@ -117,13 +117,19 @@ fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Resu
         .domain()
         .to_owned();
     let approval: SignedRelease = decode(&release.join("approval.json"))?;
-    let authorized = approval.verify(&operator, deployment.pool, &domain, now)?;
+    let authorized = approval.verify(
+        &operator,
+        deployment.pool,
+        &crate::control::provider(root)?,
+        now,
+    )?;
     let r = authorized.release();
     let profile = read(&release.join("profile.json"), 512 * 1024, false)?;
     ensure!(
         deployment.profile == hash_bytes(&profile)
             && r.service_id == service
             && deployment.service == r.service_id
+            && deployment.package_ref == r.package_ref
             && deployment.realm == asp.realm
             && deployment.profile_sequence == asp.profile_sequence
             && !asp.open_join
@@ -147,9 +153,8 @@ fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Resu
     let selection = document
         .selection
         .as_ref()
-        .context("missing package pair")?;
+        .context("missing package selection")?;
     r.verify_selection(selection)?;
-    let (primary, _) = selection.selected().map_err(anyhow::Error::msg)?;
     ensure!(
         document.app.name == asp.realm
             && document.provider.id == domain
@@ -158,8 +163,11 @@ fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Resu
             && document.sequence == asp.profile_sequence,
         "unrelated App Profile"
     );
-    // The signed URL is an identity input only. Only the unprivileged Agent may fetch it.
-    authorized.verify_deployment(asp, &primary.href)?;
+    // This authenticates the operator's commitment, not the Realm signature.
+    // Hyper and Loran must independently authenticate the Realm before use.
+    authorized
+        .verify_committed_profile(&profile, &deployment, &deployment_signature, now)?
+        .verify_deployment(asp, service, deployment.pool)?;
 
     Ok(Approved {
         accounts,
@@ -205,12 +213,7 @@ impl Boot {
         let inventory = inventory::measure(root)?;
         ensure!(
             hex::encode(hash_bytes(&raw)) == inventory.workload
-                && spec.service == asp.package.service.actor_type
-                && asp
-                    .package
-                    .front
-                    .as_ref()
-                    .is_some_and(|front| front.actor_type == spec.caller_type),
+                && spec.service == asp.package.service.actor_type,
             "different workload allowance"
         );
         ensure!(
@@ -319,9 +322,18 @@ impl Boot {
             current,
         )?;
         let operator = VerifyingKey::from_bytes(&hex_bytes(&self.accounts.operator)?)?;
-        self.approval
-            .verify(&operator, d.pool, &r.audience, now_ms())?
-            .verify_metadata(package.manifest(), package.signature())?;
+        let release = self
+            .approval
+            .verify(&operator, d.pool, &r.audience, now_ms())?;
+        release.verify_metadata(package.manifest(), package.signature())?;
+        let committed = release.verify_committed_profile(
+            &self.profile,
+            d,
+            &self.deployment_signature,
+            now_ms(),
+        )?;
+        committed.verify_deployment(&self.asp, d.service, d.pool)?;
+        package.verify_dependencies(&release, committed.selection())?;
         ensure!(
             package.model_digest() == d.model
                 && package.model_bytes() > 0
@@ -364,6 +376,7 @@ impl Boot {
                 guest_gid: a.guest_gid,
                 relay_sha256: self.inventory.tool("actr")?,
                 deployment: &self.asp,
+                target_package: &self.deployment.package_ref,
                 profile: &self.profile,
                 profile_sha256: self.deployment.profile,
                 hardware_profile: self.deployment.hardware_profile,

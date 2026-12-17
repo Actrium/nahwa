@@ -35,6 +35,9 @@ enum Mode {
         vendor: PathBuf,
         #[arg(long)]
         operator: String,
+        /// Locally trusted ASP domain for signed release approvals.
+        #[arg(long)]
+        asp_audience: String,
     },
     /// Resolve the current public Realm assurance key from the local Test Signer.
     ComputeKey {
@@ -68,13 +71,14 @@ async fn main() -> Result<()> {
             approval,
             vendor,
             operator,
+            asp_audience,
         } => {
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::WARN)
                 .with_ansi(false)
                 .with_target(false)
                 .init();
-            compute::serve(&config, &approval, &vendor, &operator).await
+            compute::serve(&config, &approval, &vendor, &operator, &asp_audience).await
         }
         Mode::ComputeKey { config, realm } => {
             let (_, key) = compute::authority(&config, &realm).await?;

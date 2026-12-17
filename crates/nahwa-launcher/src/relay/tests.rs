@@ -14,7 +14,6 @@ service Tiny { rpc Solve(Data) returns (Data); rpc Other(Data) returns (Data); }
 fn policy() -> Workload {
     Workload {
         service: SERVICE.into(),
-        caller_type: CALLER.into(),
         entry: "/app/tiny".into(),
         oci: "bin/tiny-solver.oci.tar".into(),
         contract: PROTO.into(),
@@ -39,12 +38,11 @@ fn fixture() -> (Deployment, Value) {
         "realm":format!("example@{TEST}"),
         "issuer":format!("https://{TEST}/issuer"),
         "signaling":format!("wss://{TEST}/signaling/ws"),
-        "ice_urls":[], "service_href":service_href,
+        "ice_urls":[], "service_href":service_href, "package_ref":"solver",
         "open_join":false, "profile_sequence":2, "generate_peer_acl":true,
         "cpu_millis":1000, "memory_bytes":1024, "storage_bytes":4096,
         "package":{
-            "name":"runtime", "profile":"actr.container/1", "service":package(SERVICE,"ab".repeat(32)),
-            "front":package(CALLER,"cd".repeat(32))
+            "name":"runtime", "profile":"actr.container/1", "service":package(SERVICE,"ab".repeat(32))
         }
     })).unwrap();
     let profile = json!({
@@ -76,38 +74,35 @@ fn deployment_is_bound_to_current_profile_and_service() {
     let spec = policy();
     let pin = hash_bytes(&raw);
     d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
-    selection(&spec, &d, &raw, pin).unwrap();
-    let mut altered = policy();
-    altered.caller_type = "example.org/other-client@3.0.2".into();
-    assert!(selection(&altered, &d, &raw, pin).is_err());
+    assert_eq!(
+        selection(&spec, &d, "solver", &raw, pin).unwrap().1,
+        [CALLER]
+    );
     let mut absent = p.clone();
     absent.as_object_mut().unwrap().remove("front_package");
     absent["packages"].as_object_mut().unwrap().remove("ui");
     let missing = signed(absent);
     d.realm_profile = Some(String::from_utf8(missing.clone()).unwrap());
-    assert!(selection(&spec, &d, &missing, hash_bytes(&missing)).is_err());
+    assert!(selection(&spec, &d, "solver", &missing, hash_bytes(&missing)).is_err());
     let mut extended = p.clone();
     extended["packages"]["extra"] = p["packages"]["ui"].clone();
     let extra = signed(extended);
     d.realm_profile = Some(String::from_utf8(extra.clone()).unwrap());
-    assert!(selection(&spec, &d, &extra, hash_bytes(&extra)).is_err());
+    assert_eq!(
+        selection(&spec, &d, "solver", &extra, hash_bytes(&extra))
+            .unwrap()
+            .1,
+        [CALLER]
+    );
     d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
     let mut changed = raw.clone();
     changed.push(b' ');
-    assert!(selection(&spec, &d, &changed, pin).is_err());
+    assert!(selection(&spec, &d, "solver", &changed, pin).is_err());
     for (pointer, replacement) in [
         ("/policy/membership", json!("open")),
         ("/sequence", json!(1)),
         ("/front_package", json!("solver")),
-        ("/packages/ui/type", json!("example.org/other-client@3.0.2")),
         ("/packages/ui/type", json!(SERVICE)),
-        ("/packages/ui/sha256", json!("dc".repeat(32))),
-        ("/packages/ui/dependencies", json!({})),
-        ("/packages/ui/dependencies", json!({"service":"ui"})),
-        (
-            "/packages/ui/dependencies",
-            json!({"service":"solver","extra":"solver"}),
-        ),
         ("/packages/ui/href", json!("file:///ui.actr")),
         ("/app/name", json!(format!("other@{TEST}"))),
         ("/app/status", json!("retired")),
@@ -124,28 +119,86 @@ fn deployment_is_bound_to_current_profile_and_service() {
         let bad = signed(bad);
         d.realm_profile = Some(String::from_utf8(bad.clone()).unwrap());
         assert!(
-            selection(&spec, &d, &bad, hash_bytes(&bad)).is_err(),
+            selection(&spec, &d, "solver", &bad, hash_bytes(&bad)).is_err(),
             "{pointer}"
         );
     }
-    assert!(selection(&spec, &d, &raw, pin).is_err());
+    assert!(selection(&spec, &d, "solver", &raw, pin).is_err());
     d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
     d.open_join = true;
-    assert!(selection(&spec, &d, &raw, pin).is_err());
+    assert!(selection(&spec, &d, "solver", &raw, pin).is_err());
     d.open_join = false;
     d.generate_peer_acl = false;
-    assert!(selection(&spec, &d, &raw, pin).is_err());
+    assert!(selection(&spec, &d, "solver", &raw, pin).is_err());
     d.generate_peer_acl = true;
-    let front = d.package.front.take();
-    assert!(selection(&spec, &d, &raw, pin).is_err());
     d.package.front = Some(d.package.service.clone());
-    assert!(selection(&spec, &d, &raw, pin).is_err());
-    d.package.front = front;
-    let mut replaced = d.clone();
-    replaced.package.front.as_mut().unwrap().sha256 = "ef".repeat(32);
-    assert!(selection(&spec, &replaced, &raw, pin).is_err());
+    assert!(selection(&spec, &d, "solver", &raw, pin).is_err());
+    d.package.front = None;
+    for target in ["missing", "ui"] {
+        assert!(selection(&spec, &d, target, &raw, pin).is_err());
+    }
+    d.streaming_https.insert(
+        "remote".into(),
+        serde_json::from_value(
+            json!({"url":"https://example.org", "method":"GET", "data_classes":[]}),
+        )
+        .unwrap(),
+    );
+    assert!(selection(&spec, &d, "solver", &raw, pin).is_err());
+    d.streaming_https.clear();
     d.profile_sequence = 3;
-    assert!(selection(&spec, &d, &raw, pin).is_err());
+    assert!(selection(&spec, &d, "solver", &raw, pin).is_err());
+}
+
+#[test]
+fn non_primary_target_only_allows_an_approved_direct_front() {
+    let (mut d, mut p) = fixture();
+    let backend = "example.org/orchestrator@1.0.0";
+    p["primary_package"] = json!("main");
+    p["packages"]["main"] = json!({
+        "href":format!("https://{TEST}/packages/{}.actr", "de".repeat(32)),
+        "sha256":"de".repeat(32),"type":backend,"dependencies":{"model":"solver"}
+    });
+    p["packages"]["ui"]["dependencies"] = json!({"service":"main"});
+    let raw = signed(p.clone());
+    d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
+    assert!(
+        selection(&policy(), &d, "solver", &raw, hash_bytes(&raw))
+            .unwrap()
+            .1
+            .is_empty()
+    );
+
+    // A transitive dependency does not authorize the Front. A direct edge
+    // admits it, while unbound Service peers remain denied.
+    p["packages"]["ui"]["dependencies"]["model"] = json!("solver");
+    let raw = signed(p.clone());
+    d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
+    assert_eq!(
+        selection(&policy(), &d, "solver", &raw, hash_bytes(&raw))
+            .unwrap()
+            .1,
+        [CALLER]
+    );
+
+    p["packages"]["main"]["dependencies"] = json!({});
+    p["packages"]["ui"]["dependencies"] = json!({"service":"main"});
+    let raw = signed(p.clone());
+    d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
+    assert!(
+        selection(&policy(), &d, "solver", &raw, hash_bytes(&raw))
+            .unwrap()
+            .1
+            .is_empty()
+    );
+
+    // Type-only ACLs cannot represent mixed permissions for two references.
+    p["packages"]["main"]["dependencies"] = json!({"model":"solver"});
+    p["packages"]["alias"] = p["packages"]["main"].clone();
+    p["packages"]["alias"]["dependencies"] = json!({});
+    let raw = signed(p);
+    d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
+    assert!(selection(&policy(), &d, "solver", &raw, hash_bytes(&raw)).is_err());
 }
 
 #[test]
@@ -165,16 +218,22 @@ fn reject_unrelated_authorities_and_paths() {
 }
 
 #[test]
-fn reject_legacy_placement_and_unbounded_caller_types() {
+fn reject_legacy_placement_and_unbounded_service_types() {
     let v = json!(policy());
-    for name in ["front_mode", "front", "front_entry", "dependency"] {
+    for name in [
+        "front_mode",
+        "front",
+        "front_entry",
+        "dependency",
+        "caller_type",
+    ] {
         let mut legacy = v.clone();
         legacy[name] = json!("legacy");
         assert!(serde_json::from_value::<Workload>(legacy).is_err());
     }
-    for caller in ["", "*", SERVICE, "example.org/caller@*"] {
+    for service in ["", "*", "example.org/service@*"] {
         let mut spec = policy();
-        spec.caller_type = caller.into();
+        spec.service = service.into();
         assert!(spec.validate().is_err());
     }
 }
@@ -222,6 +281,7 @@ fn authenticated_detached_metadata() -> Result<()> {
         guest_gid: 1002,
         relay_sha256: [4; 32],
         deployment: &deployment,
+        target_package: "solver",
         profile: &raw,
         profile_sha256: hash_bytes(&raw),
         hardware_profile: [8; 32],
@@ -259,7 +319,8 @@ fn authenticated_detached_metadata() -> Result<()> {
     assert_eq!(wire["routes"], json!(spec.routes));
     assert!(wire.get("front_mode").is_none());
     assert!(wire["package"].get("front").is_none());
-    assert_eq!(wire["format"], "nahwa.managed-service/3");
+    assert_eq!(wire["format"], "nahwa.managed-service/4");
+    assert_eq!(wire["target_package"], "solver");
     assert!(wire.get("caller_type").is_none());
     assert_eq!(
         wire["hardware_profile"],
@@ -301,5 +362,24 @@ fn authenticated_detached_metadata() -> Result<()> {
     launch.proto = original;
     launch.signature = &[0; 64];
     assert!(launch.metadata().is_err());
+    launch.signature = &signature;
+
+    let (mut no_peer_deployment, mut no_peer_profile) = fixture();
+    no_peer_profile["packages"]["ui"]["dependencies"] = json!({});
+    let no_peer_raw = signed(no_peer_profile);
+    no_peer_deployment.realm_profile = Some(String::from_utf8(no_peer_raw.clone())?);
+    let no_peer = Launch {
+        deployment: &no_peer_deployment,
+        profile: &no_peer_raw,
+        profile_sha256: hash_bytes(&no_peer_raw),
+        ..launch
+    }
+    .metadata()?;
+    let config = no_peer
+        .iter()
+        .find(|(name, _)| *name == "actr.toml")
+        .unwrap();
+    let config: toml::Value = toml::from_str(std::str::from_utf8(&config.1)?)?;
+    assert!(config["acl"]["rules"].as_array().unwrap().is_empty());
     Ok(())
 }

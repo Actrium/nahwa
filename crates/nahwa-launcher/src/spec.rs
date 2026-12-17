@@ -8,8 +8,6 @@ use std::collections::BTreeSet;
 #[serde(deny_unknown_fields)]
 pub struct Workload {
     pub service: String,
-    /// Host ACL restriction. Must match the signed Realm's exact Front type.
-    pub caller_type: String,
     /// Absolute path to the only executable allowed inside the private app directory.
     pub entry: String,
     pub runtime_dir: String,
@@ -34,19 +32,16 @@ fn path(s: &str) -> bool {
 }
 impl Workload {
     pub fn validate(&self) -> Result<()> {
-        for name in [&self.service, &self.caller_type] {
-            let ty = ActrType::from_string_repr(name)?;
-            ty.validate()?;
-            ensure!(
-                !name.contains('*') && ty.to_string_repr() == *name,
-                "invalid Actor Type"
-            );
-        }
+        let ty = ActrType::from_string_repr(&self.service)?;
+        ty.validate()?;
+        ensure!(
+            !self.service.contains('*') && ty.to_string_repr() == self.service,
+            "invalid Actor Type"
+        );
         ensure!(
             self.runtime_dir
                 .strip_prefix("/opt/")
                 .is_some_and(component)
-                && self.service != self.caller_type
                 && self.entry.strip_prefix("/app/").is_some_and(component)
                 && path(&self.oci)
                 && self.oci.ends_with(".tar")

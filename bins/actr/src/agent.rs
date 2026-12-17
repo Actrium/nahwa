@@ -22,7 +22,6 @@ const LIMITED: &str = "/run/actrium/registration";
 
 struct Control {
     root: PathBuf,
-    audience: String,
     asp_origin: String,
 }
 
@@ -34,7 +33,7 @@ struct Reply {
     status: Option<String>,
 }
 
-fn response(req: VmRequest, bytes: &[u8], audience: &str) -> Result<Vec<u8>> {
+fn response(req: VmRequest, bytes: &[u8], expected_realm: Option<&str>) -> Result<Vec<u8>> {
     ensure!(bytes.len() <= 8192, "oversized broker response");
     let r: Reply = serde_json::from_slice(bytes)?;
     ensure!(r.ok, "protected workload request refused");
@@ -44,10 +43,7 @@ fn response(req: VmRequest, bytes: &[u8], audience: &str) -> Result<Vec<u8>> {
             let actor =
                 actr_protocol::verifier::canonical_actr_id(&id).map_err(anyhow::Error::msg)?;
             ensure!(
-                actor
-                    .realm
-                    .split_once('@')
-                    .is_some_and(|(_, d)| d == audience),
+                Some(actor.realm.as_str()) == expected_realm,
                 "unexpected service Realm"
             );
             Ok(id.into_bytes())
@@ -99,7 +95,20 @@ impl VmControl for Control {
                 _ => None,
             };
             let bytes = self.exchange(&serde_json::to_vec(&req)?).await?;
-            let reply = response(req, &bytes, &self.audience)
+            let realm = match req {
+                VmRequest::ReadReady {
+                    service,
+                    operation_id,
+                    revision,
+                } => Some(packages::assigned_realm(
+                    self,
+                    service,
+                    operation_id,
+                    revision,
+                )?),
+                _ => None,
+            };
+            let reply = response(req, &bytes, realm.as_deref())
                 .map_err(|_| anyhow::anyhow!("VM broker rejected the request"))?;
             if let Some(package) = local {
                 package.complete()?;
@@ -182,7 +191,6 @@ pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
         &config,
         Arc::new(Control {
             root,
-            audience: domain,
             asp_origin: asp_url.trim_end_matches('/').to_owned(),
         }),
     )
@@ -197,7 +205,6 @@ mod tests {
     async fn registration_cannot_schedule_or_probe_workloads() {
         let control = Control {
             root: LIMITED.into(),
-            audience: String::new(),
             asp_origin: String::new(),
         };
         assert_eq!(control.storage_bytes(), Some(0));
@@ -231,8 +238,8 @@ mod tests {
             revision: 1,
         };
         let valid = br#"{"ok":true,"id":"2af01.k7m2q9xh@test.example"}"#;
-        assert!(response(ready, valid, "test.example").is_ok());
-        assert!(response(VmRequest::List, valid, "test.example").is_err());
+        assert!(response(ready, valid, Some("k7m2q9xh@test.example")).is_ok());
+        assert!(response(VmRequest::List, valid, Some("k7m2q9xh@test.example")).is_err());
         for invalid in [
             br#"{"ok":true,"id":"2af01.k7m2q9xh@example.invalid"}"#.as_slice(),
             br#"{"ok":false,"id":"2af01.k7m2q9xh@test.example"}"#,
@@ -240,7 +247,7 @@ mod tests {
             br#"{"ok":true,"status":"ready"}"#,
             &vec![b' '; 8193],
         ] {
-            assert!(response(ready, invalid, "test.example").is_err());
+            assert!(response(ready, invalid, Some("k7m2q9xh@test.example")).is_err());
         }
     }
 }

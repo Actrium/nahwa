@@ -141,6 +141,16 @@ fn assigned(
     Ok(task)
 }
 
+pub(super) fn assigned_realm(
+    control: &Control,
+    service: Uuid,
+    operation: Uuid,
+    revision: u64,
+) -> Result<String> {
+    let bytes = deployment(&state(&control.root)?, service)?;
+    Ok(assigned(&bytes, service, operation, revision, &control.asp_origin)?.realm)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Status {

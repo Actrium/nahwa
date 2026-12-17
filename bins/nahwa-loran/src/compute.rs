@@ -127,7 +127,13 @@ fn json<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<T> {
     )?)?)?)
 }
 
-pub(super) async fn serve(config: &Path, dir: &Path, vendor: &Path, operator: &str) -> Result<()> {
+pub(super) async fn serve(
+    config: &Path,
+    dir: &Path,
+    vendor: &Path,
+    operator: &str,
+    asp_audience: &str,
+) -> Result<()> {
     let root = std::env::current_dir()?;
     let authority_dir = root.parent().context("missing Test service")?;
     ensure!(
@@ -231,6 +237,7 @@ pub(super) async fn serve(config: &Path, dir: &Path, vendor: &Path, operator: &s
     ensure!(asp_path.symlink_metadata()?.is_file(), "missing ASP state");
     let asp = Arc::new(Store::open(&asp_path)?);
     let router = live::router(Settings {
+        asp_audience: asp_audience.to_owned(),
         operator,
         deployment,
         deployment_signature: signature.as_slice().try_into()?,

@@ -153,25 +153,43 @@ pub(super) fn agent_deployment(root: &Path, service: Uuid, uid: u32) -> Result<V
     read_file(file, uid, true, MAX_DEPLOYMENT)
 }
 
-fn endpoint(value: &str, scheme: &str, asp: bool, domain: &str) -> bool {
-    let Some(host) = value.strip_prefix(scheme) else {
-        return false;
-    };
-    let (address, rest) = host.split_once('/').unwrap_or((host, ""));
-    !value
-        .bytes()
-        .any(|b| b.is_ascii_control() || matches!(b, b'?' | b'#' | b'\\' | b' '))
-        && if asp {
-            [8443, 18443]
-                .into_iter()
-                .any(|p| address == format!("{domain}:{p}"))
-        } else {
-            address == domain || address == format!("{domain}:443")
-        }
-        && (!asp || rest.is_empty())
+pub(super) fn asp_origin(root: &Path) -> Result<String> {
+    let agent = root.join("agent");
+    let config = read_root(&agent.join("config.toml"), false, 65536)?;
+    let config: toml::Value = toml::from_str(std::str::from_utf8(&config)?)?;
+    let url = config
+        .get("asp_url")
+        .and_then(|v| v.as_str())
+        .context("missing ASP URL")?;
+    let provider = read_root(&agent.join("provider"), false, 256)?;
+    let domain = std::str::from_utf8(&provider)?.trim();
+    let ca = agent.join("asp-ca.pem");
+    ensure!(
+        actr_protocol::uri::ActrUri::from_domain(domain)?.domain() == domain
+            && [8443, 18443]
+                .iter()
+                .any(|port| url == format!("https://{domain}:{port}/"))
+            && config.get("ca_certificate").and_then(|v| v.as_str()) == ca.to_str()
+            && !read_root(&ca, false, 16384)?.is_empty(),
+        "unapproved ASP configuration"
+    );
+    Ok(url.trim_end_matches('/').to_owned())
 }
 
-pub(super) fn ticket(bytes: &[u8], service: Uuid) -> Result<Ticket> {
+fn realm_endpoint(value: &str, scheme: &str, domain: &str) -> bool {
+    let Some(url) = value.strip_prefix(scheme) else {
+        return false;
+    };
+    let host = url.split('/').next().unwrap_or_default();
+    (host == domain || host == format!("{domain}:443"))
+        && !url.contains(['?', '#', '\\', ' '])
+        && !url.chars().any(char::is_control)
+        && !url.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+// The root-owned enrollment pins the ASP. The launcher separately checks the
+// operator-approved Realm and its selection before accessing the archive.
+pub(super) fn ticket(bytes: &[u8], service: Uuid, origin: &str) -> Result<Ticket> {
     ensure!(
         !service.is_nil() && bytes.len() as u64 <= MAX_DEPLOYMENT,
         "invalid Agent input"
@@ -194,12 +212,7 @@ pub(super) fn ticket(bytes: &[u8], service: Uuid) -> Result<Ticket> {
         ensure!(*s == service.to_string(), "wrong Service in deployment");
     }
     ensure!(
-        endpoint(
-            data["asp_url"].as_str().context("missing ASP origin")?,
-            "https://",
-            true,
-            &approved
-        ),
+        data["asp_url"].as_str() == Some(origin),
         "unexpected ASP origin"
     );
     let deployment: asp_protocol::Deployment = serde_json::from_value(data)?;
@@ -215,8 +228,8 @@ pub(super) fn ticket(bytes: &[u8], service: Uuid) -> Result<Ticket> {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
             && domain == approved
-            && endpoint(&deployment.issuer, "https://", false, domain)
-            && endpoint(&deployment.signaling, "wss://", false, domain),
+            && realm_endpoint(&deployment.issuer, "https://", domain)
+            && realm_endpoint(&deployment.signaling, "wss://", domain),
         "unexpected Test target"
     );
     Ok(Ticket {

@@ -405,6 +405,41 @@ impl Package {
     pub fn signature(&self) -> &[u8] {
         &self.archive.package().verification().sig_raw
     }
+
+    /// Authenticate dependency metadata from the same verified archive used
+    /// for launch. Neither an Agent-selected path nor a detached lock is used.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_dependencies(
+        &self,
+        release: &asp_protocol::local::VerifiedRelease<'_>,
+        selection: &actr_protocol::app_profile::AppPackageSelection,
+    ) -> Result<()> {
+        self.revalidate()?;
+        release.verify_dependencies(
+            selection,
+            self.manifest(),
+            self.signature(),
+            |path, limit| {
+                let package = self.archive.package();
+                let entry = package
+                    .manifest()
+                    .files
+                    .iter()
+                    .find(|entry| entry.path == path)
+                    .ok_or_else(|| {
+                        actr_pack::PackError::InvalidPackage("undeclared metadata".into())
+                    })?;
+                if entry.size > limit as u64 {
+                    return Err(actr_pack::PackError::InvalidPackage(
+                        "metadata exceeds requested limit".into(),
+                    ));
+                }
+                package.read_metadata_bounded(path, limit)
+            },
+        )?;
+        self.revalidate()
+    }
+
     pub fn proto(&self) -> &[u8] {
         &self.proto
     }

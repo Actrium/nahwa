@@ -17,7 +17,12 @@ fn fixture() -> (Uuid, Value, Ticket) {
                 "key_id":"test","public_key":"test"}
         }
     });
-    let ticket = files::ticket(&serde_json::to_vec(&raw).unwrap(), service).unwrap();
+    let ticket = files::ticket(
+        &serde_json::to_vec(&raw).unwrap(),
+        service,
+        "https://test.example:18443",
+    )
+    .unwrap();
     (service, raw, ticket)
 }
 
@@ -67,13 +72,20 @@ fn reject_endpoint_and_operation_substitution() {
     ] {
         let mut changed = raw.clone();
         changed[k] = v;
-        assert!(files::ticket(&serde_json::to_vec(&changed).unwrap(), service).is_err());
+        assert!(
+            files::ticket(
+                &serde_json::to_vec(&changed).unwrap(),
+                service,
+                "https://test.example:18443"
+            )
+            .is_err()
+        );
     }
     let duplicate = raw.to_string().replace(
         r#""profile":"actr.container/1""#,
         r#""profile":"ignored","profile":"actr.container/1""#,
     );
-    assert!(files::ticket(duplicate.as_bytes(), service).is_err());
+    assert!(files::ticket(duplicate.as_bytes(), service, "https://test.example:18443").is_err());
 }
 
 #[test]

@@ -35,7 +35,7 @@ flowchart TB
     H <-->|"authenticated OCI IPC"| G
   end
   F["Browser · authenticated Front"]
-  I -->|"signed Realm Profile with both packages"| F
+  I -->|"signed application selection"| F
   D["Exclusive accelerator"]
   C --> B
   ASP --> N
@@ -147,6 +147,6 @@ The [configuration disk](../images/actrium-os/PROVISIONING.md) is distinct from 
 
 Provision independently approved boot and launch references, keys and artifact metadata for the current CVM. The signed deployment pins the archive, policy, references, workload specification and participants. The trusted launcher measures the live execution before claiming readiness. A bootstrap or package check does not grant `serve-session`.
 
-The launch path has no client placement mode. The Service can complete proof, admission and readiness without an online caller. Use the [v3 approval and session protocol](serving-sessions.md). Both artifacts and the direct Front dependency belong to the signed Realm Profile. Only the Service archive enters the VM. Hyper authenticates each caller and checks the same-Realm Actor type ACL, the approved contract route and the active channel. The launcher verifies the separate peer proof and Loran grants. The Guest validates the signed ticket and authenticated frame. A gateway forwards authorization only. Application traffic has no local fallback. Run any client fixture outside the protected host composition. [Qualification status](qualification.md)
+The launch path has no client placement mode. The Service can complete proof, admission and readiness without an online caller. Use the [v4 approval and session protocol](serving-sessions.md). The signed Profile binds the package graph. A serving grant requires a direct, authorized edge to the selected target. Only the Service archive enters the VM. Hyper authenticates each caller and checks the same-Realm Actor type ACL, the approved contract route and the active channel. The launcher verifies the separate peer proof and Loran grants. The Guest validates the signed ticket and authenticated frame. A gateway forwards authorization only. Application traffic has no local fallback. Run any client fixture outside the protected host composition. [Qualification status](qualification.md)
 
 Actrium OS native enrollment requires a separate canary with new trust anchors and measurements. A QEMU boot or extracted-userspace check has its own qualification scope. [Actrium OS build gates](../images/actrium-os/BUILD.md#5-implementation-milestones-and-stop-conditions)

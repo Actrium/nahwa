@@ -5,7 +5,9 @@
 use crate::spec::Workload;
 use actr_pack::{ActrPackageManifest, compute_key_id};
 use actr_protocol::{
-    app_profile::{AppProfile, AppStatus, MAX_APP_PROFILE_BYTES, MembershipMode, jcs},
+    app_profile::{
+        AppPackageSelection, AppProfile, AppStatus, MAX_APP_PROFILE_BYTES, MembershipMode, jcs,
+    },
     signed_json,
     verifier::hash_bytes,
 };
@@ -15,7 +17,7 @@ use asp_protocol::Deployment;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::json;
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -37,6 +39,8 @@ pub struct Launch<'a> {
     pub guest_gid: u32,
     pub relay_sha256: [u8; 32],
     pub deployment: &'a Deployment,
+    /// The exact package reference from the signed compute deployment.
+    pub target_package: &'a str,
     pub profile: &'a [u8],
     pub profile_sha256: [u8; 32],
     pub hardware_profile: [u8; 32],
@@ -62,7 +66,13 @@ fn test_url(url: &str, scheme: &str, audience: &str) -> bool {
         })
 }
 
-fn selection(spec: &Workload, d: &Deployment, raw: &[u8], pin: [u8; 32]) -> Result<()> {
+fn selection(
+    spec: &Workload,
+    d: &Deployment,
+    target_ref: &str,
+    raw: &[u8],
+    pin: [u8; 32],
+) -> Result<(AppPackageSelection, Vec<String>)> {
     ensure!(
         raw.len() <= MAX_APP_PROFILE_BYTES
             && hash_bytes(raw) == pin
@@ -78,8 +88,11 @@ fn selection(spec: &Workload, d: &Deployment, raw: &[u8], pin: [u8; 32]) -> Resu
     p.validate_fields(&d.realm).map_err(anyhow::Error::msg)?;
     let selection = p.selection.context("missing package selection")?;
     selection.check().map_err(anyhow::Error::msg)?;
-    let (primary, front) = selection.selected().map_err(anyhow::Error::msg)?;
-    let client = d.package.front.as_ref().context("missing approved Front")?;
+    let target = selection
+        .packages
+        .get(target_ref)
+        .context("missing approved target package")?;
+    let front = &selection.packages[&selection.front_package];
     ensure!(
         d.realm
             .split_once('@')
@@ -104,25 +117,66 @@ fn selection(spec: &Workload, d: &Deployment, raw: &[u8], pin: [u8; 32]) -> Resu
     ensure!(
         d.package.profile == "actr.container/1"
             && d.package.publisher_id.is_none()
-            && d.dependencies.is_empty()
             && d.public_https.is_empty()
+            && d.streaming_https.is_empty()
             && d.http_terminals.is_empty()
             && d.workload_config.is_empty()
-            && selection.packages.len() == 2
-            && front.local_path.is_none()
-            && front.dependencies.len() == 1
-            && front.dependencies.get("service") == Some(&selection.primary_package)
-            && front.r#type == spec.caller_type
-            && front.r#type == client.actor_type
-            && front.fixed_digest() == Some(client.sha256.as_str())
-            && primary.href == d.service_href
-            && primary.r#type == spec.service
-            && primary.dependencies.is_empty()
+            && d.package.front.is_none()
+            && d.package_ref.as_deref() == Some(target_ref)
+            && target_ref != selection.front_package
+            && target.r#type != front.r#type
+            && target.local_path.is_none()
+            && target.href == d.service_href
+            && target.r#type == spec.service
             && d.package.service.actor_type == spec.service
-            && primary.fixed_digest() == Some(d.package.service.sha256.as_str()),
+            && target.fixed_digest() == Some(d.package.service.sha256.as_str())
+            && actr_protocol::verifier::decode_digest(&d.package.service.sha256)
+                .is_some_and(|digest| digest != [0; 32]),
         "unexpected protected deployment or package selection"
     );
-    Ok(())
+    // A protected Guest currently has no authorized dependency egress. Do
+    // not silently admit a task whose bindings cannot be enforced.
+    ensure!(
+        d.dependencies.is_empty() && target.dependencies.is_empty(),
+        "protected dependency egress is not supported"
+    );
+
+    // Hyper's ACL currently matches Actor Type. If references with the same
+    // type disagree, that ACL cannot express the signed selection safely.
+    let mut types = BTreeMap::new();
+    for package in selection.packages.values() {
+        let ty = package.actr_type().map_err(anyhow::Error::msg)?;
+        ensure!(
+            !package.r#type.contains('*') && ty.to_string_repr() == package.r#type,
+            "invalid caller type"
+        );
+        let direct = package
+            .dependencies
+            .values()
+            .any(|value| value == target_ref);
+        if direct {
+            ensure!(
+                package.fixed_digest().is_some_and(|value| {
+                    actr_protocol::verifier::decode_digest(value).is_some_and(|d| d != [0; 32])
+                }),
+                "unfixed or invalid direct caller"
+            );
+        }
+        if types
+            .insert(package.r#type.clone(), direct)
+            .is_some_and(|prior| prior != direct)
+        {
+            anyhow::bail!("ambiguous permissions for identical Actor Types");
+        }
+    }
+    // The current signed deployment binds one peer key, provisioned for the
+    // selected Front. Other directly dependent Services require an identity-
+    // bound session grant before they may be placed in the runtime ACL.
+    let callers = types
+        .into_iter()
+        .filter_map(|(ty, direct)| (direct && ty == front.r#type).then_some(ty))
+        .collect();
+    Ok((selection, callers))
 }
 
 fn contract(m: &ActrPackageManifest, path: &str, raw: &[u8]) -> Result<()> {
@@ -153,7 +207,13 @@ impl Launch<'_> {
         let spec = self.spec;
         spec.validate()?;
         let d = self.deployment;
-        selection(spec, d, self.profile, self.profile_sha256)?;
+        let (selection, callers) = selection(
+            spec,
+            d,
+            self.target_package,
+            self.profile,
+            self.profile_sha256,
+        )?;
         let service = &d.package.service;
         let key_id = compute_key_id(self.publisher.as_bytes());
         let public_key = STANDARD.encode(self.publisher.as_bytes());
@@ -169,6 +229,12 @@ impl Launch<'_> {
         self.publisher
             .verify_strict(self.manifest, &Signature::from_slice(self.signature)?)?;
         let m = ActrPackageManifest::from_toml(std::str::from_utf8(self.manifest)?)?;
+        actr_pack::realm::check_realm_package_dependencies(
+            &selection,
+            self.target_package,
+            &m,
+            &BTreeMap::new(),
+        )?;
         let oci = m.workload.oci.as_ref().context("missing OCI descriptor")?;
         let mut grants = m.host.required_capabilities.clone();
         grants.sort();
@@ -204,11 +270,15 @@ impl Launch<'_> {
             spec.routes.iter().all(|route| available.contains(route)),
             "undeclared RPC route"
         );
+        let rules: Vec<_> = callers
+            .iter()
+            .map(|caller| json!({"permission":"allow","type":caller,"realm":"self"}))
+            .collect();
         let config = toml::to_string(&json!({
             "edition":1, "package":{"path":"detached.actr"},
             "deployment":{"realm":d.realm}, "issuer_endpoint":{"url":d.issuer},
             "signaling":{"url":d.signaling}, "discovery":{"visible":true},
-            "acl":{"rules":[{"permission":"allow","type":spec.caller_type,"realm":"self"}]},
+            "acl":{"rules":rules},
             "hyper":{"data_dir":self.root.join("actor-state"),
                 "storage_root":self.root.join("actor-state/storage"),
                 "trust":{"kind":"static","pubkey_b64":public_key}}
@@ -218,7 +288,8 @@ impl Launch<'_> {
             "audience":actr_protocol::uri::parse_realm_name(&d.realm)?.domain(),
             "package":{"service":d.package.service}, "realm":d.realm, "issuer":d.issuer, "signaling":d.signaling,
             "open_join":false, "profile_sequence":d.profile_sequence,
-            "routes":spec.routes,"model_index":spec.index,"format":"nahwa.managed-service/3",
+            "routes":spec.routes,"model_index":spec.index,"format":"nahwa.managed-service/4",
+            "target_package":self.target_package,
             "profile_sha256":hex::encode(self.profile_sha256),"hardware_profile":hex::encode(self.hardware_profile)
         }));
         Ok(vec![
