@@ -34,18 +34,19 @@ fn fixture() -> (Deployment, Value) {
             "key_id": compute_key_id(public.as_bytes())
         })
     };
-    let mut deployment: Deployment = serde_json::from_value(json!({
+    let service_href = format!("https://{TEST}/packages/{}.actr", "ab".repeat(32));
+    let deployment: Deployment = serde_json::from_value(json!({
         "realm":format!("example@{TEST}"),
         "issuer":format!("https://{TEST}/issuer"),
         "signaling":format!("wss://{TEST}/signaling/ws"),
-        "ice_urls":[], "service_href":"https://packages.example/code.actr",
-        "open_join":false, "profile_sequence":2,
+        "ice_urls":[], "service_href":service_href,
+        "open_join":false, "profile_sequence":2, "generate_peer_acl":true,
         "cpu_millis":1000, "memory_bytes":1024, "storage_bytes":4096,
         "package":{
-            "name":"runtime", "profile":"actr.container/1", "service":package(SERVICE,"ab".repeat(32))
+            "name":"runtime", "profile":"actr.container/1", "service":package(SERVICE,"ab".repeat(32)),
+            "front":package(CALLER,"cd".repeat(32))
         }
     })).unwrap();
-    deployment.service_href = "https://sealed.example/must-not-be-forwarded".into();
     let profile = json!({
         "schema":"actr.app/v1", "sequence":2,
         "app":{"name":deployment.realm,"display_name":"Example","status":"active","application_template_id":"example"},
@@ -53,8 +54,12 @@ fn fixture() -> (Deployment, Value) {
         "provider":{"id":TEST,"ice":[],"signaling":[{"url":deployment.signaling,"priority":1,"control_plane_id":"test","ticket_audience":"test"}]},
         "policy":{"membership":"invite-only"},
         "issued_at":"2026-12-01T00:00:00Z",
-        "primary_package":"service","service_caller":CALLER,
-        "packages":{"service":{"href":"https://test.example/s.actr","sha256":"ab".repeat(32),"type":SERVICE}}
+        "primary_package":"solver","front_package":"ui",
+        "packages":{
+            "solver":{"href":service_href,"sha256":"ab".repeat(32),"type":SERVICE},
+            "ui":{"href":format!("https://{TEST}/packages/{}.actr","cd".repeat(32)),
+                  "sha256":"cd".repeat(32),"type":CALLER,"dependencies":{"service":"solver"}}
+        }
     });
     (deployment, profile)
 }
@@ -76,10 +81,16 @@ fn deployment_is_bound_to_current_profile_and_service() {
     altered.caller_type = "example.org/other-client@3.0.2".into();
     assert!(selection(&altered, &d, &raw, pin).is_err());
     let mut absent = p.clone();
-    absent.as_object_mut().unwrap().remove("service_caller");
+    absent.as_object_mut().unwrap().remove("front_package");
+    absent["packages"].as_object_mut().unwrap().remove("ui");
     let missing = signed(absent);
     d.realm_profile = Some(String::from_utf8(missing.clone()).unwrap());
     assert!(selection(&spec, &d, &missing, hash_bytes(&missing)).is_err());
+    let mut extended = p.clone();
+    extended["packages"]["extra"] = p["packages"]["ui"].clone();
+    let extra = signed(extended);
+    d.realm_profile = Some(String::from_utf8(extra.clone()).unwrap());
+    assert!(selection(&spec, &d, &extra, hash_bytes(&extra)).is_err());
     d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
     let mut changed = raw.clone();
     changed.push(b' ');
@@ -87,14 +98,26 @@ fn deployment_is_bound_to_current_profile_and_service() {
     for (pointer, replacement) in [
         ("/policy/membership", json!("open")),
         ("/sequence", json!(1)),
-        ("/service_caller", json!("example.org/other-client@3.0.2")),
-        ("/service_caller", json!(SERVICE)),
-        ("/service_caller", Value::Null),
+        ("/front_package", json!("solver")),
+        ("/packages/ui/type", json!("example.org/other-client@3.0.2")),
+        ("/packages/ui/type", json!(SERVICE)),
+        ("/packages/ui/sha256", json!("dc".repeat(32))),
+        ("/packages/ui/dependencies", json!({})),
+        ("/packages/ui/dependencies", json!({"service":"ui"})),
+        (
+            "/packages/ui/dependencies",
+            json!({"service":"solver","extra":"solver"}),
+        ),
+        ("/packages/ui/href", json!("file:///ui.actr")),
         ("/app/name", json!(format!("other@{TEST}"))),
         ("/app/status", json!("retired")),
         ("/provider/id", json!("unrelated.example")),
-        ("/packages/service/sha256", json!("dc".repeat(32))),
-        ("/packages/service/type", json!(CALLER)),
+        ("/packages/solver/sha256", json!("dc".repeat(32))),
+        ("/packages/solver/type", json!(CALLER)),
+        (
+            "/packages/solver/href",
+            json!("https://test.example/other.actr"),
+        ),
     ] {
         let mut bad = p.clone();
         *bad.pointer_mut(pointer).unwrap() = replacement;
@@ -110,9 +133,17 @@ fn deployment_is_bound_to_current_profile_and_service() {
     d.open_join = true;
     assert!(selection(&spec, &d, &raw, pin).is_err());
     d.open_join = false;
+    d.generate_peer_acl = false;
+    assert!(selection(&spec, &d, &raw, pin).is_err());
+    d.generate_peer_acl = true;
+    let front = d.package.front.take();
+    assert!(selection(&spec, &d, &raw, pin).is_err());
     d.package.front = Some(d.package.service.clone());
     assert!(selection(&spec, &d, &raw, pin).is_err());
-    d.package.front = None;
+    d.package.front = front;
+    let mut replaced = d.clone();
+    replaced.package.front.as_mut().unwrap().sha256 = "ef".repeat(32);
+    assert!(selection(&spec, &replaced, &raw, pin).is_err());
     d.profile_sequence = 3;
     assert!(selection(&spec, &d, &raw, pin).is_err());
 }
@@ -228,7 +259,8 @@ fn authenticated_detached_metadata() -> Result<()> {
     assert_eq!(wire["routes"], json!(spec.routes));
     assert!(wire.get("front_mode").is_none());
     assert!(wire["package"].get("front").is_none());
-    assert_eq!(wire["caller_type"], CALLER);
+    assert_eq!(wire["format"], "nahwa.managed-service/3");
+    assert!(wire.get("caller_type").is_none());
     assert_eq!(
         wire["hardware_profile"],
         hex::encode(launch.hardware_profile)

@@ -78,7 +78,8 @@ fn selection(spec: &Workload, d: &Deployment, raw: &[u8], pin: [u8; 32]) -> Resu
     p.validate_fields(&d.realm).map_err(anyhow::Error::msg)?;
     let selection = p.selection.context("missing package selection")?;
     selection.check().map_err(anyhow::Error::msg)?;
-    let primary = selection.primary_service().map_err(anyhow::Error::msg)?;
+    let (primary, front) = selection.selected().map_err(anyhow::Error::msg)?;
+    let client = d.package.front.as_ref().context("missing approved Front")?;
     ensure!(
         d.realm
             .split_once('@')
@@ -96,7 +97,8 @@ fn selection(spec: &Workload, d: &Deployment, raw: &[u8], pin: [u8; 32]) -> Resu
             && p.provider.signaling.iter().any(|s| s.url == d.signaling)
             && d.profile_sequence > 0
             && p.sequence == d.profile_sequence
-            && !d.open_join,
+            && !d.open_join
+            && d.generate_peer_acl,
         "unexpected Test domain, endpoints or membership"
     );
     ensure!(
@@ -106,12 +108,18 @@ fn selection(spec: &Workload, d: &Deployment, raw: &[u8], pin: [u8; 32]) -> Resu
             && d.public_https.is_empty()
             && d.http_terminals.is_empty()
             && d.workload_config.is_empty()
-            && selection.service_caller.as_deref() == Some(spec.caller_type.as_str())
+            && selection.packages.len() == 2
+            && front.local_path.is_none()
+            && front.dependencies.len() == 1
+            && front.dependencies.get("service") == Some(&selection.primary_package)
+            && front.r#type == spec.caller_type
+            && front.r#type == client.actor_type
+            && front.fixed_digest() == Some(client.sha256.as_str())
+            && primary.href == d.service_href
             && primary.r#type == spec.service
             && primary.dependencies.is_empty()
             && d.package.service.actor_type == spec.service
-            && primary.fixed_digest() == Some(d.package.service.sha256.as_str())
-            && d.package.front.is_none(),
+            && primary.fixed_digest() == Some(d.package.service.sha256.as_str()),
         "unexpected protected deployment or package selection"
     );
     Ok(())
@@ -210,7 +218,7 @@ impl Launch<'_> {
             "audience":actr_protocol::uri::parse_realm_name(&d.realm)?.domain(),
             "package":{"service":d.package.service}, "realm":d.realm, "issuer":d.issuer, "signaling":d.signaling,
             "open_join":false, "profile_sequence":d.profile_sequence,
-            "routes":spec.routes,"model_index":spec.index,"caller_type":spec.caller_type,"format":"nahwa.managed-service/2",
+            "routes":spec.routes,"model_index":spec.index,"format":"nahwa.managed-service/3",
             "profile_sha256":hex::encode(self.profile_sha256),"hardware_profile":hex::encode(self.hardware_profile)
         }));
         Ok(vec![

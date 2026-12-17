@@ -114,26 +114,18 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
         "profile_sequence",
         "routes",
         "model_index",
-        "caller_type",
         "package",
         "profile_sha256",
         "hardware_profile",
     ];
     ensure!(
-        meta["format"] == "nahwa.managed-service/2"
+        meta["format"] == "nahwa.managed-service/3"
             && meta.as_object().is_some_and(|obj| obj.len() == fields.len()
                 && fields.iter().all(|name| obj.contains_key(*name)))
             && meta["package"]
                 .as_object()
                 .is_some_and(|package| package.len() == 1 && package.contains_key("service")),
         "unexpected managed profile"
-    );
-    let caller_type = meta["caller_type"].as_str().context("missing caller ACL")?;
-    let ty = actr_protocol::ActrType::from_string_repr(caller_type)?;
-    ty.validate()?;
-    ensure!(
-        caller_type == ty.to_string_repr(),
-        "noncanonical caller type"
     );
     let pin = |name: &str| -> Result<[u8; 32]> {
         decode_digest(meta[name].as_str().context("missing pin")?)
@@ -173,7 +165,29 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
     let sig = load(input, "manifest.sig", 64)?;
     let proto = load(input, "contract.proto", 1 << 20)?;
     let selection = profile.selection.as_ref().context("missing selection")?;
-    let pkg = selection.primary_service().map_err(anyhow::Error::msg)?;
+    selection.check().map_err(anyhow::Error::msg)?;
+    let (pkg, front) = selection.selected().map_err(anyhow::Error::msg)?;
+    // The client type comes from the authenticated Realm Profile. No local
+    // metadata field may introduce a caller or widen the same-Realm ACL.
+    let caller_type = front.r#type.as_str();
+    ensure!(
+        selection.packages.len() == 2
+            && pkg.dependencies.is_empty()
+            && front.local_path.is_none()
+            && front
+                .fixed_digest()
+                .and_then(decode_digest)
+                .is_some_and(|d| d != [0; 32])
+            && front.dependencies.len() == 1
+            && front.dependencies.get("service") == Some(&selection.primary_package)
+            && !caller_type.contains('*')
+            && front
+                .actr_type()
+                .map_err(anyhow::Error::msg)?
+                .to_string_repr()
+                == caller_type,
+        "invalid protected Front binding"
+    );
     let ty = pkg.actr_type().map_err(anyhow::Error::msg)?;
     let public: [u8; 32] = STANDARD
         .decode(
@@ -222,8 +236,6 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
             && meta["profile_sequence"] == profile.sequence
             && pkg.r#type == manifest.actr_type()
             && meta["package"]["service"]["actor_type"] == pkg.r#type
-            && selection.service_caller.as_deref() == Some(caller_type)
-            && caller_type != pkg.r#type
             && meta["package"]["service"]["sha256"]
                 == pkg.fixed_digest().context("unpinned service")?
             && meta["package"]["service"]["key_id"] == id

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 #[serde(deny_unknown_fields)]
 pub struct Workload {
     pub service: String,
-    /// Exact same-Realm caller ACL from the operator-approved host inventory.
+    /// Host ACL restriction. Must match the signed Realm's exact Front type.
     pub caller_type: String,
     /// Absolute path to the only executable allowed inside the private app directory.
     pub entry: String,
@@ -37,7 +37,10 @@ impl Workload {
         for name in [&self.service, &self.caller_type] {
             let ty = ActrType::from_string_repr(name)?;
             ty.validate()?;
-            ensure!(ty.to_string_repr() == *name, "invalid Actor Type");
+            ensure!(
+                !name.contains('*') && ty.to_string_repr() == *name,
+                "invalid Actor Type"
+            );
         }
         ensure!(
             self.runtime_dir

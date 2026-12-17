@@ -6,7 +6,7 @@ Nahwa runs signed Actrium OCI services inside a confidential VM. Its Rust launch
 
 **Current scope** · Linux x86-64, Intel TDX and one confidential NVIDIA H20. The policy covers approved public data. Private models, confidential prompts and key release are outside this scope. Actrium OS `0.1.0-alpha.10` ships with a signed Runtime, Hyper, ASP Agent and launcher. Native CVM qualification and binary distribution review remain open.
 
-**New in Alpha.10** · A signed OCI Service can reach readiness without a Front package or an online caller. Hyper checks the caller and serving grant for each request. The launcher rejects workload libraries that shadow approved GPU drivers. Deployments moving from Alpha.9 need fresh v2 approvals and new measurements. See [Service approval and serving sessions](docs/serving-sessions.md) before preparing an assignment.
+**Realm package pairing** · This source tree binds a signed Front and Service in the same Realm Profile. Only the browser runs the Front. The VM runs the Service and can become ready with no caller online. Hyper checks each caller against the Front type, Realm and serving grant. Previous approvals require replacement with a new v3 release and signed deployment. See [Service approval and serving sessions](docs/serving-sessions.md) before preparing an assignment.
 
 ## How a request reaches the Guest
 
@@ -19,12 +19,12 @@ flowchart LR
     Launcher --> Collector["Isolated collector"]
     Collector -->|Challenge-bound evidence| Verifier["Loran Verifier + Rust appraiser"]
     Verifier -->|Signed runtime and session grants| Launcher
-    Caller["Authenticated caller"] <-->|Encrypted peer RPC| Hyper["Actrium Hyper"]
+    Caller["Browser · authenticated Front"] <-->|Encrypted peer RPC| Hyper["Actrium Hyper"]
     Launcher -->|Admitted channel and revocation| Hyper
     Hyper <--> Guest
 ```
 
-1. **Place the service.** ASP supplies authenticated deployment metadata and a complete archive digest. The Agent fetches the Service from the approved ACTR Package origin on demand. On every launch the worker checks the archive signature and deployment digest, including on cache hits.
+1. **Place the service.** ASP supplies authenticated deployment metadata and a complete archive digest. A prepositioned Service in the approved cache skips transfer. On a miss, the Agent requires an approved ACTR Package origin. On every launch the worker checks the archive signature and deployment digest, including on cache hits.
 2. **Authenticate the launch.** The launcher checks the operator approval, signed package, resource index, OCI entry, RPC contract and host inventory. It starts a rootless Guest under a device-specific lease. The model view stays hidden.
 3. **Admit the runtime.** The collector binds the CPU quote, boot log and GPU report to a fresh challenge. The appraiser returns verified facts. Loran binds its decision to the Actor, measured launch, policy, deployment and lease. Only a current `runtime-admission` grant exposes read-only model ranges.
 4. **Report Service readiness.** Verify engine health and device ownership under the live admission. ASP can report a ready Service with no active sessions.
@@ -45,13 +45,13 @@ Missing or invalid evidence, stale challenges, invalid or revoked certificates, 
 
 ## Build from source
 
-Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C toolchain, pkg-config, OpenSSL development files and protoc. Use an empty directory for the public Actrium checkout. The [image contract](images/actrium-os/runtime.toml) pins both Actrium and the unmodified dstack sources. The commands below describe the pinned release baseline. The standalone Service branch requires a matching SDK revision before a clean release build. Actrium builds independently of Nahwa.
+Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C toolchain, pkg-config, OpenSSL development files and protoc. Use an empty directory for the public Actrium checkout. The [image contract](images/actrium-os/runtime.toml) pins both Actrium and the unmodified dstack sources. The commands below describe the pinned release baseline. The paired Realm path requires a matching SDK revision. Actrium builds independently of Nahwa.
 
 ```sh
 export ACTRIUM="$PWD/../actrium-sdk"
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git f3ccf6b20d6075b2a28c6894e4c468e565fe4c1b
-git -C "$ACTRIUM" checkout --detach f3ccf6b20d6075b2a28c6894e4c468e565fe4c1b
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git c9275dfc7bf5193aa3f97077a53602f4b72e849d
+git -C "$ACTRIUM" checkout --detach c9275dfc7bf5193aa3f97077a53602f4b72e849d
 scripts/link-actrium.sh "$ACTRIUM"
 python3 -B crates/nahwa-collector/prepare.py
 cargo build --release --locked -p nahwa-runtime --no-default-features --features runtime

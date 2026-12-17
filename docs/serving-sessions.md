@@ -1,18 +1,34 @@
 # Authorizing a serving session
 
-**Integration status.** Alpha.10 includes the standalone Service path. Replace Alpha.9 approvals and deployment signatures with v2 approvals and matching signatures before deployment. Qualify this path with fresh operator approvals and an independently authenticated client on a non-debug installation.
+**Integration status.** This source tree requires a matching SDK and v3 local release approvals. Reissue the approval and deployment authorization for the new two-package Realm. Older images and existing single-package approvals do not qualify this combination.
 
 ## Service approval
 
-The launcher requires only the signed Service archive. Its operation does not depend on a particular client package, a deployment mode or a connected caller.
+The Realm binds two signed archives. The worker launches only the Service. The browser verifies and runs the Front as an independent Viewer. A Service can become ready while the browser is offline. The worker never needs the Front archive or Viewer private key.
 
 Reserve a unique nonzero Service UUID before provisioning the host. Bind the same value to first-boot `enrollment.service`, the operator-signed release’s `service_id`, ASP placement, and the signed deployment’s `service`. The broker reads its fixed identity from `control/service.id`. Reject a UUID collision or any mismatch. A new operation gets a fresh operation ID and launch instance while keeping the approved Service UUID.
 
-1. Authorize an active, invite-only Realm with a signed Profile. Its `primary_package` names the only entry in `packages`. Omit `front_package`. Set `service_caller` to the exact allowed same-Realm Actor type including publisher and version. Pin the canonical Service type, approved artifact URL and whole archive digest. The Service must be self-contained.
-2. Have the operator sign the canonical local release under `actrium/asp-local-release/2`. Use the SDK serializer for the package with a Service and no companion artifact. Set `rpc_sha256` to the SHA-256 of the exact bytes of the Service RPC contract file named by the signed manifest. Do not hash a normalized schema or use the manifest digest in its place. The archive, manifest, model index, OCI image and hardware profile have separate commitments.
-3. Send only `approval`, `manifest` and `manifest_signature` to the ASP preparation endpoint. Sign the deployment against the new release digest, exact Profile, measured host inventory, authorized pool, model and platform. Earlier signatures and approvals for paired artifacts cannot be reused.
-4. Require an exact match among the Profile’s `service_caller`, the release’s `caller_type` and the reviewed `workload.json` field `caller_type`. Reject a missing value, a wildcard, the Service’s own type or a disagreement before launch. Limit `routes` to declared Service RPCs. The inventory commits to this document. A caller ACL or route change requires new signed authorization. The Profile limits the permitted type. Hyper must still authenticate the actual calling Actor.
+1. Have the operator review the two artifacts. The release document uses `package.service` and `package.front`, each with `actor_type`, `sha256`, `public_key` and `key_id`. Each type includes the publisher and exact version. The approval has no top-level caller override. The Service must be self-contained. The Front must directly depend on that Service through its signed `service` dependency.
+2. Sign the canonical local release under `actrium/asp-local-release/3`. The size, manifest, model index, OCI image and RPC file commitments describe the Service. Set `rpc_sha256` to the SHA-256 of the exact bytes of the Service RPC contract file named by its signed manifest.
+3. Send only `approval`, `manifest` and `manifest_signature` to ASP. Make the signed Front available to the authorized package catalog. ASP and Issuer must verify the Front and its dependency before binding the Service. Require an active, invite-only Realm and a current signed Profile. Its `primary_package` and `front_package` select the only two entries in `packages`. Both pin a digest-addressed HTTPS URL, whole archive digest and Actor type. The Front's sole dependency mapping must bind `service` to the value of `primary_package`. Reject local paths, rebuildable packages and additional dependencies.
+4. Sign the deployment against the new release digest, exact Profile bytes, measured host inventory, authorized pool, model and platform. The reviewed `workload.json` field `caller_type` limits the host ACL to the exact Front type. Reject any disagreement with the approved Front. Hyper resolves the type from the verified Profile, authenticates the real caller in that Realm and permits only the reviewed Service routes. A changed package, Profile, ACL or route requires a new signed deployment.
 5. Provision only the approved Ed25519 public key as `Deployment.peer`. Its private key stays with the party proving possession for a serving session. Realm membership keys and this session signing key are independent. Never place a peer signing key or a caller's Realm credential on the launcher.
+
+### Reissue an assignment
+
+Use the operator build of `actr` and fresh private directories. Put the signed Service's unchanged `manifest.toml` and raw `manifest.sig` in `$RELEASE`. Keep the operator's 32-byte seed in a protected file outside these directories.
+
+```sh
+actr confidential approve "$RELEASE_DOCUMENT" "$OPERATOR_KEY" "$RELEASE"
+```
+
+Submit `$RELEASE/prepare.json` through the authorized ASP management route and retain `approval.json` and `operator.pub`. After the paired Realm is issued, authenticate and save its exact signed bytes as `$RELEASE/profile.json`. Update the deployment's release digest, Profile digest and sequence, service and pool IDs, peer key, inventory, hardware reference and expiration before signing.
+
+```sh
+actr confidential sign-deployment "$DEPLOYMENT_DOCUMENT" "$OPERATOR_KEY" "$RELEASE" "$OUTPUT"
+```
+
+Provision the matching signed deployment, approval and Profile together. Keep the previous authorization separate. An unchanged Service may reuse its complete, signed ZIP64 archive under the private `spool/<service-sha256>.actr` path. The broker authorizes the assignment before reporting a cache hit. The Agent skips transfer on a hit and the launcher still checks the entire archive, signature, runtime and model resources. A browser retrieves only the approved Front. Never upload a model archive to serve a Front.
 
 ### Managed Service credential
 

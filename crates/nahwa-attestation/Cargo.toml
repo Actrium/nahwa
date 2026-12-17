@@ -9,10 +9,4 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-actr-protocol = { workspace = true, features = ["oci-ipc"] }
-ed25519-dalek.workspace = true
-anyhow.workspace = true
-hex.workspace = true
-ring = "0.17"
-serde.workspace = true
-serde_json.workspace = true
+actr-protocol = { workspace = true, features = ["protected-session"] }

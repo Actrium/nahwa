@@ -139,24 +139,27 @@ fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Resu
             && r.policy == POLICY_VERSION,
         "unapproved assignment"
     );
-    let document = signed_json::parse(&profile)?;
-    let primary = document["primary_package"]
-        .as_str()
-        .context("no primary selection")?;
-    let selected = &document["packages"][primary];
+    let document: actr_protocol::app_profile::AppProfile =
+        serde_json::from_value(signed_json::parse(&profile)?)?;
+    document
+        .validate_fields(&asp.realm)
+        .map_err(anyhow::Error::msg)?;
+    let selection = document
+        .selection
+        .as_ref()
+        .context("missing package pair")?;
+    r.verify_selection(selection)?;
+    let (primary, _) = selection.selected().map_err(anyhow::Error::msg)?;
     ensure!(
-        document["app"]["name"] == asp.realm
-            && document["provider"]["id"] == domain
-            && document["service_caller"].as_str() == Some(r.caller_type.as_str())
-            && selected["sha256"] == r.package.service.sha256
-            && document["sequence"] == asp.profile_sequence,
+        document.app.name == asp.realm
+            && document.provider.id == domain
+            && document.app.status == actr_protocol::app_profile::AppStatus::Active
+            && document.policy.membership == actr_protocol::app_profile::MembershipMode::InviteOnly
+            && document.sequence == asp.profile_sequence,
         "unrelated App Profile"
     );
     // The signed URL is an identity input only. Only the unprivileged Agent may fetch it.
-    authorized.verify_deployment(
-        asp,
-        selected["href"].as_str().context("no resource reference")?,
-    )?;
+    authorized.verify_deployment(asp, &primary.href)?;
 
     Ok(Approved {
         accounts,
@@ -202,9 +205,12 @@ impl Boot {
         let inventory = inventory::measure(root)?;
         ensure!(
             hex::encode(hash_bytes(&raw)) == inventory.workload
-                && spec.caller_type == approval.release.caller_type
                 && spec.service == asp.package.service.actor_type
-                && asp.package.front.is_none(),
+                && asp
+                    .package
+                    .front
+                    .as_ref()
+                    .is_some_and(|front| front.actor_type == spec.caller_type),
             "different workload allowance"
         );
         ensure!(

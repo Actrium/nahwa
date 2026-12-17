@@ -4,13 +4,13 @@ Use the [migration plan](rust-migration.md) for ownership and the full qualifica
 
 ## Build prerequisites
 
-Use Rust 1.95 or newer, Cargo, Python 3.12 or newer, protoc and separate Actrium and Nahwa source trees. Follow the [Linux build recipe](../images/actrium-os/RUST-SOURCES.md#capture-the-actual-build) for image inputs. Use a separate clean checkout of the public commit pinned in [runtime.toml](../images/actrium-os/runtime.toml). The following commands target the pinned release baseline. The standalone Service changes need a newer, matching Actrium SDK. Update the pin and requalify the complete pairing before distribution. The selector checks the exact Git commit, tracked changes and untracked source before creating the ignored link. It never changes the selected checkout. Ordinary Actrium builds resolve no Nahwa dependency. Review ignored build inputs independently.
+Use Rust 1.95 or newer, Cargo, Python 3.12 or newer, protoc and separate Actrium and Nahwa source trees. Follow the [Linux build recipe](../images/actrium-os/RUST-SOURCES.md#capture-the-actual-build) for image inputs. Use a separate clean checkout of the public commit pinned in [runtime.toml](../images/actrium-os/runtime.toml). The following commands target the pinned release baseline. The paired Realm protocol requires this SDK and fresh deployment approvals. Qualify the complete pairing before distribution. The selector checks the exact Git commit, tracked changes and untracked source before creating the ignored link. It never changes the selected checkout. Ordinary Actrium builds resolve no Nahwa dependency. Review ignored build inputs independently.
 
 ```sh
 # ACTRIUM names a new, empty destination outside the Nahwa checkout.
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git f3ccf6b20d6075b2a28c6894e4c468e565fe4c1b
-git -C "$ACTRIUM" checkout --detach f3ccf6b20d6075b2a28c6894e4c468e565fe4c1b
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git c9275dfc7bf5193aa3f97077a53602f4b72e849d
+git -C "$ACTRIUM" checkout --detach c9275dfc7bf5193aa3f97077a53602f4b72e849d
 scripts/link-actrium.sh "$ACTRIUM"
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings

@@ -56,14 +56,18 @@ pub fn approve(document: &Path, key: &Path, folder: &Path) -> Result<Value> {
     );
     let seed = read(key, 32)?;
     let key = SigningKey::from_bytes(seed.as_slice().try_into()?);
+    let operator = STANDARD.encode(key.verifying_key().as_bytes());
     let r: Release = serde_json::from_value(signed_json::parse(&read(document, 65536)?)?)?;
     ensure!(
         actr_protocol::uri::ActrUri::from_domain(&r.audience)?.domain() == r.audience
             && !r.service_id.is_nil()
             && r.policy == actr_protocol::verifier::compute::POLICY_VERSION
             && r.public_only
-            && STANDARD.encode(key.verifying_key().as_bytes()) != r.package.service.public_key
-            && r.package.front.is_none()
+            && operator != r.package.service.public_key
+            && r.package
+                .front
+                .as_ref()
+                .is_some_and(|front| operator != front.public_key)
             && decode_digest(&r.hardware_profile_sha256).is_some(),
         "unapproved Test placement"
     );
@@ -125,8 +129,7 @@ pub fn deployment(document: &Path, key: &Path, release: &Path, out: &Path) -> Re
     let p: AppProfile = serde_json::from_value(signed_json::parse(&profile)?)?;
     p.validate_fields(&d.realm).map_err(anyhow::Error::msg)?;
     let selected = p.selection.as_ref().context("missing Profile selection")?;
-    selected.check().map_err(anyhow::Error::msg)?;
-    let service = selected.primary_service().map_err(anyhow::Error::msg)?;
+    r.verify_selection(selected)?;
     if let Some(verifier) = &p.verifier {
         ensure!(
             verifier.key().map_err(anyhow::Error::msg)?.to_bytes() == d.verifier,
@@ -150,10 +153,6 @@ pub fn deployment(document: &Path, key: &Path, release: &Path, out: &Path) -> Re
             && STANDARD
                 .decode(&p.signature.value)
                 .is_ok_and(|s| s.len() == 64)
-            && selected.service_caller.as_deref() == Some(r.caller_type.as_str())
-            && service.r#type == r.package.service.actor_type
-            && service.fixed_digest() == Some(r.package.service.sha256.as_str())
-            && r.package.front.is_none()
             && d.realm
                 .split_once('@')
                 .is_some_and(|(_, domain)| domain == r.audience)

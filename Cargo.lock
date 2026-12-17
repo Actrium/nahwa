@@ -161,6 +161,7 @@ dependencies = [
  "prost",
  "prost-build",
  "prost-types",
+ "ring",
  "semver",
  "serde",
  "serde_json",
@@ -3065,6 +3066,7 @@ dependencies = [
 name = "loran-asp"
 version = "0.13.0"
 dependencies = [
+ "actr-config",
  "actr-hyper",
  "actr-pack",
  "actr-protocol",
@@ -3688,12 +3690,6 @@ name = "nahwa-attestation"
 version = "0.1.0"
 dependencies = [
  "actr-protocol",
- "anyhow",
- "ed25519-dalek 3.0.0",
- "hex",
- "ring",
- "serde",
- "serde_json",
 ]
 
 [[package]]
