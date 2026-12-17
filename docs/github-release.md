@@ -3,7 +3,11 @@
 [Actrium OS release](../.github/workflows/actrium-os-release.yml) runs on a fresh
 GitHub-hosted Ubuntu 24.04 x86-64 VM when a new version tag is pushed to the
 upstream repository. It never calls a deployment host or a cloud storage API.
-Existing tags and ordinary branch pushes do not publish anything.
+Ordinary branch pushes do not publish anything. A maintainer may retry an
+unpublished alpha tag after a failed build. The replacement must descend
+from the failed commit and pass the same checks on main. Check the old tag
+object and the absence of any draft or public release before a lease-protected
+update. Never move a tag with published assets.
 
 ## Configure once
 

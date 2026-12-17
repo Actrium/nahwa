@@ -23,7 +23,10 @@ concurrency:
 
 jobs:
   validate:
-    if: github.repository == 'Actrium/nahwa' && !github.event.deleted && (github.ref_type == 'branch' || github.event.created)
+    if: github.repository == 'Actrium/nahwa' && !github.event.deleted && (github.ref_type == 'branch' || github.event.created || (github.event.forced && contains(github.ref_name, '-alpha.')))
+    permissions:
+      actions: read
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -34,6 +37,21 @@ jobs:
       - name: Require a matching version on main
         if: github.ref_type == 'tag'
         run: python3 -IB scripts/os_release.py check
+      - name: Allow only an unreleased alpha retry after a failed build
+        if: github.ref_type == 'tag' && !github.event.created
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ ]]
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<<"$tags"; then exit 1; fi
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/actrium-os-release.yml/runs?event=push&branch=$GITHUB_REF_NAME&per_page=5")
+          prior=$(jq -er --arg id "$GITHUB_RUN_ID" '
+            [.workflow_runs[] | select((.id | tostring) != $id)][0]
+            | select(.conclusion == "failure") | .head_sha' <<<"$runs")
+          [[ $prior =~ ^[0-9a-f]{40}$ && $prior != "$GITHUB_SHA" ]]
+          git merge-base --is-ancestor "$prior" "$GITHUB_SHA"
       - name: Exercise release safeguards
         run: |
           /usr/bin/python3 -IB scripts/test_os_release.py
