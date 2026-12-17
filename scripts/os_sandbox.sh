@@ -2,6 +2,9 @@
 # Check both unprivileged launch identities on the disposable hosted runner.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# The pinned SDK imports well-known types shipped separately from protoc.
+protoc -I/usr/include --descriptor_set_out=/dev/null \
+    google/protobuf/descriptor.proto google/protobuf/timestamp.proto
 probe() {
     "$@" /usr/bin/bwrap --unshare-user --unshare-net --unshare-pid --unshare-ipc --unshare-uts \
         --die-with-parent --new-session --clearenv --cap-drop ALL \

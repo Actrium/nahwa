@@ -12,7 +12,7 @@ from urllib.parse import unquote
 BASE = "https://snapshot.ubuntu.com/ubuntu"
 KEYRING = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"
 SUITES = ("noble", "noble-security", "noble-updates")
-HOST = """build-essential pkg-config libssl-dev protobuf-compiler clang cmake nasm gperf
+HOST = """build-essential pkg-config libssl-dev protobuf-compiler libprotobuf-dev libcap-dev clang cmake nasm gperf
 libclang-dev bubblewrap cryptsetup-bin squashfs-tools gdisk e2fsprogs fdisk dosfstools
 kmod cpio patchelf sbsigntool zstd acl libarchive-tools python3-cryptography python3-pkg-resources
 qemu-system-x86 qemu-utils python3-virt-firmware ovmf mtools""".split()

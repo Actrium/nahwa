@@ -35,6 +35,7 @@ export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/rust/cargo --remap-path-pref
 export CFLAGS="-ffile-prefix-map=$HOME/.cargo=/rust/cargo -ffile-prefix-map=$work=/rust/inputs -ffile-prefix-map=$PWD=/rust/source"
 export CXXFLAGS="$CFLAGS"
 export CC=gcc CXX=g++
+export PROTOC=/usr/bin/protoc PROTOC_INCLUDE=/usr/include
 # Build log paths, third-party diagnostics and protocol constants stay private.
 trap 'echo "Host compilation failed. No release was published." >&2' ERR
 exec 3>&2
@@ -57,7 +58,19 @@ build_role() {
     local role=$1 binary=$2 dest=$3
     shift 3
     echo "Building $role" >&3
-    cargo build --frozen --release --message-format=json-render-diagnostics "$@" >"$work/records/$role.jsonl"
+    if ! cargo build --frozen --release --message-format=json-render-diagnostics "$@" >"$work/records/$role.jsonl"; then
+        # Emit only fixed categories from the private build log.
+        local cause=compiler
+        if grep -qi 'No space left on device' "$work/compile.log"; then cause=storage
+        elif grep -qiE 'signal: 9|SIGKILL' "$work/compile.log"; then cause=killed
+        elif grep -qiE 'protoc failed|google/protobuf/.*not found' "$work/compile.log"; then cause=protobuf
+        elif grep -qiE 'Permission denied|Read-only file system' "$work/compile.log"; then cause=permissions
+        elif grep -qi 'failed to run custom build command' "$work/compile.log"; then cause=build-script
+        elif grep -qi 'linking with' "$work/compile.log"; then cause=linker
+        fi
+        echo "Host compilation failed for $role ($cause)." >&3
+        return 1
+    fi
     install -m0755 "$CARGO_TARGET_DIR/release/$binary" "$work/components/$dest"
 }
 build_role supervisor actr-oci-supervisor actr-oci-supervisor --manifest-path "/inputs/sdk/Cargo.toml" -p actr-hyper --features oci-engine --bin actr-oci-supervisor
