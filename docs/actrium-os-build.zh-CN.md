@@ -4,6 +4,8 @@ Actrium OS 0.1.0-alpha.9 面向 Linux x86-64，使用 Ubuntu 24.04 LTS 和 mkosi
 
 ## 构建输入和签名
 
+GitHub Actions 的 `actrium-os-release` 环境只需配置一个 Secret，即 `OS_RELEASE_KEY_B64`。从未加密的 Ed25519 PKCS#8 私钥 PEM 文件中复制 `-----BEGIN PRIVATE KEY-----` 与 `-----END PRIVATE KEY-----` 之间的 Base64 正文，可保留换行。不要包含首尾标记，也不要再次编码。若之前保存的是整个 PEM 文件的 Base64，请在打新标签前用同一把密钥的正文替换，原有验签公钥保持不变。[英文配置说明](github-release.md#signing-keys)
+
 独立审核发行版软件包、离线种子、构建工具、内核和驱动、组件摘要、验证公钥与固件度量基准。将私密签名材料和预期摘要交给操作员，以外置配置传入。构建阶段使用锁定的输入，组装受保护的 OS 根卷和 Runtime 卷，构建无签名 UKI，将 PE 度量摘要写入签名发布清单。验收时从交付的 QCOW2 独立读回内容。[操作员构建说明](../images/actrium-os/dev/PRERELEASE.md#build-plan)
 
 [九项组件摘要](../images/actrium-os/dev/README.md#prepared-components)覆盖 `actr`、`actr-agent`、`actr-launcher`、`nahwa-provision`、`actr-oci-supervisor`、`syd-oci`、`nahwa-collector`、`jit-guard` 和 `libseccomp.so.2`。使用匹配的 Ubuntu GCC 工具链，检查 ELF 架构、glibc 符号版本和目标系统内的动态库解析。发行版软件包、驱动和其他输入由相应清单单独校验。镜像不包含运维 SSH 公钥、注册邀请、账户密钥或测试数据。

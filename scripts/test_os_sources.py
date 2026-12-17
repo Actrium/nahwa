@@ -91,23 +91,47 @@ class SourceTests(unittest.TestCase):
     def test_one_signing_secret_produces_stable_anchor(self):
         from cryptography.hazmat.primitives import serialization as enc
         from cryptography.hazmat.primitives.asymmetric import ed25519
-        keys = {"RELEASE_KEY": ed25519.Ed25519PrivateKey.generate()}
-        values = {name: base64.b64encode(key.private_bytes(
-            enc.Encoding.PEM, enc.PrivateFormat.PKCS8, enc.NoEncryption())).decode()
-                  for name, key in keys.items()}
-        for i in ("a", "b"):
+        key = ed25519.Ed25519PrivateKey.generate()
+        pem = key.private_bytes(enc.Encoding.PEM, enc.PrivateFormat.PKCS8, enc.NoEncryption())
+        body = "".join(pem.decode("ascii").splitlines()[1:-1])
+        for i, value in (("a", body), ("b", body[:32] + "\r\n" + body[32:] + "\n")):
             private = self.root / ("keys-" + i)
             private.mkdir()
             anchors = self.root / i
-            with patch.dict(os.environ, values):
-                release["prepare_keys"](private, anchors)
-                self.assertNotIn("RELEASE_KEY", os.environ)
+            with patch.dict(os.environ, {"OS_RELEASE_KEY_B64": value}):
+                signing_key = release["load_release_key"]()
+                self.assertNotIn("OS_RELEASE_KEY_B64", os.environ)
+                release["prepare_keys"](private, anchors, signing_key)
             self.assertEqual(sorted(p.name for p in anchors.iterdir()), ["release.pub"])
             self.assertEqual(enc.load_pem_public_key((anchors / "release.pub").read_bytes()),
-                             keys["RELEASE_KEY"].public_key())
+                             key.public_key())
             self.assertEqual({p.name for p in private.iterdir()}, {"dev.pem", "exclude"})
             self.assertEqual((private / "dev.pem").stat().st_mode & 0o777, 0o600)
+            self.assertTrue((private / "dev.pem").read_bytes() == pem)
+            self.assertTrue(body in (private / "exclude").read_text().splitlines())
         self.assertEqual((self.root / "a/release.pub").read_bytes(), (self.root / "b/release.pub").read_bytes())
+
+    def test_signing_secret_rejects_invalid_inputs_before_running_commands(self):
+        from cryptography.hazmat.primitives import serialization as enc
+        from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+        key = ed25519.Ed25519PrivateKey.generate()
+        pem = key.private_bytes(enc.Encoding.PEM, enc.PrivateFormat.PKCS8, enc.NoEncryption())
+        body = "".join(pem.decode("ascii").splitlines()[1:-1])
+        wrong = x25519.X25519PrivateKey.generate().private_bytes(
+            enc.Encoding.DER, enc.PrivateFormat.PKCS8, enc.NoEncryption())
+        encrypted = key.private_bytes(enc.Encoding.DER, enc.PrivateFormat.PKCS8,
+                                      enc.BestAvailableEncryption(os.urandom(16)))
+        for value in (None, "", " ", "!" + body, body[:-4], pem.decode("ascii"),
+                      base64.b64encode(pem).decode(), base64.b64encode(wrong).decode(),
+                      base64.b64encode(encrypted).decode(), body + body):
+            with patch.dict(os.environ, {} if value is None else {"OS_RELEASE_KEY_B64": value}, clear=True), \
+                    patch("sys.argv", ["os_release.py", "qualify"]), \
+                    patch("os.umask"), patch("subprocess.run") as run:
+                with self.assertRaises(release["ReleaseError"]) as caught:
+                    release["main"]()
+                self.assertNotIn("OS_RELEASE_KEY_B64", os.environ)
+                self.assertTrue(body not in str(caught.exception))
+                run.assert_not_called()
 
 
 if __name__ == "__main__":

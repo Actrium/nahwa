@@ -16,21 +16,34 @@ keys. Allow the repository workflow to use `contents: write` for its release job
 
 ## Signing keys
 
-The workflow requires one **environment secret**. Use dedicated,
-an unencrypted PEM key encoded as single-line Base64. Generate it once on a
-trusted signing workstation. Retain the originals offline. Import the values
-from a private directory outside the checkout. Never print the secret values
-in logs.
+Set **one environment secret**, `OS_RELEASE_KEY_B64`, in `actrium-os-release`.
+Use a dedicated Ed25519 signing key in unencrypted PKCS#8 PEM format. Paste
+only the Base64 text between `-----BEGIN PRIVATE KEY-----` and
+`-----END PRIVATE KEY-----`. Line breaks are accepted. Exclude both delimiters
+and do not encode the text again. The workflow decodes the value once to
+PKCS#8 DER. Treat the body as a private key and keep it out of logs.
 
-| Secret | Key type | Use |
-| --- | --- | --- |
-| `OS_RELEASE_KEY_B64` | Ed25519 private key | Runtime and release signatures, provisioning delegation |
+If the secret previously held a Base64 encoding of the entire PEM file,
+replace it with the body of the **same key** before pushing a new tag.
+This preserves the verification anchor. The old format is rejected.
+Alpha.9 uses this key for the release and Runtime manifests and for
+delegating provisioning authority. It requires no UKI signing secret.
+
+Work in a private directory outside the checkout on a trusted workstation.
+Only generate a key for a **new** signing identity. Keep an offline backup.
+
+```bash
+umask 077
+test ! -e release.pem && openssl genpkey -algorithm Ed25519 -out release.pem
+```
+
+For an existing key, start here. Use a single PKCS#8 PEM file with the
+delimiters on the first and last lines. This sends its body directly to GitHub.
 
 ```bash
 set -euo pipefail
-umask 077
-openssl genpkey -algorithm Ed25519 -out release.pem
-openssl base64 -A -in release.pem | gh secret set OS_RELEASE_KEY_B64 --repo Actrium/nahwa --env actrium-os-release
+sed '1d;$d' release.pem | tr -d '\r\n' |
+  gh secret set OS_RELEASE_KEY_B64 --repo Actrium/nahwa --env actrium-os-release
 ```
 
 Distribute the release public key independently. The EFI application is
@@ -88,7 +101,7 @@ read-only repository permissions and never signs or publishes.
 1. Set `os_version` to the intended tag without the leading v. Pin the embedded
    Runtime separately. Both Runtime package versions must match `runtime_bundle.version`.
 2. After the [publication checks](../CONTRIBUTING.md), push a new tag selecting
-   that commit. For example, once the versions above are `0.1.0-alpha.9`:
+   that commit. This example uses OS version `0.1.0-alpha.9` with its independently pinned Runtime.
 
 ```bash
 git tag -a v0.1.0-alpha.9 -m "Actrium OS 0.1.0-alpha.9"

@@ -68,20 +68,31 @@ def check():
     return tag, sha
 
 
-def secret(name):
-    data = base64.b64decode(os.environ.pop(name), validate=True)
-    require(data.strip() and len(data) <= 65536, "missing or oversized signing input")
-    return data
-
-
-def prepare_keys(keys, anchors):
-    """Derive the external Ed25519 verification anchor."""
+def load_release_key():
+    """Consume the PKCS#8 PEM body before starting any subprocess."""
+    from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives import serialization as enc
     from cryptography.hazmat.primitives.asymmetric import ed25519
 
+    value = os.environ.pop("OS_RELEASE_KEY_B64", "")
+    require(0 < len(value) <= 65536, "missing or oversized OS_RELEASE_KEY_B64")
+    body = value.strip().replace("\r", "").replace("\n", "")
+    try:
+        der = base64.b64decode(body, validate=True)
+        key = enc.load_der_private_key(der, password=None)
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        raise ReleaseError("OS_RELEASE_KEY_B64 requires the Base64 body of an unencrypted Ed25519 PKCS#8 key") from None
+    require(isinstance(key, ed25519.Ed25519PrivateKey), "expected an Ed25519 signing key")
+    require(der == key.private_bytes(enc.Encoding.DER, enc.PrivateFormat.PKCS8, enc.NoEncryption()),
+            "expected a single canonical PKCS#8 key")
+    return key
+
+
+def prepare_keys(keys, anchors, release):
+    """Derive the external Ed25519 verification anchor."""
+    from cryptography.hazmat.primitives import serialization as enc
+
     anchors.mkdir(mode=0o700)
-    release = enc.load_pem_private_key(secret("RELEASE_KEY"), password=None)
-    require(isinstance(release, ed25519.Ed25519PrivateKey), "wrong signing key type")
     public = release.public_key().public_bytes(enc.Encoding.PEM, enc.PublicFormat.SubjectPublicKeyInfo)
     (anchors / "release.pub").write_bytes(public)
     # Production enrollment and test credentials are never CI inputs.
@@ -95,7 +106,7 @@ def prepare_keys(keys, anchors):
     (keys / "exclude").write_bytes(b"\n".join(forbidden) + b"\n")
 
 
-def sign_and_build(work):
+def sign_and_build(work, release):
     data = work / "inputs"
     components = work / "components"
     require({p.name for p in components.iterdir()} == set(SOURCE), "unexpected build output")
@@ -114,7 +125,7 @@ def sign_and_build(work):
     with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="os-keys-") as tmp:
         keys = Path(tmp)
         anchors = data / "anchors"
-        prepare_keys(keys, anchors)
+        prepare_keys(keys, anchors, release)
         run = dict(work=work / "build", key=anchors / "release.pub",
                    qemu_tools=data / "emulator", qemu_user="nobody", exclude_markers=keys / "exclude")
         build = dict(seed=data / "seed", tools=components, modules=data / "modules",
@@ -265,12 +276,14 @@ def publish(work, tag, sha):
 
 def main():
     os.umask(0o077)
-    tag, sha = check()
     action = sys.argv[1]
+    if action == "qualify":
+        release = load_release_key()
+    tag, sha = check()
     if action in ("qualify", "publish"):
         work = Path(os.environ["OS_WORK"]).resolve(strict=True)
     if action == "qualify":
-        sign_and_build(work)
+        sign_and_build(work, release)
     elif action == "publish":
         publish(work, tag, sha)
     else:

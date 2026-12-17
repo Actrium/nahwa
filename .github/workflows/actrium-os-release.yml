@@ -80,9 +80,9 @@ jobs:
         run: /usr/bin/python3 -IB scripts/os_sources.py
       - name: Compile pinned host roles from source
         run: bash scripts/os_compile.sh
-      - name: Sign, read back, boot and export
+      - name: Sign manifests, read back, boot and export
         env:
-          RELEASE_KEY: ${{ secrets.OS_RELEASE_KEY_B64 }}
+          OS_RELEASE_KEY_B64: ${{ secrets.OS_RELEASE_KEY_B64 }}
         run: /usr/bin/python3 -IB scripts/os_release.py qualify
       - name: Publish only verified release assets
         env:
