@@ -3831,6 +3831,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "hex",
  "libc",
+ "ring",
  "rustix 1.1.6",
  "serde",
  "serde_json",

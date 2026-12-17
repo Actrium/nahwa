@@ -17,6 +17,7 @@ mount -t tmpfs -o mode=0755,nosuid,nodev,size=256M tmpfs /run
 
 phase=parameters
 . /parameters
+[ "$(cat /proc/cmdline)" = "$expected_cmdline" ] || fail
 : "${root_hash:?}" "${root_size:?}" "${root_salt:?}"
 : "${runtime_hash:?}" "${runtime_size:?}" "${runtime_salt:?}" "${manifest_sha:?}"
 # Check unique, canonical parameters against the values inside the UKI.

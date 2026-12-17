@@ -1,13 +1,36 @@
 [Unit]
-Description=Probe the assigned H20 on a TDX guest
-Requires=actrium-check.service
-After=actrium-check.service
+Description=Preserve the confidential GPU driver session across client lifetimes
+Requires=actrium-check.service actrium-gpu-nodes.service
+After=actrium-check.service actrium-gpu-nodes.service
+Before=actrium-provision.service actr-confidential-broker.service
 ConditionPathExists=/dev/tdx_guest
 
 [Service]
-Type=oneshot
-ExecStart=/usr/local/libexec/actrium-h20
-RemainAfterExit=yes
+Type=forking
+PIDFile=/run/nvidia-persistenced/nvidia-persistenced.pid
+RuntimeDirectory=nvidia-persistenced
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/nvidia-persistenced --persistence-mode --uvm-persistence-mode
+ExecStartPost=/usr/local/libexec/actrium-h20 verify
+ExecStopPost=/usr/local/libexec/actrium-nodes
+Restart=no
+TimeoutStartSec=180
+TimeoutStopSec=20
+KillMode=control-group
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+DevicePolicy=closed
+DeviceAllow=/dev/nvidia0 rw
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia-uvm rw
+InaccessiblePaths=-/data
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 StandardOutput=journal+console
 StandardError=journal+console
 

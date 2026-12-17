@@ -1,0 +1,61 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+cd /
+umask 077
+stage=arguments
+work=
+finish() {
+    local rc=$?
+    if ((rc)); then
+        echo "ACTRIUM_H20 result=failed stage=$stage rc=$rc admission=none" >&2
+    fi
+    if [[ -n $work ]]; then
+        rm -f "$work/out" "$work/err"
+        rmdir "$work"
+    fi
+}
+trap finish EXIT
+
+# Only fixed diagnostics reach the journal. Do not log raw reports or compute PIDs.
+query() {
+    (ulimit -f 64; exec timeout -k 2 15 /usr/bin/nvidia-smi "$@") > "$work/out" 2> "$work/err"
+    [[ ! -s $work/err && $(stat -c %s "$work/out") -le 65536 ]]
+}
+daemon() {
+    local dir=/run/nvidia-persistenced pid fd
+    [[ ! -L $dir && $(stat -c '%u:%g:%a' "$dir") == 0:0:700 ]]
+    [[ -f $dir/nvidia-persistenced.pid && ! -L $dir/nvidia-persistenced.pid ]]
+    pid=$(cat "$dir/nvidia-persistenced.pid")
+    [[ $pid =~ ^[1-9][0-9]*$ && $pid != 1 && $pid == "$(timeout 5 systemctl show -p MainPID --value actrium-h20.service)" ]]
+    [[ /proc/$pid/exe -ef /usr/bin/nvidia-persistenced ]]
+    for fd in /proc/"$pid"/fd/*; do
+        if [[ $fd -ef /dev/nvidia0 ]]; then return 0; fi
+    done
+    return 1
+}
+inspect() {
+    stage=inventory
+    query --query-gpu=name,driver_version,persistence_mode --format=csv,noheader,nounits
+    awk 'NR != 1 || $0 != "NVIDIA H20, 580.178.04, Enabled" { bad = 1 } END { exit (bad || NR != 1) }' "$work/out"
+    stage=cc-nvml
+    timeout -k 2 25 /usr/lib/actrium/cc-check
+    stage=compute-idle
+    query --query-compute-apps=pid --format=csv,noheader,nounits
+    # No exceptions for the daemon or diagnostic processes.
+    awk 'NR != 1 || length($0) != 0 { bad = 1 } END { exit (bad || NR > 1) }' "$work/out"
+}
+# Main
+[[ $# == 1 && $1 == idle && $EUID == 0 ]]
+stage=nodes
+[[ -c /dev/tdx_guest && ! -L /dev/tdx_guest ]]
+/usr/local/libexec/actrium-nodes
+stage=daemon
+daemon
+work=$(mktemp -d /tmp/actrium-gpu.XXXXXXXX)
+inspect
+stage=daemon-recheck
+daemon
+stage=node-recheck
+/usr/local/libexec/actrium-nodes
+echo 'ACTRIUM_H20 persistence=enabled compute=idle cc=ready admission=none'

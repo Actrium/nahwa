@@ -26,13 +26,13 @@ Retain the approved profile, component versions, artifact and model commitments,
 
 ### Phase 2 Actrium OS migration
 
-Actrium OS `0.1.0-alpha.2` uses Ubuntu 24.04 and mkosi 26 for offline assembly. A signed UKI binds separate verity roots for the OS and its embedded, independently signed Runtime. Both ship as one [complete release](runtime-update.md). Qualify NVMe and VirtIO Secure Boot and negative boot cases against the exact candidate. Native CVM support requires separate qualification.
+Actrium OS `0.1.0-alpha.9` uses Ubuntu 24.04 and mkosi 26 for offline assembly. An unsigned UKI embeds separate verity roots for the OS and its embedded, independently signed Runtime. Both ship as one [complete release](runtime-update.md). Qualify NVMe and VirtIO UEFI boot and negative boot cases against the exact candidate. Native CVM support requires separate qualification.
 
 | Gate | Scope and evidence |
 | --- | --- |
 | G0 · Inputs | Verify the pinned Ubuntu Noble packages, mkosi tools, build configuration, independently approved signing anchors and complete component inventory. |
 | G1 · Assembly | Rebuild the root offline and verify users, units, libraries, policy, signed Runtime and release boundary. Inspect files and read back the signed disk independently. |
-| G2 · QEMU | Require the 12 baseline boot checks. A new build adds 12 offline provisioning boots across 11 scenarios. Verify preparation, same-volume restart, unavailable storage, invalid authorizations and unchanged protected volumes. QEMU makes no registration or hardware claim. |
+| G2 · QEMU | Require the 11 baseline boot checks. A new build adds 12 offline provisioning boots across 11 scenarios. Verify preparation, same-volume restart, unavailable storage, invalid authorizations and unchanged protected volumes. QEMU makes no registration or hardware claim. |
 | G3 · Native CVM | Boot the exact image on a fresh canary. Verify trusted boot, quote references, signed provisioning, fresh enrollment and rejection of prior keys and references. Check registration without storage separately from workload-capable enrollment. |
 | G4 · Native accelerator | Qualify direct device grants, attributed inference, real evidence, encrypted RPC and cleanup on that natively booted image. |
 | G5 · Release | Repeat approved clean builds, pin signed artifacts and references, check whole-image recovery and rollback without reviving stale authority. Complete privacy and redistribution reviews before distributing binaries. |
@@ -41,7 +41,7 @@ An extracted-userspace check uses the running host kernel and driver. Its result
 
 ## Actrium OS release record
 
-Use the image's independent public anchors and expected release digest. Verify `actrium-os-0.1.0-alpha.2-x86_64.qcow2`, signed release and Runtime manifests, UKI, both integrity roots, staged components and effective boot components through disk readback. Keep both phases' acceptance records, generated inputs, logs and hardware observations in the operator-controlled environment. Only reviewed source and synthetic test logic may be public. Binary artifacts remain restricted to private development until independently approved. Require a new instance when changing measured Runtime or release inputs. [Operator build and verification instructions](../images/actrium-os/dev/PRERELEASE.md)
+Use the image's independent public anchors and expected release digest. Verify `actrium-os-0.1.0-alpha.9-x86_64.qcow2`, signed release and Runtime manifests, UKI, both integrity roots, staged components and effective boot components through disk readback. Keep both phases' acceptance records, generated inputs, logs and hardware observations in the operator-controlled environment. Only reviewed source and synthetic test logic may be public. Binary artifacts remain restricted to private development until independently approved. Require a new instance when changing measured Runtime or release inputs. [Operator build and verification instructions](../images/actrium-os/dev/PRERELEASE.md)
 
 ## Hardware record
 

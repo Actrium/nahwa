@@ -1,16 +1,16 @@
 # Actrium OS 构建方案
 
-Actrium OS 0.1.0-alpha.2 面向 Linux x86-64，使用 Ubuntu 24.04 LTS 和 mkosi 26 离线组装。预发布镜像文件名为 `actrium-os-0.1.0-alpha.2-x86_64.qcow2`。镜像验证范围覆盖磁盘、启动链和隔离 QEMU，原生 CVM 及硬件支持需要单独验收。[英文构建规范](../images/actrium-os/BUILD.md)
+Actrium OS 0.1.0-alpha.9 面向 Linux x86-64，使用 Ubuntu 24.04 LTS 和 mkosi 26 离线组装。预发布镜像文件名为 `actrium-os-0.1.0-alpha.9-x86_64.qcow2`。镜像验证范围覆盖磁盘、启动链和隔离 QEMU，原生 CVM 及硬件支持需要单独验收。[英文构建规范](../images/actrium-os/BUILD.md)
 
 ## 构建输入和签名
 
-独立审核发行版软件包、离线种子、构建工具、内核和驱动、组件摘要、验证公钥与固件证书。将私密签名材料和预期摘要交给操作员，以外置配置传入。构建阶段使用锁定的输入，组装受保护的 OS 根卷和 Runtime 卷，为 UKI 及发布清单签名。验收时从交付的 QCOW2 独立读回内容。[操作员构建说明](../images/actrium-os/dev/PRERELEASE.md#build-plan)
+独立审核发行版软件包、离线种子、构建工具、内核和驱动、组件摘要、验证公钥与固件度量基准。将私密签名材料和预期摘要交给操作员，以外置配置传入。构建阶段使用锁定的输入，组装受保护的 OS 根卷和 Runtime 卷，构建无签名 UKI，将 PE 度量摘要写入签名发布清单。验收时从交付的 QCOW2 独立读回内容。[操作员构建说明](../images/actrium-os/dev/PRERELEASE.md#build-plan)
 
 [九项组件摘要](../images/actrium-os/dev/README.md#prepared-components)覆盖 `actr`、`actr-agent`、`actr-launcher`、`nahwa-provision`、`actr-oci-supervisor`、`syd-oci`、`nahwa-collector`、`jit-guard` 和 `libseccomp.so.2`。使用匹配的 Ubuntu GCC 工具链，检查 ELF 架构、glibc 符号版本和目标系统内的动态库解析。发行版软件包、驱动和其他输入由相应清单单独校验。镜像不包含运维 SSH 公钥、注册邀请、账户密钥或测试数据。
 
 ## 内置 Runtime 与权限隔离
 
-Actrium OS 及其内置 Runtime 均为 `0.1.0-alpha.2`。Runtime 保留单独的签名清单、只读分区和 dm-verity 完整性树。升级受度量的系统组件时必须[重新构建并验收完整 OS 镜像](runtime-update.md)，不在运行中的主机上替换二进制。
+Actrium OS Alpha.9 内置的 Runtime 为 `0.1.0-alpha.2`。Runtime 保留单独的签名清单、只读分区和 dm-verity 完整性树。升级受度量的系统组件时必须[重新构建并验收完整 OS 镜像](runtime-update.md)，不在运行中的主机上替换二进制。
 
 `nahwa-runtime` 使用同一套公开 CLI 接口，按职责分别构建三个 `actr`。Agent 用 `actr asp-agent run` 处理注册和调度。Launcher 分别通过 `actr confidential broker` 和 `actr confidential workload` 启动两个独立的特权进程。内置 Runtime 只提供 `actr oci managed-relay` 中继。Collector 在隔离子进程中取证，Loran 在独立的验证服务中作出准入决定。
 
@@ -33,7 +33,7 @@ Actrium OS 及其内置 Runtime 均为 `0.1.0-alpha.2`。Runtime 保留单独的
 ./actrium-os verify --config "$VERIFY_CONFIG"
 ```
 
-本地候选产物包括 QCOW2、`verification.tar.gz` 和 `SHA256SUMS`。独立核对交付摘要、签名发布清单和 Runtime 清单、UKI、分区和两棵完整性树。构建与重验都执行 12 次 QEMU 基础启动检查。构建阶段另用临时合成材料执行 11 个首启场景，共 12 次启动，覆盖同卷重启、存储不可用和授权无效。重验不需要签名私钥。合成输入、输出和诊断资料留在受控环境中。二进制仅供私下开发使用，再分发前须完成许可审查并取得批准。[候选产物与重验](../images/actrium-os/dev/PRERELEASE.md#release-assets)
+本地候选产物包括 QCOW2、`verification.tar.gz` 和 `SHA256SUMS`。独立核对交付摘要、签名发布清单和 Runtime 清单、UKI、分区和两棵完整性树。构建与重验都执行 11 次 QEMU 基础启动检查。构建阶段另用临时合成材料执行 11 个首启场景，共 12 次启动，覆盖同卷重启、存储不可用和授权无效。重验不需要签名私钥。合成输入、输出和诊断资料留在受控环境中。二进制仅供私下开发使用，再分发前须完成许可审查并取得批准。[候选产物与重验](../images/actrium-os/dev/PRERELEASE.md#release-assets)
 
 ## 首启和资源池注册
 

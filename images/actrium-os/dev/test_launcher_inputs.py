@@ -41,7 +41,7 @@ class LauncherInputs(unittest.TestCase):
 
     def test_runtime_is_embedded_and_has_no_update_or_developer_profile(self):
         host = SPEC["runtime_bundle"]
-        self.assertEqual(host["version"], SPEC["os_version"])
+        self.assertEqual(host["version"], "0.1.0-alpha.2")
         self.assertEqual(host["delivery"], "embedded")
         self.assertEqual(host["upgrade"], "replace-image")
         self.assertEqual(host["features"], ["runtime"])

@@ -39,6 +39,46 @@ fn input(reader: impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(super) async fn verify_boot(
+    nonce: &str,
+    release: &str,
+    service: &str,
+    origin: &str,
+) -> Result<Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Report {
+        nonce: String,
+        quote: String,
+        ccel: String,
+    }
+    let report: Report = serde_json::from_slice(&input(io::stdin().lock())?)?;
+    ensure!(report.nonce == nonce, "different challenge");
+    let manifest = signed_json::parse(&read(Path::new(release), 65536)?)?;
+    let pin = |key: &str| {
+        hex_bytes::<48>(
+            manifest["boot_reference"][key]
+                .as_str()
+                .context("missing trusted boot pin")?,
+        )
+    };
+    nahwa_appraiser::verify_boot(
+        STANDARD.decode(report.quote)?,
+        STANDARD.decode(report.ccel)?,
+        hex_bytes(nonce)?,
+        [
+            pin("pe_sha384")?,
+            pin("kernel_pe_sha384")?,
+            pin("load_options_sha384")?,
+            pin("initrd_sha384")?,
+        ],
+        Some(hex_bytes(service)?),
+        origin,
+    )
+    .await
+}
+
 fn bound(
     bytes: &[u8],
     context: &str,

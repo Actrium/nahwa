@@ -7,7 +7,7 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 ## 实施顺序
 
 1. 在获准的 Linux CVM 上验收签名 OCI、远程证明和加密服务。验证 ASP 分配、启动器隔离、真实 Actor 持钥证明、独立 Viewer、模型读取、推理、续期、撤销和清理。[第一阶段](qualification.md#phase-1-end-to-end-remote-attestation)
-2. 使用 Ubuntu 24.04 和 mkosi 26 构建 Actrium OS 0.1.0-alpha.2。读回签名镜像并完成隔离启动验证，再在独立原生 CVM 上重新注册、批准新的度量基线和复跑验收。[第二阶段](qualification.md#phase-2-actrium-os-migration) · [中文构建方案](actrium-os-build.zh-CN.md)
+2. 使用 Ubuntu 24.04 和 mkosi 26 构建 Actrium OS 0.1.0-alpha.9。读回签名镜像并完成隔离启动验证，再在独立原生 CVM 上重新注册、批准新的度量基线和复跑验收。[第二阶段](qualification.md#phase-2-actrium-os-migration) · [中文构建方案](actrium-os-build.zh-CN.md)
 
 能力验收可以在本地生成合成输入。测试数据、输出和验收记录保留在受控环境中。[验收方法](qualification.md)
 

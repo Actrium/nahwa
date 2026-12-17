@@ -1,7 +1,7 @@
 # Updating Actrium OS and its embedded Runtime
 
-Actrium OS `0.1.0-alpha.2` and the embedded Hyper Runtime
-`0.1.0-alpha.2` ship in one signed UEFI image. To change the Runtime,
+Actrium OS `0.1.0-alpha.9` and the embedded Hyper Runtime
+`0.1.0-alpha.2` ship in one signed release with an unsigned UEFI application. To change the Runtime,
 Agent, Launcher, Provisioner or another measured system component,
 build and qualify a complete OS image. Keep the running instance and
 its original disks intact during evaluation.
@@ -37,7 +37,7 @@ host software. See [Service delivery](../images/actrium-os/PROVISIONING.md#deplo
    material outside all release directories.
 2. Use the [OS builder](../images/actrium-os/dev/PRERELEASE.md). Verify
    the new QCOW2 against independent trust anchors and the expected
-   `release.json` digest. Check the GPT, signed UKI and Runtime manifest,
+   `release.json` digest. Check the GPT, UKI measurement and Runtime manifest,
    both verity mappings, the executable digests and final installed paths.
    The embedded manifest has `admission=none`.
 3. Require the [isolated boot checks](../images/actrium-os/dev/README.md#disposable-boots)

@@ -52,7 +52,6 @@ class OneCommandTests(unittest.TestCase):
 [run]
 work = "{self.root / 'work'}"
 key = "{anchor}"
-cert = "{anchor}"
 qemu_tools = "{emu}"
 qemu_user = "tester"
 [verify]
@@ -61,7 +60,7 @@ release_sha256 = "{'a' * 64}"
 """
         config.write_text(settings)
         cfg = cli["load"](config, "verify")
-        self.assertEqual(set(cli["inventory"](cfg)), {"qemu_tools", "key", "cert"})
+        self.assertEqual(set(cli["inventory"](cfg)), {"qemu_tools", "key"})
         self.assertFalse(cfg["run"]["work"].exists())
         for change in (settings.replace("a" * 64, "0" * 63),
                        settings.replace(str(self.root / "work"), str(release / "work")),
@@ -80,7 +79,7 @@ release_sha256 = "{'a' * 64}"
     def test_boot_failure_prevents_export(self):
         calls = []
         command = cli["qualify"]
-        config = {"run": {"work": self.root, "key": self.root, "cert": self.root},
+        config = {"run": {"work": self.root, "key": self.root},
                   "build": {"output": self.root / "out"}}
 
         def fail(*args, **kwargs):
@@ -121,7 +120,7 @@ release_sha256 = "{'a' * 64}"
 
     def test_no_publication_when_only_reverifying_a_download(self):
         run = cli["qualify"]
-        host = {"work": self.root, "key": self.root, "cert": self.root}
+        host = {"work": self.root, "key": self.root}
         history = []
         calls = {"readback": lambda *a, **kw: history.append(("readback", kw["qcow_only"])),
                  "boot": lambda *a: history.append(("boot", a[2])),
@@ -133,11 +132,11 @@ release_sha256 = "{'a' * 64}"
             ("boot", self.root / "readback" / cli["preview"].IMAGE),
         ])
 
-    def test_suite_has_secure_positives_and_independent_failures(self):
-        secure = cli["SECURE"]
-        self.assertTrue({"nvme", "virtio", "bad-uki", "bad-root", "bad-tree",
+    def test_suite_has_disk_positives_and_independent_failures(self):
+        secure = cli["DISK_CASES"]
+        self.assertTrue({"nvme", "virtio", "bad-root", "bad-tree",
                          "bad-runtime", "missing-runtime", "duplicate-root"} <= set(secure))
-        self.assertIn("bad-runtime-signature", cli["DIRECT"])
+        self.assertIn("bad-runtime-signature", cli["EMBEDDED"])
 
 
 if __name__ == "__main__":

@@ -156,7 +156,7 @@ class Endpoint:
 def command(case, work, ip):
     args = SimpleNamespace(
         release=Path("/inputs"), ovmf=Path("/tools/usr/share/OVMF"),
-        secure_vars=Path("/inputs/enrolled.fd"), data_dir=Path("/tools/usr/share/qemu"),
+        secure_vars=None, data_dir=Path("/tools/usr/share/qemu"),
         case="nvme", prerelease=True, qcow2=True, cpus=2,
     )
     base = probe.boot.prepare(args, work)
@@ -260,7 +260,7 @@ def main():
         raise SystemExit(f"Metadata probe failed ({exc})") from None
     except Exception:
         raise SystemExit("Metadata probe failed") from None
-    print(f"PASS metadata {args.case} secure_boot=True")
+    print(f"PASS metadata {args.case} secure_boot=False")
 
 
 if __name__ == "__main__":

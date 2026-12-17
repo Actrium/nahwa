@@ -45,10 +45,12 @@ def version(tag, root=Path(".")):
     require(re.fullmatch(VERSION, tag), "invalid tag")
     target = tag[1:]
     spec = tomllib.loads((root / OS / "runtime.toml").read_text())
-    versions = [spec["os_version"], spec["runtime_bundle"]["version"]]
+    require(spec["os_version"] == target, "wrong OS tag")
+    runtime = spec["runtime_bundle"]["version"]
+    versions = []
     for folder in ("bins/actr", "crates/nahwa-provision"):
         versions.append(tomllib.loads((root / folder / "Cargo.toml").read_text())["package"]["version"])
-    require(all(value == target for value in versions), "tag and component versions differ")
+    require(all(value == runtime for value in versions), "tag and component versions differ")
     return target
 
 
@@ -73,42 +75,23 @@ def secret(name):
 
 
 def prepare_keys(keys, anchors):
-    """Derive stable, public trust anchors from dedicated signing keys."""
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization as enc
-    from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
-    from datetime import datetime, timezone
+    """Derive the external Ed25519 verification anchor."""
+    from cryptography.hazmat.primitives import serialization as enc
+    from cryptography.hazmat.primitives.asymmetric import ed25519
 
     anchors.mkdir(mode=0o700)
     release = enc.load_pem_private_key(secret("RELEASE_KEY"), password=None)
-    uki = enc.load_pem_private_key(secret("UKI_KEY"), password=None)
-    require(isinstance(release, ed25519.Ed25519PrivateKey)
-            and isinstance(uki, rsa.RSAPrivateKey) and uki.key_size >= 2048, "wrong signing key type")
+    require(isinstance(release, ed25519.Ed25519PrivateKey), "wrong signing key type")
     public = release.public_key().public_bytes(enc.Encoding.PEM, enc.PublicFormat.SubjectPublicKeyInfo)
     (anchors / "release.pub").write_bytes(public)
-    # Stable certificate parameters keep the firmware trust anchor unchanged
-    # between releases using the same key. A key rotation changes the serial.
-    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Actrium OS Secure Boot")])
-    der = uki.public_key().public_bytes(enc.Encoding.DER, enc.PublicFormat.SubjectPublicKeyInfo)
-    serial = int.from_bytes(hashlib.sha256(der).digest()[:19], "big")
-    certificate = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-                   .public_key(uki.public_key()).serial_number(serial)
-                   .not_valid_before(datetime(2026, 1, 1, tzinfo=timezone.utc))
-                   .not_valid_after(datetime(2046, 1, 1, tzinfo=timezone.utc))
-                   .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-                   .add_extension(x509.ExtendedKeyUsage([x509.ExtendedKeyUsageOID.CODE_SIGNING]), critical=False)
-                   .sign(uki, hashes.SHA256()).public_bytes(enc.Encoding.PEM))
-    (anchors / "uki.crt").write_bytes(certificate)
-    (keys / "uki.crt").write_bytes(certificate)
     # Production enrollment and test credentials are never CI inputs.
     forbidden = [b"/home/runner/", b"/github/workspace/", b"/workspace/source/",
                  b"/run/secrets/", b"/run/credentials/actrium-"]
-    for key, file in ((release, "dev.pem"), (uki, "uki.key")):
-        pem = key.private_bytes(enc.Encoding.PEM, enc.PrivateFormat.PKCS8, enc.NoEncryption())
-        path = keys / file
-        path.write_bytes(pem)
-        path.chmod(0o600)
-        forbidden.extend(line for line in pem.splitlines()[1:-1] if len(line) >= 40)
+    pem = release.private_bytes(enc.Encoding.PEM, enc.PrivateFormat.PKCS8, enc.NoEncryption())
+    path = keys / "dev.pem"
+    path.write_bytes(pem)
+    path.chmod(0o600)
+    forbidden.extend(line for line in pem.splitlines()[1:-1] if len(line) >= 40)
     (keys / "exclude").write_bytes(b"\n".join(forbidden) + b"\n")
 
 
@@ -132,7 +115,7 @@ def sign_and_build(work):
         keys = Path(tmp)
         anchors = data / "anchors"
         prepare_keys(keys, anchors)
-        run = dict(work=work / "build", key=anchors / "release.pub", cert=anchors / "uki.crt",
+        run = dict(work=work / "build", key=anchors / "release.pub",
                    qemu_tools=data / "emulator", qemu_user="nobody", exclude_markers=keys / "exclude")
         build = dict(seed=data / "seed", tools=components, modules=data / "modules",
                      actrium=data / "sdk", driver_root=data / "driver", pins=manifest,
@@ -187,7 +170,7 @@ def authenticate(work, tag, hashes):
     names = {"boot/BOOTX64.EFI", "boot/cmdline.txt", "boot/initramfs.cpio.gz",
              "boot/os-release", "boot/vmlinuz", "guest.packages", "inputs.json",
              "release.pub", "runtime/manifest.json", "runtime/manifest.sig",
-             "runtime/runtime.squashfs", "runtime/runtime.verity", "tools.packages", "uki.crt"}
+             "runtime/runtime.squashfs", "runtime/runtime.verity", "tools.packages"}
     expected = names | {"release.json", "release.sig", "SHA256SUMS"}
     actual = {}
     with tempfile.TemporaryDirectory(dir=work) as tmp, tarfile.open(assets / "verification.tar.gz", "r:gz") as tar:
@@ -197,8 +180,7 @@ def authenticate(work, tag, hashes):
             with tar.extractfile(entry) as f:
                 actual[entry.name] = hashlib.file_digest(f, "sha256").hexdigest()
         require(actual.keys() == expected, "incomplete verification package")
-        for name in ("release.pub", "uki.crt"):
-            require(actual[name] == digest(anchors / name), "wrong signing anchor")
+        require(actual["release.pub"] == digest(anchors / "release.pub"), "wrong signing anchor")
         for stem in ("release", "runtime/manifest"):
             for ext in (".json", ".sig"):
                 member = tar.getmember(stem + ext)
@@ -208,7 +190,9 @@ def authenticate(work, tag, hashes):
                     "-rawin", "-in", Path(tmp) / "doc.json", "-sigfile", Path(tmp) / "doc.sig")
         release = json.load(tar.extractfile("release.json"))
         runtime = json.load(tar.extractfile("runtime/manifest.json"))
-        require(release["os_version"] == release["runtime_version"] == runtime["version"] == tag[1:]
+        spec = tomllib.loads((OS / "runtime.toml").read_text())
+        require(release["os_version"] == tag[1:]
+                and release["runtime_version"] == runtime["version"] == spec["runtime_bundle"]["version"]
                 and release["qcow2"] == image and release["image"] == image[:-6] + ".raw"
                 and release["checksums"] == actual["SHA256SUMS"]
                 and release["rootfs"]["hash"] == runtime["rootfs"]

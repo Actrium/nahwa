@@ -52,7 +52,6 @@ FILES = {
     "runtime/manifest.sig",
     "runtime/runtime.squashfs",
     "runtime/runtime.verity",
-    "uki.crt",
 }
 LABELS = ("ACTRIUM-ESP", "actrium-runtime", "actrium-rt-hash", "actrium-rootfs")
 
@@ -135,7 +134,7 @@ def standalone_header(path, capacity):
 
 
 def verify_files(
-    out, key, cert, *, qcow_only=False, expected_release=None,
+    out, key, *, qcow_only=False, expected_release=None,
     prerelease=False, needles=(),
 ):
     image, qcow, public = IMAGE, QCOW, "dev.pub"
@@ -158,8 +157,7 @@ def verify_files(
     )
     require(all((out / name).is_file() for name in actual), "non-regular artifact")
     require(
-        digest(out / public) == digest(key)
-        and digest(out / "uki.crt") == digest(cert),
+        digest(out / public) == digest(key),
         "trust anchor mismatch",
     )
     release = out / "release.json"
@@ -307,14 +305,15 @@ def check_initrd(path, out, desc, *, needles=None):
     )
 
 
-def check_boot(out, work, cert, desc, *, needles=None):
+def check_boot(out, work, desc, *, needles=None):
     boot = out / "boot"
     efi = work / "BOOTX64.EFI"
     run("mcopy", "-i", work / LABELS[0], "::/EFI/BOOT/BOOTX64.EFI", efi)
     require(
         digest(efi) == digest(boot / "BOOTX64.EFI"), "different EFI fallback loader"
     )
-    run("sbverify", "--cert", cert, efi)
+    from build import boot_reference
+    require(boot_reference(boot) == desc["boot_reference"], "wrong boot reference")
     for section, file in (
         (".linux", "vmlinuz"),
         (".initrd", "initramfs.cpio.gz"),
@@ -362,13 +361,13 @@ def check_verity(data, hashes, info):
 
 
 def verify(
-    out, key, cert, work, *, qcow_only=False, expected_release=None,
+    out, key, work, *, qcow_only=False, expected_release=None,
     prerelease=False, needles=(),
 ):
     os.environ["LC_ALL"] = "C"
     require(not os.path.lexists(work), "use a fresh verification directory")
     desc, raw_digest = verify_files(
-        out, key, cert,
+        out, key,
         qcow_only=qcow_only,
         expected_release=expected_release,
         prerelease=prerelease,
@@ -379,7 +378,7 @@ def verify(
         staging = Path(tmp) / "verified"
         staging.mkdir(mode=0o700)
         _readback(
-            out, key, cert, staging, desc, raw_digest, qcow_only, prerelease, needles
+            out, key, staging, desc, raw_digest, qcow_only, prerelease, needles
         )
         require(not os.path.lexists(work), "verification destination appeared")
         staging.rename(work)
@@ -388,7 +387,7 @@ def verify(
     )
 
 
-def _readback(out, key, cert, work, desc, raw_digest, qcow_only, prerelease, needles):
+def _readback(out, key, work, desc, raw_digest, qcow_only, prerelease, needles):
     run("qemu-img", "check", "-q", "-f", "qcow2", out / desc["qcow2"])
     image = out / desc["image"]
     if qcow_only:
@@ -400,7 +399,7 @@ def _readback(out, key, cert, work, desc, raw_digest, qcow_only, prerelease, nee
         )
     run("qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2", image, out / desc["qcow2"])
     partitions(image, desc, work)
-    check_boot(out, work, cert, desc, needles=needles if prerelease else None)
+    check_boot(out, work, desc, needles=needles if prerelease else None)
     rt, tree, root = [work / label for label in LABELS[1:]]
     check_verity(root, root, desc["rootfs"])
     check_verity(rt, tree, desc["runtime"])
@@ -466,7 +465,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--exclude-markers", type=Path, help="external publication exclusions"
     )
-    for name in ("release", "key", "cert"):
+    for name in ("release", "key"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument(
         "--qcow2-only",
@@ -495,9 +494,9 @@ if __name__ == "__main__":
         needles=needles,
     )
     if args.files_only:
-        verify_files(args.release, args.key, args.cert, **options)
+        verify_files(args.release, args.key, **options)
         print(
             "Release signatures, inventory and delivered file hashes verified. No boot or disk readback performed."
         )
         raise SystemExit(0)
-    verify(args.release, args.key, args.cert, args.work, **options)
+    verify(args.release, args.key, args.work, **options)

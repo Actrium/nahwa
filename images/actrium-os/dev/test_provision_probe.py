@@ -27,7 +27,7 @@ class ProbeTests(unittest.TestCase):
 
     def test_verdict_requires_boot_evidence_and_explicit_network_off(self):
         evidence = [
-            "secureboot: Secure boot enabled", "ACTRIUM_VERITY_OK", "ACTRIUM_NO_TDX",
+            "ACTRIUM_VERITY_OK", "ACTRIUM_NO_TDX",
             "ACTRIUM_OS_READY prerelease admission=none", "multi-user.target",
         ]
         for expected in ("prepared", "resumed", "denied", "prepared-storage-offline"):
@@ -54,7 +54,7 @@ class ProbeTests(unittest.TestCase):
             cmd = probe.command(self.root, self.root / "config.raw", self.root / "data.raw")
         args = prepare.call_args.args[0]
         self.assertTrue(args.qcow2 and args.prerelease)
-        self.assertEqual(args.secure_vars, Path("/inputs/enrolled.fd"))
+        self.assertIsNone(args.secure_vars)
         self.assertEqual(cmd[-2:], ["-nic", "none"])
         drives = [cmd[i + 1] for i, word in enumerate(cmd) if word == "-drive"]
         self.assertEqual(len(drives), 2)

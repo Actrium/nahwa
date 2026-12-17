@@ -85,6 +85,9 @@ fn response(raw: &[u8], limit: usize) -> Result<Option<Vec<u8>>> {
         status.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) && matches!(code, "200" | "404"),
         "metadata request refused"
     );
+    if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) {
+        eprintln!("ACTRIUM_USER_DATA http_status={code}");
+    }
     let mut length = None;
     let mut close = false;
     for line in lines {
@@ -122,7 +125,7 @@ fn response(raw: &[u8], limit: usize) -> Result<Option<Vec<u8>>> {
         length.map_or(close, |n| n == body.len()),
         "incomplete metadata response"
     );
-    if code == "404" {
+    if code == "404" || (code == "200" && body.is_empty() && length == Some(0)) {
         return Ok(None);
     }
     ensure!(!body.is_empty(), "empty metadata response");
@@ -145,6 +148,7 @@ fn session(
     let put = format!(
         "PUT /latest/api/token HTTP/1.1\r\nHost: {ip}\r\n{ttl_header}: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
+    eprintln!("ACTRIUM_USER_DATA stage=token");
     let token = exchange(addr, until, put.as_bytes(), TOKEN_LIMIT)?
         .context("metadata token unavailable")?;
     ensure!(
@@ -155,11 +159,12 @@ fn session(
         format!("GET /latest/user-data HTTP/1.1\r\nHost: {ip}\r\n{token_header}: ").into_bytes();
     get.extend_from_slice(&token);
     get.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    eprintln!("ACTRIUM_USER_DATA stage=fetch");
     exchange(addr, until, &get, DATA_LIMIT)
 }
 
 /// The measured OS supplies the IPv4 address and both custom header names.
-/// Only a token-authenticated user-data 404 means no enrollment was provided.
+/// Treat authenticated absence and an explicitly zero-length response as no enrollment.
 pub(super) fn fetch(ip: Ipv4Addr, ttl_header: &str, token_header: &str) -> Result<Option<Vec<u8>>> {
     ensure!(
         !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast(),
@@ -252,6 +257,8 @@ mod tests {
             run(vec![token.clone(), reply(&payload)]).unwrap(),
             Some(payload)
         );
+        assert!(run(vec![token.clone(), reply(b"")]).unwrap().is_none());
+        assert!(run(vec![token.clone(), reply(b" ")]).unwrap().is_some());
         let missing = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
         assert!(run(vec![token, missing.clone()]).unwrap().is_none());
         assert!(run(vec![missing]).is_err());
@@ -273,7 +280,7 @@ mod tests {
             b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n".to_vec(),
             b"HTTP/1.1 401 Denied\r\nConnection: close\r\n\r\n".to_vec(),
             reply(&vec![0; DATA_LIMIT + 1]),
-            reply(b""),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec(),
         ] {
             assert!(run(vec![reply(b"a+/="), bad]).is_err());
         }

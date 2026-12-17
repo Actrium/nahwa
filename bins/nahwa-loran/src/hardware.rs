@@ -19,6 +19,7 @@ use tokio::time::Instant;
 
 pub(super) struct Hardware {
     verifier: Appraiser,
+    boot: nahwa_evidence::ccel::BootPins,
     reference: [u8; 32],
     profile_digest: [u8; 32],
 }
@@ -30,14 +31,20 @@ impl fmt::Debug for Hardware {
 }
 
 impl Hardware {
-    pub(super) fn new(config: Config, reference: [u8; 32]) -> anyhow::Result<Self> {
+    pub(super) fn new(
+        config: Config,
+        reference: [u8; 32],
+        boot: nahwa_evidence::ccel::BootPins,
+    ) -> anyhow::Result<Self> {
         ensure!(
             config.service_td.is_some(),
             "missing approved service TD pin"
         );
+        nahwa_evidence::ccel::validate_pins(&boot)?;
         let profile_digest = cloud_h20(reference).digest().map_err(anyhow::Error::msg)?;
         Ok(Self {
             verifier: Appraiser::new(config)?,
+            boot,
             reference,
             profile_digest,
         })
@@ -67,6 +74,8 @@ impl Hardware {
         if decoded.report_data != request.report_data {
             return Err(ProviderError::Mismatch);
         }
+        nahwa_evidence::ccel::require_boot(decoded.envelope.boot_log(), self.boot)
+            .map_err(|_| ProviderError::Mismatch)?;
         Ok(decoded)
     }
 }
@@ -288,7 +297,7 @@ mod tests {
             work_dir: "/missing/home".into(),
             service_td: None,
         };
-        let err = Hardware::new(config, [6; 32]).unwrap_err();
+        let err = Hardware::new(config, [6; 32], [[7; 48]; 4]).unwrap_err();
         assert_eq!(err.to_string(), "missing approved service TD pin");
     }
 

@@ -50,7 +50,7 @@ class MetadataTests(unittest.TestCase):
             with patch.object(mock.probe.boot, "prepare", return_value=["qemu", "-nic", "none"]) as boot:
                 cmd = mock.command(case, Path("/state/run"), ip)
             args = boot.call_args.args[0]
-            self.assertTrue(args.prerelease and args.qcow2 and args.secure_vars)
+            self.assertTrue(args.prerelease and args.qcow2 and args.secure_vars is None)
             self.assertEqual(cmd.count("-netdev"), 1)
             self.assertEqual(cmd.count("virtio-net-pci,netdev=metadata,romfile="), 1)
             opts = cmd[cmd.index("-netdev") + 1]

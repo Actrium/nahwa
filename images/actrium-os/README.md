@@ -1,7 +1,7 @@
 # Actrium OS
 
-Actrium OS **0.1.0-alpha.2** is an x86-64 Ubuntu 24.04 LTS guest for a confidential VM. Its
-**unenrolled prerelease** boots through a signed Unified Kernel Image
+Actrium OS **0.1.0-alpha.9** is an x86-64 Ubuntu 24.04 LTS guest for a confidential VM. Its
+**unenrolled prerelease** boots through an unsigned Unified Kernel Image
 (UKI) and verifies separate OS and Actrium Runtime filesystems. It has no
 administrative login, service assignment, model, device lease or preloaded
 enrollment. It carries the **0.1.0-alpha.2** Hyper Runtime on a separate
@@ -38,12 +38,28 @@ covers the wider rollout plan.
 
 | Layer | Artifact and boundary |
 | --- | --- |
-| Boot | The EFI fallback loader carries the kernel, initramfs, OS identity and authenticated parameters for two dm-verity mappings. Trust the signing certificate independently in firmware. |
+| Boot | The EFI fallback loader carries the kernel, initramfs, OS identity and authenticated parameters for two dm-verity mappings. Pin the PE measurement from the authenticated release in the [TDX boot reference](../../docs/measured-boot.md). |
 | OS | Ubuntu userspace, systemd, udev, base libraries, target kernel modules, matching accelerator driver libraries, device inventory tools and boot checks. |
 | Trusted launch | A root-only provisioner, unprivileged Agent, privileged broker and workload supervisor, isolated Collector and sandbox tools. Only verified external media can initialize the service volume and request registration. |
 | Actrium Runtime | An embedded read-only filesystem containing only the slim `bin/actr` with its managed Hyper relay. A separate signature binds the Runtime to this OS root. |
 | Workload | Delivered separately as a signed `.actr` with its own service executable, application runtime, model index and model resources. Application Python, inference dependencies, JIT tools and weights stay outside the OS. |
 | Remote trust | Loran Verifier loads the hardware appraisal library and makes the admission decision. The Realm Signer and its private keys stay outside the guest. |
+
+## Release boundary
+
+The repository builds an unenrolled image. No login key, administrator access,
+preconfigured ASP endpoint or local package override is included. Provision
+through [signed configuration](PROVISIONING.md). A separate development
+environment with operator access has different measurements and must never
+inherit a release approval. Rebuild the exact reviewed revision with the
+external inputs in the [operator guide](dev/PRERELEASE.md).
+
+The TDX guest starts the pinned persistence daemon only after checking the
+driver and restricting device nodes. A read-only NVML probe checks the CPU
+and GPU capabilities, production CC mode, readiness, disabled developer tools
+and single-GPU mode. It retries initial readiness for a bounded period.
+The service rechecks device ownership after initialization. Local readiness
+does not issue a lease or replace Loran verification.
 
 ## Construct a complete runtime library set
 
@@ -103,7 +119,7 @@ signature checks. The Front and Service use separate identities. See [Loran veri
 ## Image acceptance
 
 * **QEMU** covers boot mechanics, signatures, disk layout, both integrity
-  mappings and damaged inputs in 12 baseline cases. A new build adds 12
+  mappings and damaged inputs in 11 baseline cases. A new build adds 12
   offline provisioning boots, including two on the same synthetic volume
   and six without usable storage. Public-key verification repeats the
   baseline only. QEMU never registers a pool or serves a workload.

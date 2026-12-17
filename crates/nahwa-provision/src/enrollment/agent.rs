@@ -19,6 +19,26 @@ struct Issued {
     certificate: String,
 }
 
+// OpenSSL 3.0 cannot load the PKCS#8 v2 keys emitted by the pinned Agent.
+// Derive the same public key for either version, including the v2 consistency check.
+fn agent_public_key(pem: &[u8]) -> Result<Vec<u8>> {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let mut lines = std::str::from_utf8(pem)?.lines();
+    ensure!(
+        lines.next() == Some("-----BEGIN PRIVATE KEY-----")
+            && lines.next_back() == Some("-----END PRIVATE KEY-----"),
+        "invalid Agent PEM"
+    );
+    let der = STANDARD.decode(lines.collect::<String>())?;
+    let key = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der)
+        .map_err(|_| anyhow::anyhow!("invalid Ed25519 Agent key"))?;
+    let mut spki = vec![
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    spki.extend_from_slice(key.public_key().as_ref());
+    Ok(spki)
+}
+
 pub(super) fn credentials(
     root: &Path,
     owner: (u32, u32),
@@ -35,11 +55,7 @@ pub(super) fn credentials(
         );
         if exists(&key)? {
             // A crash may have persisted the key before the first response.
-            checked(
-                SSL,
-                &["pkey", "-noout", "-check", "-passin", "pass:"],
-                &read(&key, owner, 0o600, 8192)?,
-            )?;
+            agent_public_key(&read(&key, owner, 0o600, 8192)?)?;
         }
         return Ok(None);
     }
@@ -81,11 +97,8 @@ pub(super) fn credentials(
         cert,
     )?;
     let public = checked(SSL, &["x509", "-pubkey", "-noout"], cert)?;
-    let actual = checked(
-        SSL,
-        &["pkey", "-pubout", "-passin", "pass:"],
-        &read(&key, owner, 0o600, 8192)?,
-    )?;
+    let public = checked(SSL, &["pkey", "-pubin", "-outform", "DER"], &public)?;
+    let actual = agent_public_key(&read(&key, owner, 0o600, 8192)?)?;
     ensure!(
         subject == format!("subject=CN={}\n", issued.pool_id).as_bytes() && public == actual,
         "mismatched Agent credentials"
@@ -384,5 +397,25 @@ fn certificate_must_match_the_trusted_issuer_pool_and_agent_key() -> Result<()> 
         &checked(SSL, &["genpkey", "-algorithm", "ED25519"], &[])?,
     )?;
     assert!(credentials(&root, owner, true).is_err());
+    Ok(())
+}
+
+#[test]
+fn agent_key_v2_rejects_substituted_public_half() -> Result<()> {
+    use ring::{rand::SystemRandom, signature::Ed25519KeyPair};
+    let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let encode = |der: &[u8]| {
+        format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            STANDARD.encode(der)
+        )
+    };
+    let mut bytes = key.as_ref().to_vec();
+    assert_eq!(
+        agent_public_key(encode(&bytes).as_bytes())?[12..],
+        bytes[bytes.len() - 32..]
+    );
+    *bytes.last_mut().unwrap() ^= 1;
+    assert!(agent_public_key(encode(&bytes).as_bytes()).is_err());
     Ok(())
 }

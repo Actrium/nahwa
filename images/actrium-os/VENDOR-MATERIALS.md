@@ -60,9 +60,8 @@ Python 3.11+, `zstd`, `dpkg-deb`, `strip`, OpenSSL and procfs available.
 Use canonical, access-controlled paths and a fresh destination whose parent
 is owned by the current user. Keep inputs immutable throughout the check.
 Set `MODULES` to the complete build tree produced by
-[build-modules.sh](dev/build-modules.sh). Supply `MODULES_SHA256` and
-`CERT_SHA256` from the **approved** `[digests]` entries `modules` and
-`cert` used for the build. Supply only the public certificate.
+[build-modules.sh](dev/build-modules.sh). Use the approved `modules` digest
+from the build plan as `MODULES_SHA256`.
 
 ```sh
 cd "$NAHWA/images/actrium-os"
@@ -70,7 +69,6 @@ python3 -IB dev/vendor_materials.py \
   --root "$VERIFIED_ROOT" --installer "$DRIVER_INSTALLER" \
   --debs "$PACKAGES" --sources "$SOURCES" --modules "$MODULES" \
   --modules-sha256 "$MODULES_SHA256" \
-  --cert "$PUBLIC_UKI_CERT" --cert-sha256 "$CERT_SHA256" \
   --output "$MATERIALS"
 (cd "$MATERIALS" && sha256sum -c SHA256SUMS)
 ```
@@ -78,20 +76,21 @@ python3 -IB dev/vendor_materials.py \
 The checker compares the Go tools and attestation SDK payloads to the
 original packages. It verifies all eight [driver mounts](runtime.toml),
 including the allocator and confidential-computing PKCS#11 helper, plus
-the configuration library, module helper and both GSP firmware files.
+the configuration library, persistence daemon, module helper and both GSP firmware files.
 The hardware-specific driver link view is created at launch. No host
 Python or application archive is an input.
 
 For the two GPU modules, it matches the original installer inputs against
 the module build tree. The installer expands `dkms.conf` locally. The
 direct `make modules` build does not consume that template. The checker
-repeats the debug-symbol stripping, verifies the exact stripped bytes,
-and checks the appended CMS signatures against the pinned public certificate.
-The pin anchors the signer independently of any certificates in the CMS
-object. Supply the matching kernel source, toolchain requirements, Kbuild
-configuration, installation instructions and build scripts from the same
-source release. Recipients who rebuild must provision their own signing
-material. Never distribute private signing keys.
+repeats the debug-symbol stripping and compares the installed bytes with
+the approved inputs. These modules have no appended signatures. The
+authenticated OS root protects the module files. Require a kernel that
+permits their loading and independently qualify the measured boot chain.
+Keep the matching kernel source, toolchain requirements, Kbuild configuration,
+installation instructions and build scripts from the same source release.
+Review the persistence daemon's corresponding source and license before
+distributing any image.
 
 ## Conditions before distribution
 

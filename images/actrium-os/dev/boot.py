@@ -36,6 +36,31 @@ def powerdown(path):
 
 def corrupt_payload(case, secure, release, image, parts):
     with image.open("r+b") as stream:
+        if case in ("bad-digest", "bad-offset", "duplicate", "bad-runtime-signature"):
+            # Direct -kernel boot appends an unrelated initrd argument. Mutate
+            # the embedded section on a disposable disk instead.
+            pe = (release / "boot/BOOTX64.EFI").read_bytes()
+            esp = stream.read(parts[0]["end"])
+            require(esp.count(pe) == 1, "ambiguous EFI application")
+            if case == "bad-runtime-signature":
+                original = (release / "boot/initramfs.cpio.gz").read_bytes()
+                data = gzip.decompress(original)
+                sig = (release / "runtime/manifest.sig").read_bytes()
+                require(len(sig) == 64 and data.count(sig) == 1, "ambiguous signature")
+                changed = gzip.compress(data.replace(sig, bytes(64)), compresslevel=9, mtime=0)
+            else:
+                original = (release / "boot/cmdline.txt").read_bytes()
+                if case == "duplicate":
+                    changed = original.replace(b"actrium.runtime_size=", b"actrium.rootfs_size=")
+                else:
+                    key = b"actrium.rootfs_hash=" if case == "bad-digest" else b"actrium.rootfs_size="
+                    pos = original.index(key) + len(key)
+                    changed = original[:pos] + (b"1" if original[pos:pos+1] != b"1" else b"2") + original[pos+1:]
+            require(pe.count(original) == 1 and len(changed) <= len(original)
+                    and changed != original, "invalid mutation")
+            stream.seek(esp.index(pe) + pe.index(original))
+            stream.write(changed.ljust(len(original), bytes(1)))
+            return
         if case == "bad-uki":
             require(secure, "the firmware rejection check needs enrolled test keys")
             pe = (release / "boot/BOOTX64.EFI").read_bytes()
@@ -117,6 +142,7 @@ def prepare(args, work):
         "bad-runtime",
         "bad-tree",
         "bad-uki",
+        "bad-digest", "bad-offset", "duplicate", "bad-runtime-signature",
         "missing-runtime",
     ):
         # Change only a fresh copy. Corrupt the first authenticated block or signed PE payload.
@@ -157,41 +183,6 @@ def prepare(args, work):
             "if=none,id=duplicate,format=raw,file=extra.raw,readonly=on",
             "-device",
             "virtio-blk-pci,drive=duplicate",
-        ]
-    if args.case in ("bad-digest", "bad-offset", "duplicate", "bad-runtime-signature"):
-        require(not secure, "direct injection tests use ordinary firmware")
-        boot = release / "boot"
-        initrd = boot / "initramfs.cpio.gz"
-        params = (boot / "cmdline.txt").read_text()
-        if args.case == "bad-runtime-signature":
-            data = gzip.decompress(initrd.read_bytes())
-            signature = (release / "runtime/manifest.sig").read_bytes()
-            require(
-                len(signature) == 64 and data.count(signature) == 1,
-                "ambiguous Runtime signature",
-            )
-            mutated = bytes([signature[0] ^ 1]) + signature[1:]
-            initrd = work / "changed.cpio.gz"
-            initrd.write_bytes(gzip.compress(data.replace(signature, mutated), mtime=0))
-        elif args.case == "bad-digest":
-            params = re.sub(
-                r"actrium.rootfs_hash=\w+", "actrium.rootfs_hash=" + "0" * 64, params
-            )
-        elif args.case == "bad-offset":
-            params = re.sub(
-                r"actrium.rootfs_size=\d+", "actrium.rootfs_size=4097", params
-            )
-        else:
-            params += " " + next(
-                p for p in params.split() if p.startswith("actrium.rootfs_size=")
-            )
-        cmd += [
-            "-kernel",
-            str(boot / "vmlinuz"),
-            "-initrd",
-            str(initrd),
-            "-append",
-            params,
         ]
     drive = (
         "virtio-blk-pci,drive=os"

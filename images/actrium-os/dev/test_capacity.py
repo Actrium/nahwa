@@ -28,7 +28,7 @@ def layout(root_bytes):
 class CapacityTests(unittest.TestCase):
     def test_round_only_after_adding_the_esp_and_both_gpt_reservations(self):
         overhead = 2 * MIB + ESP_BYTES + 8192 + 4096
-        for logical in (20 * GIB, 21 * GIB, MAX_CAPACITY):
+        for logical in (MIN_CAPACITY, MIN_CAPACITY + GIB, MAX_CAPACITY):
             exact = logical - overhead
             with self.subTest(logical=logical):
                 self.assertEqual(signed_capacity(layout(exact)), logical)
@@ -38,7 +38,7 @@ class CapacityTests(unittest.TestCase):
                         layout(exact + 4096)
                 else:
                     self.assertEqual(signed_capacity(layout(exact + 4096)), logical + GIB)
-        self.assertEqual(signed_capacity(layout(12288)), 20 * GIB)
+        self.assertEqual(signed_capacity(layout(12288)), MIN_CAPACITY)
 
     def test_reject_bad_size_fields_and_invalid_layouts(self):
         for value in (0, -4096, True, 8192.0, "8192", None, 4097, 1 << 128):
@@ -57,7 +57,7 @@ class CapacityTests(unittest.TestCase):
                 signed_capacity(altered)
 
     def test_header_requires_exact_capacity_even_above_the_platform_minimum(self):
-        capacity = signed_capacity(layout(20 * GIB))
+        capacity = signed_capacity(layout(MIN_CAPACITY))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "fixture.qcow2"
             raw = bytearray(104)
@@ -71,7 +71,7 @@ class CapacityTests(unittest.TestCase):
 
     def test_repart_receives_the_rounded_capacity_and_rejects_drift(self):
         # Simulate a large, nearly full RAW file. Read only the small ESP.
-        desc = layout(20 * GIB)
+        desc = layout(MIN_CAPACITY)
         parts = [
             {
                 "start": item["start"] // 512,
@@ -86,8 +86,8 @@ class CapacityTests(unittest.TestCase):
         ]
         table = {"label": "gpt", "sectorsize": 512, "partitions": parts}
         sizes = {
-            "root.img": 20 * GIB, "runtime.squashfs": 8192,
-            "runtime.verity": 4096, "fixture.raw": 21 * GIB,
+            "root.img": MIN_CAPACITY, "runtime.squashfs": 8192,
+            "runtime.verity": 4096, "fixture.raw": MIN_CAPACITY + GIB,
         }
 
         real_stat = Path.stat
@@ -98,7 +98,7 @@ class CapacityTests(unittest.TestCase):
                 return real_stat(path, **kwargs)
             return SimpleNamespace(
                 st_mode=stat.S_IFREG, st_size=sizes[path.name],
-                st_blocks=20 * GIB // 512,
+                st_blocks=MIN_CAPACITY // 512,
             )
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -115,9 +115,9 @@ class CapacityTests(unittest.TestCase):
             ):
                 stream.return_value.__enter__.return_value.read.return_value = bytes(MIB)
                 items = disk(work, work, work, "fixture.raw", "fixture.qcow2")
-                self.assertIn(f"--size={21 * GIB}", repart.call_args.args)
+                self.assertIn(f"--size={MIN_CAPACITY + GIB}", repart.call_args.args)
                 self.assertIn("--discard=yes", repart.call_args.args)
-                self.assertEqual(signed_capacity({**desc, "partitions": items}), 21 * GIB)
-                sizes["fixture.raw"] = 20 * GIB
+                self.assertEqual(signed_capacity({**desc, "partitions": items}), MIN_CAPACITY + GIB)
+                sizes["fixture.raw"] = MIN_CAPACITY
                 with self.assertRaisesRegex(ValueError, "GPT disk"):
                     disk(work, work, work, "fixture.raw", "fixture.qcow2")

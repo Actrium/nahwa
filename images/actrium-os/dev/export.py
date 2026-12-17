@@ -46,9 +46,9 @@ def check_metadata(value):
         )
 
 
-def verify(source, key, cert, work, **kwargs):
+def verify(source, key, work, **kwargs):
     """Independently reconstruct the signed disk before checking the export boundary."""
-    readback(source, key, cert, work, **kwargs)
+    readback(source, key, work, **kwargs)
     for name in ("inputs.json", "release.json", "runtime/manifest.json"):
         check_metadata(canonical(source / name))
     inputs = canonical(source / "inputs.json")
@@ -104,7 +104,7 @@ def pack(source, output):
             sums.write(f"{digest(output / name)}  {name}\n")
 
 
-def export(release, output, key, cert, pin, needles):
+def export(release, output, key, pin, needles):
     require(not os.path.lexists(output), "expected fresh publication directory")
     require(not release.is_symlink() and release.is_dir(), "invalid source")
     require(not output.resolve().is_relative_to(release.resolve()),
@@ -128,7 +128,7 @@ def export(release, output, key, cert, pin, needles):
             target.parent.mkdir(exist_ok=True, parents=True)
             snapshot(release / name, target)
         verify(
-            source, key, cert, work / "verified", qcow_only=True,
+            source, key, work / "verified", qcow_only=True,
             expected_release=pin, prerelease=True, needles=needles,
         )
         assets = work / "assets"
@@ -140,12 +140,12 @@ def export(release, output, key, cert, pin, needles):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("release", "output", "key", "cert"):
+    for name in ("release", "output", "key"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--release-sha256", required=True)
     parser.add_argument("--exclude-markers", type=Path)
     args = parser.parse_args()
     export(
-        args.release, args.output, args.key, args.cert,
+        args.release, args.output, args.key,
         args.release_sha256, preview.markers(args.exclude_markers),
     )

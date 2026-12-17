@@ -23,7 +23,10 @@ permits a direct connection to the fixed metadata endpoint. A token request
 precedes user-data retrieval. The provisioner closes this route before
 applying the signed network policy. HTTP redirects, anonymous retrieval,
 unsigned scripts, conflicting boot sources and malformed replies are denied.
-A token-authenticated 404 indicates no user data. A VM with no physical
+Authenticated absence (404) and an explicit zero-length 200 response mean no
+user data. Whitespace-only metadata leaves a machine unenrolled. A malformed
+response still fails closed, as do competing disk and metadata sources.
+The release profile rejects unsigned registration requests. A VM with no physical
 interface can still verify its configuration disk. The OCI Guest receives
 only its own isolated loopback interface.
 
@@ -45,8 +48,8 @@ first accepted CSR. A locally restored disk cannot grant workload access.
 ## Boot disk, read-only configuration and optional service storage
 
 1. Independently [verify the OS release](dev/PRERELEASE.md#reverify-a-download)
-   and enroll its UKI certificate in the canary firmware. Use the complete
-   Actrium OS `0.1.0-alpha.2` disk with its own embedded and separately
+   and qualify its [measured boot chain](../../docs/measured-boot.md) on the canary. Use the complete
+   Actrium OS `0.1.0-alpha.9` disk with its own embedded and separately
    signed Runtime. It boots offline without provisioning media.
 2. Issue a **separate read-only configuration disk** as described below.
    The control plane must present both the entire device and its partition

@@ -81,7 +81,7 @@ class Materials(unittest.TestCase):
     def test_all_driver_aliases_and_auxiliary_payloads(self):
         mapping = vm.driver_map()
         self.assertEqual(len(vm.DRIVER_MOUNTS), 8)
-        self.assertEqual(len(mapping), 13)
+        self.assertEqual(len(mapping), 14)
         self.assertIn(f"libnvidia-pkcs11-openssl3.so.{vm.DRIVER}", mapping)
         self.assertIn(f"libnvidia-allocator.so.{vm.DRIVER}", mapping)
         self.assertIn("firmware/gsp_ga10x.bin", mapping)
@@ -108,16 +108,8 @@ class Materials(unittest.TestCase):
             with self.assertRaises(ValueError):
                 vm.source_members(stream(items), "pkg", required)
 
-    def test_module_signature_header_and_unsigned_content(self):
-        content = b"kernel"
-        cms = b"signature"
-        trailer = b"\x00\x00\x02" + bytes(5) + len(cms).to_bytes(4, "big")
-        signed = content + cms + trailer + vm.MAGIC
-        self.assertEqual(vm.module_parts(signed), (content, cms))
-        for malformed in (content, signed[:-1], signed.replace(trailer, bytes(12)),
-                          signed.replace(trailer, b"\xff" + trailer[1:])):
-            with self.assertRaises(ValueError):
-                vm.module_parts(malformed)
+    def test_persistence_daemon_is_a_verified_driver_input(self):
+        self.assertEqual(vm.driver_map()["nvidia-persistenced"], "usr/bin/nvidia-persistenced")
 
     def test_linked_library_notices_are_pinned_separately(self):
         out = self.root / "dest"

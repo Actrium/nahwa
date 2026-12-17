@@ -33,7 +33,7 @@ IMAGE = "actrium-os-tdx-h20-dev.raw"
 QCOW = IMAGE.removesuffix(".raw") + ".qcow2"
 GIB = 1024 * MIB
 ESP_BYTES = 128 * MIB
-MIN_CAPACITY = 20 * GIB
+MIN_CAPACITY = 64 * GIB
 # A safety budget for this builder and its independent disk reader.
 MAX_CAPACITY = 512 * GIB
 
@@ -200,8 +200,76 @@ def parameters(root, runtime, manifest_digest):
         for name, info in (("root", root), ("runtime", runtime))
         for key in ("hash", "size", "salt")
     }
+    values["expected_cmdline"] = "'" + command_line(root, runtime) + "'"
     values["manifest_sha"] = manifest_digest
     return "".join(f"{key}={value}\n" for key, value in values.items())
+
+
+def boot_reference(boot):
+    """SHA384 PE image hash for an unsigned, contiguous x86-64 UKI."""
+    import hashlib
+    import struct
+    data = (boot / "BOOTX64.EFI").read_bytes()
+    def read(at, fmt="I"):
+        return struct.unpack_from("<" + fmt, data, at)[0]
+    pe = read(60)
+    opt = pe + 24
+    require(data[:2] == b"MZ" and data[pe:pe+4] == b"PE\0\0"
+            and read(pe+4, "H") == 0x8664 and read(opt, "H") == 523
+            and read(opt+108) >= 5 and read(opt+144, "Q") == 0,
+            "expected unsigned PE32+ UKI")
+    off = opt + read(pe+20, "H")
+    count = read(pe+6, "H")
+    end = read(opt+60)
+    require(opt+152 <= off and 0 < count <= 96 and off+count*40 <= end <= len(data),
+            "invalid PE header")
+    sections = {}
+    for i in range(count):
+        pos = off + 40*i
+        name = data[pos:pos+8].rstrip(b"\0").decode("ascii")
+        size, start = read(pos+16), read(pos+20)
+        if not size:
+            continue
+        require(start == end and start+size <= len(data) and name not in sections,
+                "noncanonical PE section layout")
+        end += size
+        sections[name] = (start, size)
+    require(end == len(data), "unexpected PE overlay")
+    h = hashlib.sha384()
+    for block in (data[:opt+64], data[opt+68:opt+144], data[opt+152:]):
+        h.update(block)
+    ref = {"pe_sha384": h.hexdigest(), "uki_sha256": digest(boot / "BOOTX64.EFI")}
+    for name, file in ((".linux","vmlinuz"), (".initrd","initramfs.cpio.gz"), (".cmdline","cmdline.txt")):
+        start, size = sections[name]
+        src = (boot / file).read_bytes()
+        require(len(src) <= size and data[start:start+size] == src.ljust(size, b"\0"),
+                "unexpected UKI payload")
+        ref[name[1:] + "_sha256"] = hashlib.sha256(src).hexdigest()
+    kernel = (boot / "vmlinuz").read_bytes()
+    hdr = int.from_bytes(kernel[60:64], "little")
+    base = hdr + 24
+    require(kernel[:2] == b"MZ" and kernel[hdr:hdr+4] == b"PE\0\0"
+            and struct.unpack_from("<H", kernel, base)[0] == 523,
+            "unexpected EFI kernel")
+    cert, size = struct.unpack_from("<II", kernel, base+144)
+    require(size and cert+size == len(kernel) and cert >= base+152,
+            "unexpected kernel certificate layout")
+    end = struct.unpack_from("<I", kernel, base+60)[0]
+    table = base + struct.unpack_from("<H", kernel, hdr+20)[0]
+    count = struct.unpack_from("<H", kernel, hdr+6)[0]
+    require(0 < count <= 96 and base+152 <= table and table+40*count <= end,
+            "invalid kernel headers")
+    for i in range(count):
+        length, offset = struct.unpack_from("<II", kernel, table+i*40+16)
+        require(offset == end and length > 0, "noncontiguous kernel section")
+        end += length
+    require(end == cert, "unexpected kernel overlay")
+    ref["kernel_pe_sha384"] = hashlib.sha384(
+        kernel[:base+64] + kernel[base+68:base+144] + kernel[base+152:cert]).hexdigest()
+    cmdline = (boot / "cmdline.txt").read_bytes().decode("ascii")
+    ref["load_options_sha384"] = hashlib.sha384((cmdline+"\0").encode("utf-16le")).hexdigest()
+    ref["initrd_sha384"] = hashlib.sha384((boot / "initramfs.cpio.gz").read_bytes()).hexdigest()
+    return ref
 
 
 def firmware(tools, keys, work, out, root, runtime, public, *, needles=None):
@@ -211,7 +279,6 @@ def firmware(tools, keys, work, out, root, runtime, public, *, needles=None):
     install(tools / f"boot/vmlinuz-{KERNEL}", boot / "vmlinuz")
     install(work / "root/usr/lib/os-release", boot / "os-release")
     install(work / "root/etc/actrium/runtime.pub", out / public)
-    install(keys / "uki.crt", out / "uki.crt")
     for filename in ("manifest.json", "manifest.sig"):
         install(out / "runtime" / filename, init / filename)
     save(init / "parameters", parameters(root, runtime, digest(init / "manifest.json")))
@@ -228,19 +295,10 @@ def firmware(tools, keys, work, out, root, runtime, public, *, needles=None):
         "--os-release=@os-release",
         f"--uname={KERNEL}",
         "--stub=/usr/lib/systemd/boot/efi/linuxx64.efi.stub",
-        # Keep .linux byte-identical to the pinned kernel. ukify signs
-        # the entire PE, including the initramfs and both verity roots.
         "--no-sign-kernel",
-        "--secureboot-private-key=/tmp/uki.key",
-        "--secureboot-certificate=/tmp/uki.crt",
         "--output=BOOTX64.EFI",
-        readonly=((keys / "uki.key", "/tmp/uki.key"), (out / "uki.crt", "/tmp/uki.crt")),
     )
-    run("sbverify", "--cert", out / "uki.crt", boot / "BOOTX64.EFI")
-    if public == "dev.pub":
-        # Preserve the unsigned comparison input only for development builds.
-        install(boot / "BOOTX64.EFI", work / "unsigned.efi")
-        in_tools(tools, work, "sbattach", "--remove", "unsigned.efi")
+    boot_reference(boot)
 
 
 def disk(tools, work, out, image_name, qcow_name):
@@ -367,7 +425,7 @@ def build(args):
     work.mkdir()
     out.mkdir()
     (out / "runtime").mkdir()
-    inputs = stage(args, work)
+    inputs = stage(args, work, in_tools)
     tools = args.seed / "config/mkosi.tools"
     inputs["mkosi"] = SPEC["build"]
     inputs["stub"] = digest(tools / "usr/lib/systemd/boot/efi/linuxx64.efi.stub")
@@ -452,6 +510,7 @@ def build(args):
             "qcow2": qcow,
             "capacity": disk_capacity([part["length"] for part in partitions]),
             "admission": "none",
+            "boot_reference": boot_reference(out / "boot"),
             "private_release": False,
             "checksums": digest(out / "SHA256SUMS"),
             "partitions": partitions,

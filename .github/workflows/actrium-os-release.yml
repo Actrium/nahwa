@@ -83,7 +83,6 @@ jobs:
       - name: Sign, read back, boot and export
         env:
           RELEASE_KEY: ${{ secrets.OS_RELEASE_KEY_B64 }}
-          UKI_KEY: ${{ secrets.OS_UKI_KEY_B64 }}
         run: /usr/bin/python3 -IB scripts/os_release.py qualify
       - name: Publish only verified release assets
         env:

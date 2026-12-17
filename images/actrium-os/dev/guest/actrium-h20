@@ -1,15 +1,40 @@
-#!/bin/sh
-# Do not change CC mode, readiness or lease state. Keep device access privileged.
-set -eu
-test -c /dev/tdx_guest
-modprobe nvidia
-modprobe nvidia_uvm
-nvidia-modprobe -c 0
-nvidia-modprobe -u
-for device in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm; do
-    test -c "$device"
-    chown root:root "$device"
-    chmod 0600 "$device"
-done
-test "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader)" = 'NVIDIA H20, 580.178.04'
-echo "ACTRIUM_H20_PRESENT admission=none"
+#!/bin/bash
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+cd /
+umask 077
+stage=arguments
+trap 'rc=$?; if (( rc )); then echo "ACTRIUM_H20 result=failed stage=$stage rc=$rc admission=none"; fi' EXIT
+[[ $# == 1 && $EUID == 0 ]]
+stage=tdx
+[[ -c /dev/tdx_guest && ! -L /dev/tdx_guest ]]
+case "$1" in
+prepare)
+    stage=daemon-integrity
+    exe=/usr/bin/nvidia-persistenced
+    [[ ! -L "$exe" && $(stat -c '%u:%g:%a:%h' "$exe") == 0:0:755:1 ]]
+    [[ $(sha256sum "$exe" | cut -d' ' -f1) == 1a6336c08fc8a1df444c9f2240473ac9ef894117219c0c5c9c96022ad18f56c0 ]]
+    stage=runtime-directory
+    if [[ ! -e /var/run && ! -L /var/run ]]; then ln -s /run /var/run; fi
+    [[ $(readlink -f /var/run) == /run ]]
+    stage=driver
+    modprobe nvidia
+    modprobe nvidia_uvm
+    [[ $(cat /sys/module/nvidia/version) == 580.178.04 ]]
+    stage=nodes
+    /usr/local/libexec/actrium-nodes
+    echo 'ACTRIUM_H20 nodes=restricted admission=none'
+    ;;
+verify)
+    stage=runtime-directory
+    chmod 0700 /run/nvidia-persistenced
+    stage=driver-session
+    /usr/local/libexec/actrium-nodes
+    /usr/local/libexec/gpu-health idle
+    sleep 1
+    stage=driver-reopen
+    /usr/local/libexec/gpu-health idle
+    echo 'ACTRIUM_H20_PRESENT admission=none'
+    ;;
+*) exit 2 ;;
+esac

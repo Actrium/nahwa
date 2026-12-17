@@ -45,10 +45,24 @@ pub fn select(
     disk: &impl BootstrapProvider,
     metadata: &impl BootstrapProvider,
 ) -> Result<Option<Vec<u8>>> {
-    match (disk.load()?, metadata.load()?) {
+    eprintln!("ACTRIUM_USER_DATA stage=config-disk");
+    let drive = disk.load()?;
+    eprintln!(
+        "ACTRIUM_USER_DATA stage=metadata disk_present={}",
+        drive.is_some()
+    );
+    let data = metadata.load()?;
+    eprintln!(
+        "ACTRIUM_USER_DATA stage=selection metadata_present={}",
+        data.is_some()
+    );
+    match (drive, data) {
         (Some(_), Some(_)) => anyhow::bail!("conflicting boot sources"),
         (Some(v), None) => Ok(Some(v)),
-        (None, Some(v)) => unpack(&v).map(Some),
+        (None, Some(v)) if v.iter().all(u8::is_ascii_whitespace) => Ok(None),
+        (None, Some(v)) => unpack(&v).map(Some).inspect_err(|_| {
+            eprintln!("ACTRIUM_USER_DATA rejected=unsupported-or-invalid-input");
+        }),
         (None, None) => Ok(None),
     }
 }
@@ -81,6 +95,7 @@ impl BootstrapProvider for MetadataProvider {
         let count = std::fs::read_dir("/sys/class/net")?.try_fold(0usize, |n, e| {
             Ok::<_, std::io::Error>(n + usize::from(e?.path().join("device").try_exists()?))
         })?;
+        eprintln!("ACTRIUM_USER_DATA stage=interface count={count}");
         if count == 0 {
             return Ok(None);
         }
@@ -104,6 +119,11 @@ mod tests {
         let empty = Fixture(None);
         let disk = Fixture(Some(vec![0; 32]));
         assert!(select(&empty, &empty)?.is_none());
+        assert!(select(&empty, &Fixture(Some(b"  \n".to_vec())))?.is_none());
+        let unsigned = Fixture(Some(
+            br#"{"asp":"https://example.invalid","invitation":"invalid"}"#.to_vec(),
+        ));
+        assert!(select(&empty, &unsigned).is_err());
         assert!(select(&disk, &disk).is_err());
         assert!(select(&empty, &disk).is_err());
         let mut frame = vec![0; 154];

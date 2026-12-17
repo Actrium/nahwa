@@ -340,3 +340,46 @@ mod tests {
         Ok(())
     }
 }
+
+/// Verify a verifier-generated, single-use diagnostic challenge. No admission.
+pub async fn verify_boot(
+    quote: Vec<u8>,
+    ccel: Vec<u8>,
+    nonce: [u8; 32],
+    boot: nahwa_evidence::ccel::BootPins,
+    service_td: Option<[u8; 48]>,
+    origin: &str,
+) -> Result<serde_json::Value> {
+    ensure!(
+        nonce != [0; 32] && (1024..=nahwa_evidence::MAX_QUOTE).contains(&quote.len()),
+        "invalid challenge or quote"
+    );
+    let (rtmrs, events) = nahwa_evidence::ccel::replay(&ccel)?;
+    nahwa_evidence::ccel::require_boot(&ccel, boot)?;
+    let report_data = sha2::Sha512::new()
+        .chain_update(b"actrium.boot.diagnostic.v1:")
+        .chain_update(hex::encode(nonce))
+        .finalize()
+        .into();
+    let evidence = TdxEvidence {
+        report_data,
+        quote,
+        ccel,
+        rtmrs,
+        events,
+    };
+    evidence.preflight(service_td)?;
+    let provider = TdxProvider::new(origin, service_td)?;
+    let clock = Clock {
+        now_ms: actr_protocol::verifier::now_ms(),
+        started: tokio::time::Instant::now(),
+    };
+    let collateral = provider.collateral(&evidence).await?;
+    let facts = provider.verify(evidence, collateral, clock).await?;
+    Ok(serde_json::json!({
+        "scope":"tdx-boot-diagnostic", "admission":false,
+        "boot_sha384":boot.map(hex::encode), "tcb":facts.tcb, "advisories":facts.advisories,
+        "mrtd":facts.mrtd,"rtmrs":facts.rtmrs,"ccel_digest":facts.ccel_digest,
+        "service_td":facts.service_td,"events":facts.events,"collateral_expires_ms":facts.expires_ms
+    }))
+}

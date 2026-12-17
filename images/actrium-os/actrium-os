@@ -17,7 +17,6 @@ import stat
 import subprocess
 import sys
 import tomllib
-import uuid
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -28,10 +27,10 @@ import prerelease as preview
 from stage import BUILD, DRIVER, SPEC, digest, driver_payloads, require
 from export import verify as readback
 
-SECURE = ("nvme", "virtio", "bad-uki", "bad-root", "bad-runtime",
+DISK_CASES = ("nvme", "virtio", "bad-root", "bad-runtime",
           "bad-tree", "missing-runtime", "duplicate-root")
-DIRECT = ("bad-digest", "bad-offset", "duplicate", "bad-runtime-signature")
-RUN = {"work", "key", "cert", "qemu_tools", "qemu_user"}
+EMBEDDED = ("bad-digest", "bad-offset", "duplicate", "bad-runtime-signature")
+RUN = {"work", "key", "qemu_tools", "qemu_user"}
 INPUTS = {"seed", "tools", "modules", "actrium", "driver_root", "pins",
           "mkosi", "keys", "output"}
 PYTHON = "/usr/bin/python3"
@@ -108,7 +107,7 @@ def tree_digest(root, names=()):
 
 def inventory(config):
     host = config["run"]
-    pins = {"key": digest(host["key"]), "cert": digest(host["cert"]),
+    pins = {"key": digest(host["key"]),
             "qemu_tools": tree_digest(host["qemu_tools"])}
     if "exclude_markers" in host:
         pins["exclude_markers"] = digest(host["exclude_markers"])
@@ -129,7 +128,7 @@ def inventory(config):
         mkosi = b["mkosi"]
         require(mkosi.name == "mkosi" and mkosi.parent.name == "bin",
                 "expected the pinned mkosi source tree's bin/mkosi")
-        drivers = ["usr/bin/nvidia-smi", "usr/bin/nvidia-modprobe"]
+        drivers = ["usr/bin/nvidia-smi", "usr/bin/nvidia-modprobe", "usr/bin/nvidia-persistenced"]
         drivers += [f"usr/lib/firmware/nvidia/{DRIVER}/{f}.bin" for f in ("gsp_ga10x", "gsp_tu10x")]
         drivers += [f"usr/lib/x86_64-linux-gnu/{file}" for file in driver_payloads()]
         pins.update(
@@ -206,7 +205,7 @@ def sandbox(qa, state, uid, gid):
 
 
 def boot(host, release, raw, signing_dir=None, metadata_profile=None):
-    """Enroll the UKI anchor in disposable variables and isolate each boot."""
+    """Use fresh UEFI variable stores for each unsigned boot."""
     qa = host["work"] / "qemu"
     qa.mkdir(mode=0o700)
     user = pwd.getpwnam(host["qemu_user"])
@@ -237,7 +236,7 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
     (qa / "sdk/runtime.toml").chmod(0o444)
     payload = qa / "inputs"
     for name in ("release.json", "boot/BOOTX64.EFI", "boot/initramfs.cpio.gz",
-                 "boot/cmdline.txt", "boot/vmlinuz", "runtime/manifest.sig", "uki.crt",
+                 "boot/cmdline.txt", "boot/vmlinuz", "runtime/manifest.sig",
                  preview.IMAGE, preview.QCOW):
         source = raw if name == preview.IMAGE else release / name
         target = payload / name
@@ -251,22 +250,11 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
             target.chmod(0o444)
             require(digest(target) == digest(source), "changed boot input")
 
+    # Establish the private tmpfs view before preparing any emulators.
+    isolated("firmware")
     ovmf = "/tools/usr/share/OVMF"
-    guid = str(uuid.uuid4())
-    cert = "/inputs/uki.crt"
-    run(*isolated("firmware"), "virt-fw-vars", "-i", ovmf + "/OVMF_VARS_4M.fd",
-        "-o", "/state/enrolled.fd", "--set-pk", guid, cert,
-        "--add-kek", guid, cert, "--add-db", guid, cert, "--no-microsoft", "--sb")
-    # The guest cannot mutate the next case's enrolled variables or log.
-    variables = qa / "firmware/enrolled.fd"
-    md = variables.lstat()
-    require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1 and md.st_uid == uid
-            and md.st_size == (tools / "usr/share/OVMF/OVMF_VARS_4M.fd").stat().st_size,
-            "unexpected firmware variable store")
-    shutil.copyfile(variables, payload / "enrolled.fd")
-    (payload / "enrolled.fd").chmod(0o444)
     # Only the builder holds the offline key. Plain re-verification uses
-    # the original 12 tests and cannot issue fresh provisioning statements.
+    # the 11 baseline tests and cannot issue fresh provisioning statements.
     if signing_dir is not None:
         run(PYTHON, "-B", DEV / "provision_probe.py", "fixtures",
             "--readback", host["work"] / "readback", "--release", release,
@@ -284,8 +272,8 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
             commands.append([*isolated("metadata-" + case), PYTHON, "-B", "/sdk/dev/metadata_probe.py",
                              "probe", "--case", case, "--ip", ip, "--ttl-header", headers[0],
                              "--token-header", headers[1]])
-    for case in (*SECURE, *DIRECT):
-        options = ["--secure-vars", "/inputs/enrolled.fd"] if case in SECURE else []
+    for case in (*DISK_CASES, *EMBEDDED):
+        options = []
         if case == "nvme":
             options.append("--qcow2")
         commands.append([*isolated(case), PYTHON, "-B", "/sdk/dev/boot.py", "--prerelease",
@@ -308,13 +296,13 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
 def qualify(config, release, pin):
     host = config["run"]
     work = host["work"] / "readback"
-    options = ["--release", release, "--key", host["key"], "--cert", host["cert"],
+    options = ["--release", release, "--key", host["key"],
                "--release-sha256", pin]
     if "exclude_markers" in host:
         options += ["--exclude-markers", host["exclude_markers"]]
     raw = release / preview.IMAGE
     compact = not os.path.lexists(raw)
-    readback(release, host["key"], host["cert"], work, qcow_only=compact,
+    readback(release, host["key"], work, qcow_only=compact,
              expected_release=pin, prerelease=True,
              needles=preview.markers(host.get("exclude_markers")))
     boot(host, release, work / preview.IMAGE if compact else raw,
@@ -329,7 +317,6 @@ def compose(config):
     work = host["work"]
     b = config["build"]
     preview.check_keys(b["keys"])
-    require(digest(b["keys"] / "uki.crt") == digest(host["cert"]), "wrong boot certificate")
     expected = subprocess.check_output(
         ["openssl", "pkey", "-in", b["keys"] / "dev.pem", "-pubout"], stdin=subprocess.DEVNULL
     )

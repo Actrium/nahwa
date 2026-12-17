@@ -15,7 +15,7 @@ grep -qw tdx_guest /proc/cpuinfo || fail "native CPU TEE"
    -s /sys/firmware/acpi/tables/data/CCEL ]] || fail "attestation interfaces"
 secure=(/sys/firmware/efi/efivars/SecureBoot-*)
 [[ ${#secure[@]} == 1 && -f ${secure[0]} && ! -L ${secure[0]} ]] || fail "EFI Secure Boot variable"
-[[ $(od -An -t u1 -j 4 -N 1 "${secure[0]}" | tr -d '[:space:]') == 1 ]] || fail "Secure Boot state"
+[[ $(od -An -t u1 -j 4 -N 1 "${secure[0]}" | tr -d '[:space:]') == 0 ]] || fail "unexpected firmware mode for unsigned UKI"
 
 verify_volume() {
     local name=$1 path=$2 expected=$3
@@ -75,24 +75,7 @@ for node in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm; do
     [[ -c $node && ! -L $node && $(stat -c '%u:%g:%a' "$node") == 0:0:600 ]] ||
         fail "unexpected device access"
 done
-check_field() {
-    awk -F: -v key="$1" -v expected="$2" '
-        {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1)}
-        $1 == key {
-            fields++
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
-            if (NF == 2 && $2 == expected) valid++
-        }
-        END {exit !(fields == 1 && valid == 1)}
-    ' || fail "$1"
-}
-cc=$(nvidia-smi conf-compute -q) || fail "CC query"
-debug=$(nvidia-smi conf-compute -d) || fail "DevTools query"
-check_field "CC State" ON <<<"$cc"
-check_field "CC GPUs Ready State" Ready <<<"$cc"
-check_field "CPU CC Capabilities" "INTEL TDX" <<<"$cc"
-check_field "Multi-GPU Mode" None <<<"$cc"
-check_field "DevTools Mode" OFF <<<"$debug"
+timeout -k 2 25 /usr/lib/actrium/cc-check || fail "GPU confidential computing state"
 clients=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits) || fail "compute client query"
 [[ -z $clients ]] || fail "device already in use"
 echo "Local boot and idle device checks passed. Enrollment and live verification are still required."

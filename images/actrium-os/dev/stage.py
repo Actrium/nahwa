@@ -167,9 +167,8 @@ def kernel(tree, tools, drivers, keys):
         mod = dest / "updates" / src.name
         install(src, mod)
         run("strip", "--strip-debug", mod)
-        signer = tools / f"usr/src/linux-headers-{KERNEL}/scripts/sign-file"
-        run(signer, "sha256", keys / "uki.key", keys / "uki.crt", mod)
-        require(output("modinfo", "-F", "signer", mod), "module signing failed")
+        require(output("modinfo", "-F", "vermagic", mod).split()[0] == KERNEL,
+                "wrong staged module ABI")
     install(tools / f"boot/config-{KERNEL}", dest / "config")
 
 
@@ -193,7 +192,7 @@ def nvidia(tree, system, tools):
     for name in ("gsp_ga10x.bin", "gsp_tu10x.bin"):
         rel = Path("usr/lib/firmware/nvidia") / DRIVER / name
         install(system / rel, tree / rel)
-    for name in ("nvidia-smi", "nvidia-modprobe"):
+    for name in ("nvidia-smi", "nvidia-modprobe", "nvidia-persistenced"):
         install(system / "usr/bin" / name, tree / "usr/bin" / name, 0o755)
     for file in driver_payloads():
         install(system / LIB / file, tree / LIB / file)
@@ -228,6 +227,8 @@ ELF_INPUTS = (
     *COMMANDS,
     *DRIVER_MOUNTS,
     "usr/bin/nvidia-modprobe",
+    "usr/bin/nvidia-persistenced",
+    "usr/lib/actrium/cc-check",
     "usr/bin/nvattest",
     "usr/bin/nvidia-ctk",
     "usr/bin/nvidia-cdi-hook",
@@ -300,9 +301,9 @@ def role_probe():
 def guest_assets():
     guest = HERE / "guest"
     assets = {PROBE: (role_probe(), 0o755)}
-    for script in ("actrium-check", "actrium-h20"):
+    for script in ("actrium-check", "actrium-h20", "actrium-nodes", "gpu-health"):
         assets[f"usr/local/libexec/{script}"] = ((guest / script).read_text(), 0o755)
-    for name in ("actrium-check.service", "actrium-h20.service", preview.PROVISION_UNIT):
+    for name in ("actrium-check.service", "actrium-h20.service", "actrium-gpu-nodes.service", preview.PROVISION_UNIT):
         assets[f"etc/systemd/system/{name}"] = ((guest / name).read_text(), 0o644)
     for name in preview.TEMPLATES:
         assets[f"usr/lib/actrium/{name}"] = ((guest / name).read_text(), 0o644)
@@ -508,8 +509,7 @@ def check_seed(seed, tools):
             require(record[field] == BUILD[field], f"unexpected seed {field}")
     require(
         builder["snapshot"] == BUILD["snapshot"]
-        and (tools / f"boot/vmlinuz-{KERNEL}").is_file()
-        and (tools / f"usr/src/linux-headers-{KERNEL}/scripts/sign-file").is_file(),
+        and (tools / f"boot/vmlinuz-{KERNEL}").is_file(),
         "mismatched tools tree",
     )
 
@@ -541,7 +541,7 @@ def assemble(args, work, project, seed, tools):
     root.rename(work / "root")
 
 
-def stage(args, work):
+def stage(args, work, in_tools):
     tree = work / "root"
     runtime = work / "runtime"
     tools = args.seed / "config/mkosi.tools"
@@ -557,6 +557,14 @@ def stage(args, work):
     extra = project / "mkosi.extra"
     kernel(extra, tools, args.modules, args.keys)
     nvidia(extra, args.nvidia, args.tools)
+    # Compile against the same pinned driver that will be installed in the guest.
+    probe = work / "nvml"
+    probe.mkdir()
+    install(HERE / "cc-check.c", probe / "cc-check.c")
+    in_tools(tools, probe, "gcc", "-Werror", "-Wall", "-O2", "-fPIE", "-pie",
+             "-Wl,-z,relro,-z,now", "-o", "cc-check", "cc-check.c", "/tmp/libnvidia-ml.so.1",
+             readonly=((extra / LIB / f"libnvidia-ml.so.{DRIVER}", "/tmp/libnvidia-ml.so.1"),))
+    install(probe / "cc-check", extra / "usr/lib/actrium/cc-check", 0o755)
     binaries = application(extra, runtime, args)
     provision(extra, args.keys, prerelease=args.prerelease)
     assemble(args, work, project, seed, tools)

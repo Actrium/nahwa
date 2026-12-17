@@ -40,6 +40,19 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(Error):
                 ci["version"](tag, self.work)
 
+    def test_os_tag_is_independent_of_pinned_runtime(self):
+        spec = self.work / "images/actrium-os/runtime.toml"
+        spec.parent.mkdir(parents=True)
+        spec.write_text('os_version="1.2.0"\n[runtime_bundle]\nversion="1.0.0"\n')
+        for folder in ("bins/actr", "crates/nahwa-provision"):
+            manifest = self.work / folder / "Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('[package]\nversion="1.0.0"\n')
+        self.assertEqual(ci["version"]("v1.2.0", self.work), "1.2.0")
+        manifest.write_text('[package]\nversion="1.2.0"\n')
+        with self.assertRaises(Error):
+            ci["version"]("v1.2.0", self.work)
+
     def test_reject_additions_changes_and_links(self):
         extra = self.folder / "extra"
         extra.touch()

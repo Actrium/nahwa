@@ -88,12 +88,10 @@ class SourceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             sources["metadata_constants"](self.root, output)
 
-    def test_two_signing_secrets_produce_stable_independent_anchors(self):
-        from cryptography import x509
+    def test_one_signing_secret_produces_stable_anchor(self):
         from cryptography.hazmat.primitives import serialization as enc
-        from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
-        keys = {"RELEASE_KEY": ed25519.Ed25519PrivateKey.generate(),
-                "UKI_KEY": rsa.generate_private_key(public_exponent=65537, key_size=2048)}
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        keys = {"RELEASE_KEY": ed25519.Ed25519PrivateKey.generate()}
         values = {name: base64.b64encode(key.private_bytes(
             enc.Encoding.PEM, enc.PrivateFormat.PKCS8, enc.NoEncryption())).decode()
                   for name, key in keys.items()}
@@ -104,15 +102,12 @@ class SourceTests(unittest.TestCase):
             with patch.dict(os.environ, values):
                 release["prepare_keys"](private, anchors)
                 self.assertNotIn("RELEASE_KEY", os.environ)
-                self.assertNotIn("UKI_KEY", os.environ)
-            self.assertEqual(sorted(p.name for p in anchors.iterdir()), ["release.pub", "uki.crt"])
+            self.assertEqual(sorted(p.name for p in anchors.iterdir()), ["release.pub"])
             self.assertEqual(enc.load_pem_public_key((anchors / "release.pub").read_bytes()),
                              keys["RELEASE_KEY"].public_key())
-            cert = x509.load_pem_x509_certificate((anchors / "uki.crt").read_bytes())
-            self.assertEqual(cert.public_key(), keys["UKI_KEY"].public_key())
-            for file in ("dev.pem", "uki.key"):
-                self.assertEqual((private / file).stat().st_mode & 0o777, 0o600)
-        self.assertEqual((self.root / "a/uki.crt").read_bytes(), (self.root / "b/uki.crt").read_bytes())
+            self.assertEqual({p.name for p in private.iterdir()}, {"dev.pem", "exclude"})
+            self.assertEqual((private / "dev.pem").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.root / "a/release.pub").read_bytes(), (self.root / "b/release.pub").read_bytes())
 
 
 if __name__ == "__main__":

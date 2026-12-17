@@ -263,7 +263,7 @@ def check(serial, expected):
     if not states or "multi-user.target" not in serial:
         return False
     require(all(marker in serial for marker in (
-        "secureboot: Secure boot enabled", "ACTRIUM_VERITY_OK", "ACTRIUM_NO_TDX",
+        "ACTRIUM_VERITY_OK", "ACTRIUM_NO_TDX",
         "ACTRIUM_OS_READY prerelease admission=none",
     )), "missing boot evidence")
     return True
@@ -311,7 +311,7 @@ def shutdown(path, expected, *, attached):
 def command(work, config, disk):
     args = SimpleNamespace(
         release=Path("/inputs"), ovmf=Path("/tools/usr/share/OVMF"),
-        secure_vars=Path("/inputs/enrolled.fd"), data_dir=Path("/tools/usr/share/qemu"),
+        secure_vars=None, data_dir=Path("/tools/usr/share/qemu"),
         case="nvme", prerelease=True, qcow2=True, cpus=2,
     )
     base = boot.prepare(args, work)
@@ -439,7 +439,7 @@ def main():
         # Neither exception strings nor subprocess diagnostics are public.
         raise SystemExit(f"Provisioning {args.action} failed") from None
     if args.action == "probe":
-        print(f"PASS provisioning {args.case} secure_boot=True")
+        print(f"PASS provisioning {args.case} secure_boot=False")
 
 
 if __name__ == "__main__":

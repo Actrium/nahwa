@@ -75,7 +75,7 @@ class ReadbackTests(unittest.TestCase):
             wrapper = probe.replace(f"/opt/actr/{role}/bin/actr" if role == "runtime"
                                     else f"/opt/actr/{role}/actr", str(path))
 
-            expected = f"actr {preview.OS_VERSION} (service runtime)"
+            expected = f"actr {preview.RUNTIME_VERSION} (service runtime)"
             if role == "runtime":
                 expected = (f"actr {preview.RUNTIME_VERSION} (service runtime) "
                             f"hyper {RUNTIME_ABI['hyper_version']} revision {RUNTIME_ABI['actrium_revision']}")
@@ -215,8 +215,6 @@ class SignedFileSetTests(unittest.TestCase):
         (self.out / "runtime/runtime.squashfs").write_bytes(bytes(8192))
         (self.out / "runtime/runtime.verity").write_bytes(bytes(4096))
         self.key = self.keys / "expected.pub"
-        self.cert = self.keys / "external.crt"
-        self.cert.write_bytes(b"fixture")
         subprocess.run(
             [
                 "openssl",
@@ -300,7 +298,7 @@ class SignedFileSetTests(unittest.TestCase):
 
     def verify(self, pin=None):
         return verify_files(
-            self.out, self.key, self.cert, qcow_only=True, expected_release=pin
+            self.out, self.key, qcow_only=True, expected_release=pin
         )
 
     def test_wrong_distro_or_kernel_rejected_even_if_signed(self):
@@ -328,7 +326,7 @@ class SignedFileSetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest"):
             self.verify("ff" * 32)
         with self.assertRaisesRegex(ValueError, "missing"):
-            verify_files(self.out, self.key, self.cert)
+            verify_files(self.out, self.key)
         (self.out / QCOW).write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "checksum mismatch"):
             self.verify(pin)
@@ -345,9 +343,9 @@ class SignedFileSetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pairing"):
             self.verify()
 
-    def test_os_and_embedded_runtime_require_the_same_release(self):
-        self.assertEqual(preview.OS_VERSION, "0.1.0-alpha.2")
-        self.assertEqual(preview.RUNTIME_VERSION, preview.OS_VERSION)
+    def test_release_pins_both_os_and_embedded_runtime(self):
+        self.assertEqual(preview.OS_VERSION, "0.1.0-alpha.9")
+        self.assertEqual(preview.RUNTIME_VERSION, "0.1.0-alpha.2")
         for name in ("os_version", "runtime_version", *RUNTIME_ABI):
             original = self.release[name]
             self.release[name] = "9.9.9"
@@ -403,7 +401,7 @@ class SignedFileSetTests(unittest.TestCase):
     def test_prerelease_requires_exact_signed_class_and_runtime(self):
         def check():
             return verify_files(
-                self.out, self.key, self.cert, qcow_only=True, prerelease=True
+                self.out, self.key, qcow_only=True, prerelease=True
             )
         with self.assertRaisesRegex(ValueError, "missing"):
             check()

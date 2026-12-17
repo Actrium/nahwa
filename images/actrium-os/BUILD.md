@@ -5,7 +5,7 @@ The [operator guide](dev/PRERELEASE.md) describes the supported
 `./actrium-os verify --config "$VERIFY_CONFIG"` commands.
 Use [runtime.toml](runtime.toml) as the reviewed build contract.
 The output is an unenrolled UEFI candidate for a separate canary.
-Actrium OS and its embedded Runtime are both `0.1.0-alpha.2`. The Runtime
+Actrium OS `0.1.0-alpha.9` embeds Runtime `0.1.0-alpha.2`. The Runtime
 has its own signed manifest and integrity mapping. The complete OS disk
 is the only upgrade unit. Native acceptance remains open. Reviewed source
 may be public. The executable artifacts remain private development inputs.
@@ -74,9 +74,9 @@ running system into the guest.
 | Guest customization | The [offline assembly project](mkosi/assembly/) selects the prerelease configuration, applies the reviewed guest tree and runs the mkosi finalization hook. Only target files belong in the output directory. |
 | Launch inputs | The builder verifies [nine component pins](dev/README.md#prepared-components), module compatibility and target ELF resolution. The target loader checks the Runtime, Agent and Launcher profiles before sealing. |
 | Sealing | The assembler creates two SquashFS payloads, computes independent verity roots, signs the Runtime manifest and places the two roots and Runtime commitment in early userspace. |
-| UEFI | The matching tools tree runs `ukify build` with Secure Boot signing. The signed PE commits to the pinned kernel, initramfs, command line and OS identity. |
+| UEFI | The matching tools tree runs `ukify build` without UKI signing. The signed release pins the PE measurement and the pinned kernel, initramfs, command line and OS identity. |
 | Disk | `systemd-repart` consumes [declarative partition definitions](mkosi/repart.d/). It creates the GPT and EFI System Partition and copies the presealed data partitions. The only target is a new regular image file. |
-| Delivery | `qemu-img` converts the sparse RAW to a stand-alone QCOW2. The builder signs the release manifest, independently reads the disk back, runs 12 baseline cases and 12 provisioning boots, then exports the approved files locally. |
+| Delivery | `qemu-img` converts the sparse RAW to a stand-alone QCOW2. The builder signs the release manifest, independently reads the disk back, runs 11 baseline cases and 12 provisioning boots, then exports the approved files locally. |
 
 ### Kernel and firmware
 
@@ -102,7 +102,7 @@ Build the three profiles from the same approved checkout against the SDK
 revision in [runtime.toml](runtime.toml). Check the Hyper version and
 revision reported by the Runtime against the release and input manifests.
 A change to the Runtime, Agent or Launcher requires a new complete image,
-a new signed UKI and an approved measurement baseline. Never replace a
+a new UKI and an approved measurement baseline. Never replace a
 single executable on the service volume to perform an upgrade.
 
 The image includes the x86-64 ELF interpreter and libraries for isolated
@@ -127,7 +127,7 @@ contains no package-signing key, user credentials or inference service.
 
 The GPT disk uses 512-byte sectors. The builder adds 2 MiB to the sum
 of four 4096-byte-aligned payload lengths for the GPT ends, rounds up
-to a whole GiB and applies a 20 GiB floor. The current builder caps the
+to a whole GiB and applies a 64 GiB floor. The current builder caps the
 disk at 512 GiB. Workload delivery has separate [limits](../../docs/rust-migration.md#resource-contract)
 of 128 GiB per archive and 256 GiB for expanded OCI layers. The verifier
 recalculates the capacity from the signed partition lengths and compares
@@ -186,13 +186,13 @@ The assembler retains a small set of format-specific operations.
   and no mutable verity superblock. The systemd 255 native verity layout
   does not encode that exact pair. `veritysetup` and the Runtime manifest
   preserve this contract across updates.
-* **Measured parameters.** The UKI authenticates each volume's digest and
+* **Measured parameters.** The UKI includes each volume's digest and
   size. An exact copy of the Runtime manifest, its signature and the
   expected manifest digest travel inside the initramfs. The guest checks
   these bytes against its Runtime trust anchor before systemd starts.
 * **Independent readback.** [verify.py](dev/verify.py) validates the
   release signature and checksums, extracts the fallback UKI directly
-  from the ESP, checks its signature and embedded sections, verifies
+  from the ESP, checks its PE measurement and embedded sections, verifies
   both block trees and reconstructs the filesystems. A compact release
   also has to reproduce the signed RAW digest.
 * **Transport and faults.** The QCOW2 converter, publication checks and
@@ -202,10 +202,10 @@ The assembler retains a small set of format-specific operations.
 
 ### Measurement and publication
 
-Firmware trust must come from independent enrollment. The public
-verification key and certificate in a download cannot authorize
-themselves. Keep the expected signed release digest and public
-fingerprints available through an independent authenticated channel.
+Approve firmware and [boot measurements](../../docs/measured-boot.md) independently.
+Authenticate the expected release digest and Ed25519 public key through a
+separate trusted channel. A public key included in a download cannot establish
+trust by itself.
 
 [Export](dev/export.py) uses a private snapshot of the named files and
 repeats the compact readback. It excludes RAW, logs, QEMU variable

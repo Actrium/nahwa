@@ -107,7 +107,7 @@ class PrereleaseTests(unittest.TestCase):
             preview.markers(denied)
 
     def test_no_ssh_material_or_publicly_readable_signing_inputs(self):
-        for name in ("dev.pem", "uki.key", "uki.crt"):
+        for name in ("dev.pem",):
             path = self.base / name
             path.write_bytes(b"fixture")
             path.chmod(0o600)
@@ -117,7 +117,7 @@ class PrereleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "operator"):
             preview.check_keys(self.base)
         operator.unlink()
-        (self.base / "uki.key").chmod(0o640)
+        (self.base / "dev.pem").chmod(0o640)
         with self.assertRaisesRegex(ValueError, "unprotected"):
             preview.check_keys(self.base)
 
@@ -137,7 +137,7 @@ class PrereleaseTests(unittest.TestCase):
                 units = dest / "etc/systemd/system"
                 self.assertEqual(
                     {p.name for p in units.iterdir()},
-                    {"actrium-check.service", "actrium-h20.service", preview.PROVISION_UNIT},
+                    {"actrium-check.service", "actrium-h20.service", "actrium-gpu-nodes.service", preview.PROVISION_UNIT},
                 )
                 self.assertEqual(list((dest / "etc/actrium").iterdir()), [])
                 self.assertFalse((dest / "etc/systemd/network/20-uplink.network").exists())
@@ -373,7 +373,7 @@ class PrereleaseTests(unittest.TestCase):
             file = source / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(name)
-        params = (source, out, None, None, "pin", ())
+        params = (source, out, None, "pin", ())
         with patch("export.verify") as verify:
             with self.assertRaisesRegex(ValueError, "inventory"):
                 export(*params)

@@ -10,9 +10,9 @@ from stage import digest, require
 from verify import canonical, verify_files
 
 
-def identify(build, key, cert):
+def identify(build, key):
     release = build / "release"
-    desc, _ = verify_files(release, key, cert)
+    desc, _ = verify_files(release, key)
     inputs = canonical(release / "inputs.json")
     inventory = {name: value for name, value in inputs.items() if name != "seed"}
     # Payloads and roots come from signed manifests. The standalone unsigned
@@ -31,7 +31,7 @@ def identify(build, key, cert):
             "runtime/runtime.verity",
         )
     }
-    hashes["unsigned.efi"] = digest(build / "work/unsigned.efi")
+    hashes["unsigned.efi"] = digest(release / "boot/BOOTX64.EFI")
     hashes["root.img"] = digest(build / "work/root.img")
     partitions = {item["label"]: item["sha256"] for item in desc["partitions"]}
     require(
@@ -44,7 +44,7 @@ def identify(build, key, cert):
         "runtime": desc["runtime"],
         "inventory": inventory,
         "seed": inputs["seed"],
-        "signed_uki": digest(release / "boot/BOOTX64.EFI"),
+        "measured_uki": digest(release / "boot/BOOTX64.EFI"),
         "qcow2": digest(release / QCOW),
         "raw": next(
             line[:64]
@@ -69,7 +69,7 @@ def compare(first, second):
         "payloads": first["payloads"],
         **{
             name + "_equal": first[name] == second[name]
-            for name in ("seed", "signed_uki", "raw", "qcow2")
+            for name in ("seed", "measured_uki", "raw", "qcow2")
         },
         "production_qualified": False,
     }
@@ -77,14 +77,14 @@ def compare(first, second):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("first", "second", "key", "cert"):
+    for arg in ("first", "second", "key"):
         parser.add_argument(
             "--" + arg, required=True, type=lambda path: Path(path).resolve(strict=True)
         )
     args = parser.parse_args()
     require(not args.first.samefile(args.second), "use independent build directories")
     report = compare(
-        identify(args.first, args.key, args.cert),
-        identify(args.second, args.key, args.cert),
+        identify(args.first, args.key),
+        identify(args.second, args.key),
     )
     print(json.dumps(report, sort_keys=True, indent=2))

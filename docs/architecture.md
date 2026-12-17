@@ -59,7 +59,7 @@ The platform may stop the VM, change presented devices or supply stale storage. 
 | Policy | Select the approved provider, roots, references and operating bounds in `nahwa-loran` | Loran's optional compute verifier owns `default-v1`, current state, single-use challenges and signing |
 | Identity and transport | Confined relay and Guest session keys | Realm Issuer, Hyper Actor identity and ACLs, credential proof, peer routes and `ExternalGuest` OCI IPC |
 
-Nahwa builds the Agent, Launcher and slim Hyper Runtime as mutually exclusive profiles of `nahwa-runtime` using public Actrium APIs. Actrium OS `0.1.0-alpha.2` embeds Runtime `0.1.0-alpha.2` on its own read-only verity partition. The Runtime has a separate signature and follows the [whole-image upgrade procedure](runtime-update.md). The Agent, Collector and Loran retain separate permission boundaries. Public Actrium builds without a Nahwa checkout, private artifacts or credentials. One versioned public schema defines the verifier protocol. The [public integration map](loran-verifier.md#public-integration-points) shows the boundary.
+Nahwa builds the Agent, Launcher and slim Hyper Runtime as mutually exclusive profiles of `nahwa-runtime` using public Actrium APIs. Actrium OS `0.1.0-alpha.9` embeds Runtime `0.1.0-alpha.2` on its own read-only verity partition. The Runtime has a separate signature and follows the [whole-image upgrade procedure](runtime-update.md). The Agent, Collector and Loran retain separate permission boundaries. Public Actrium builds without a Nahwa checkout, private artifacts or credentials. One versioned public schema defines the verifier protocol. The [public integration map](loran-verifier.md#public-integration-points) shows the boundary.
 
 ## Rust workspace
 
@@ -74,7 +74,7 @@ Nahwa builds the Agent, Launcher and slim Hyper Runtime as mutually exclusive pr
 | `nahwa-loran` | Inject the Rust appraiser into the live verifier. Keep Realm signing and appraisal inside the verifier trust domain. |
 | `bins/actr` with `runtime` and `crates/nahwa-attestation` | The managed Hyper host runs `actr oci managed-relay`. The attestation library provides proof and session checks. |
 | `bins/actr` with `operator` | Workstation-only evidence diagnostics, inventory, approval and recovery. |
-| [Actrium OS](../images/actrium-os/README.md) | Ubuntu 24.04, declarative mkosi assembly, signed UKI, separate OS and Runtime dm-verity, and release qualification |
+| [Actrium OS](../images/actrium-os/README.md) | Ubuntu 24.04, declarative mkosi assembly, [unsigned measured UKI](measured-boot.md), separate OS and Runtime dm-verity, and release qualification |
 
 ## Upstream library boundary
 

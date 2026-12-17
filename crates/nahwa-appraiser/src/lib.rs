@@ -2,6 +2,7 @@
 mod nvidia;
 mod providers;
 pub use nvidia::GpuFacts;
+pub use providers::verify_boot;
 use providers::{AcceleratorEvidence, TdxEvidence, TdxProvider};
 
 use anyhow::{Context, Result, ensure};

@@ -66,11 +66,14 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             frame,
             config,
         ] => evidence::verify(context, reference, profile, frame, config.as_ref()).await?,
+        ["evidence", "verify-boot", nonce, release, service, origin] => {
+            evidence::verify_boot(nonce, release, service, origin).await?
+        }
         ["evidence", "audit", operator, directory] => {
             evidence::audit(operator, directory.as_ref())?
         }
         _ => bail!(
-            "Usage: actr confidential policy WORKLOAD | profile REFERENCE | evidence inspect CONTEXT REFERENCE PROFILE FRAME_SHA256 <frame | evidence verify CONTEXT REFERENCE PROFILE FRAME_SHA256 CONFIG <frame | evidence audit OPERATOR_PUB_HEX DEPLOYMENT_DIR <receipts.jsonl | approve DOCUMENT KEY FOLDER | sign-deployment DOCUMENT KEY RELEASE OUTPUT | recover ROOT LEASE | inventory ROOT | check-spool ROOT POLICY"
+            "Usage: actr confidential policy WORKLOAD | profile REFERENCE | evidence inspect CONTEXT REFERENCE PROFILE FRAME_SHA256 <frame | evidence verify CONTEXT REFERENCE PROFILE FRAME_SHA256 CONFIG <frame | evidence verify-boot NONCE AUTHENTICATED_RELEASE_JSON SERVICE_TD PCCS_ORIGIN <report | evidence audit OPERATOR_PUB_HEX DEPLOYMENT_DIR <receipts.jsonl | approve DOCUMENT KEY FOLDER | sign-deployment DOCUMENT KEY RELEASE OUTPUT | recover ROOT LEASE | inventory ROOT | check-spool ROOT POLICY"
         ),
     };
     println!("{result}");

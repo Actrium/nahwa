@@ -28,7 +28,7 @@ RUNTIME = "nahwa.runtime.preview/1"
 OS_RELEASE = (
     'NAME="Actrium OS"\nPRETTY_NAME="Actrium OS (Ubuntu 24.04 LTS, prerelease)"\n'
     "ID=actrium-os\nID_LIKE=ubuntu\nVERSION_ID=24.04\nVERSION_CODENAME=noble\n"
-    "UBUNTU_CODENAME=noble\nIMAGE_ID=actrium-os\nVARIANT_ID=oci_gpu_preview\n"
+    f"UBUNTU_CODENAME=noble\nIMAGE_ID=actrium-os\nIMAGE_VERSION={OS_VERSION}\nVARIANT_ID=oci_gpu_preview\n"
 )
 MASKED = (
     "actrium-dev-ssh.service",
@@ -143,11 +143,11 @@ def normalize_accounts(tree, epoch):
 
 
 def check_keys(keys):
-    for name in ("dev.pem", "uki.key", "uki.crt"):
+    for name in ("dev.pem",):
         md = (keys / name).lstat()
         if not stat.S_ISREG(md.st_mode) or not md.st_size or md.st_nlink != 1:
             raise ValueError("expected independent regular signing inputs")
-        if name != "uki.crt" and md.st_mode & 0o077:
+        if md.st_mode & 0o077:
             raise ValueError("unprotected signing key")
     if os.path.lexists(keys / "operator.pub"):
         raise ValueError("prerelease forbids an SSH operator key")

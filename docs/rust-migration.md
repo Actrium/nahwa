@@ -12,7 +12,7 @@ The unprivileged `actr asp-agent run` process receives authenticated deployment 
 
 The signed Runtime delivers the thin `actr` binary from `bins/actr` in the `nahwa-runtime` package. `actr oci managed-relay` reuses Actrium Hyper in an independent process. The Viewer Front authenticates with its own identity. Keep evidence inspection and audit in a separate tools build that enables the `operator` Cargo feature. `actr confidential evidence inspect` checks framing. `actr confidential evidence verify` checks a bounded vendor report. `actr confidential evidence audit` verifies saved signed receipts and their chain. These commands cannot authorize admission or establish current liveness.
 
-Actrium OS `0.1.0-alpha.2` embeds Hyper Runtime `0.1.0-alpha.2`. Keep a separate signature, measurement and read-only partition for the Runtime. Upgrade the Agent, Launcher and Runtime through [complete OS replacement](runtime-update.md). Seal the exact pairing in release metadata. The [Actrium OS pre-release workflow](../images/actrium-os/dev/PRERELEASE.md) uses offline mkosi 26 assembly, signature checks, disk readback and isolated QEMU cases. Qualify native CVM boots separately.
+Actrium OS `0.1.0-alpha.9` embeds Hyper Runtime `0.1.0-alpha.2`. Keep a separate signature, measurement and read-only partition for the Runtime. Upgrade the Agent, Launcher and Runtime through [complete OS replacement](runtime-update.md). Seal the exact pairing in release metadata. The [Actrium OS pre-release workflow](../images/actrium-os/dev/PRERELEASE.md) uses offline mkosi 26 assembly, signature checks, disk readback and isolated QEMU cases. Qualify native CVM boots separately.
 
 ## Protected architecture
 
@@ -231,7 +231,7 @@ Use [G0–G5](../images/actrium-os/BUILD.md#5-implementation-milestones-and-stop
 | Environment | Acceptable evidence | Still open |
 | --- | --- | --- |
 | G0 configuration and G1 staging | Pinned Ubuntu Noble package resolution, profile deltas, modules, users, units, loaders, permissions and clean unpack | Boot, attestation and physical GPU claims |
-| G2 disposable QEMU | 12 baseline boots for both paths. A new build adds 12 offline first-boot checks for valid restart, invalid credentials and unavailable storage. | Actual ASP registration, native TDX and GPU qualification |
+| G2 disposable QEMU | 11 baseline boots for both paths. A new build adds 12 offline first-boot checks for valid restart, invalid credentials and unavailable storage. | Actual ASP registration, native TDX and GPU qualification |
 | Extracted Ubuntu userspace on the existing CVM | Real host kernel, driver, device denial and grant, dependency checks and public inference when exercised | The quote describes the running host. The extracted image has no native boot proof. |
 | Existing Ubuntu CVM, Phase 1 | Real CPU and accelerator reports, one decision with signed warnings where applicable, and verified encrypted inference through an independent Viewer Front | Native OS references and deployment acceptance on a separately booted canary |
 | G3 native Actrium OS | New canary, fresh enrollment, externally approved boot references, CPU appraisal, identity rotation and rejection of old credentials | H20 assignment and protected operation on this release |

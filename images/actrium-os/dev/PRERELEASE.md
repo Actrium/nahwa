@@ -1,6 +1,6 @@
 # Build or verify an unenrolled prerelease
 
-Actrium OS and its embedded slim Runtime are both `0.1.0-alpha.2`.
+Actrium OS `0.1.0-alpha.9` embeds slim Runtime `0.1.0-alpha.2`.
 Upgrade by replacing the signed OS disk. The separate Runtime signature
 and dm-verity mapping remain mandatory. Native qualification is pending.
 Reviewed source may be public. Binary artifacts are for private development.
@@ -21,11 +21,11 @@ No command reboots a host, acquires a device or publishes to GitHub.
 ```
 
 With the approved inputs below, the command checks hashes, invokes
-mkosi 26 offline, seals both filesystems, signs the Runtime manifest and
-UKI, assembles the GPT and produces a signed candidate. It then verifies
+mkosi 26 offline, seals both filesystems, signs the Runtime manifest,
+builds an unsigned UKI and assembles a GPT disk with a signed release manifest. It then verifies
 the candidate, runs the [isolated QEMU matrix](README.md#disposable-boots)
 and creates three local candidate files after independent compact readback.
-The 12 baseline cases use public anchors. A new build also signs
+The 11 baseline cases use public anchors. A new build also signs
 synthetic `prepare` media for 11 scenarios across 12 additional boots.
 They cover restart, unavailable storage and rejected authorization.
 Keep disposable drives and private keys outside the export. A failed
@@ -45,11 +45,8 @@ alone does not establish redistribution rights.
 
 ### Signing material
 
-Keep all signing keys in a dedicated external directory. Use distinct
-keys for Ed25519 release signing and Secure Boot. The builder also uses
-the UKI key pair to sign the guest modules. Keep a trusted copy of the
-public anchors outside the image and build output. The private keys
-must be regular, unaliased files accessible only to the operator.
+Keep the Ed25519 release key private and authenticate the public key independently.
+The [measured boot profile](../../../docs/measured-boot.md) uses unsigned UKIs.
 Never put an SSH operator key in this directory.
 
 For a fresh, private test signing set use new paths with existing parents.
@@ -60,15 +57,8 @@ umask 077
 mkdir -m 700 "$KEYS" "$ANCHORS"
 openssl genpkey -algorithm Ed25519 -out "$KEYS/dev.pem"
 openssl pkey -in "$KEYS/dev.pem" -pubout -out "$ANCHORS/release.pub"
-openssl req -newkey rsa:3072 -nodes -x509 -sha256 -days 365 \
-  -subj '/CN=Actrium OS prerelease boot' \
-  -keyout "$KEYS/uki.key" -out "$KEYS/uki.crt"
-cp "$KEYS/uki.crt" "$ANCHORS/uki.crt"
-sha256sum "$ANCHORS/release.pub" "$ANCHORS/uki.crt"
+sha256sum "$ANCHORS/release.pub"
 ```
-
-Use a separate trust store for the disposable firmware variables. Never
-enroll these keys in the running builder or an existing confidential VM.
 
 ### Build plan
 
@@ -82,7 +72,6 @@ plan private.
 [run]
 work = "/work/build-01"
 key = "/inputs/anchors/release.pub"
-cert = "/inputs/anchors/uki.crt"
 qemu_tools = "/inputs/emulator"
 qemu_user = "image-test"
 exclude_markers = "/inputs/exclusions"
@@ -114,7 +103,7 @@ jobs = 4
   usable data volume the guest keeps the broker stopped and reports
   zero storage.
 * `modules` and `driver_root` supply kernel-matched modules and the
-  reviewed driver tree. Pin those inputs independently. No device
+  reviewed driver tree including the matching persistence daemon. Pin those inputs independently. No device
   identity, CDI report or model belongs in the image.
 * `qemu_tools` is an unpacked, reviewed tool root with QEMU x86-64,
   qemu-img, mcopy, virt-fw-vars, matching dynamic libraries and Python
@@ -138,7 +127,7 @@ digest table without launching an image build.
 Check the result against independent source, package, artifact and tool
 records. Add the exact approved `[digests]` table to the private plan.
 Never treat a digest computed from an untrusted directory as independent
-approval. The required entries include `key`, `cert`, `qemu_tools`, `seed`,
+approval. The required entries include `key`, `qemu_tools`, `seed`,
 `tools_tree`, `tools_manifest`, `tools`, `modules`, `driver`, `sysusers`, `pins` and `mkosi`.
 The table also covers `exclude_markers` whenever the file is configured.
 Use the build command above only after review.
@@ -149,13 +138,12 @@ After a successful build, `output` contains only the following files.
 
 | Asset | Purpose |
 | --- | --- |
-| `actrium-os-0.1.0-alpha.2-x86_64.qcow2` | A stand-alone UEFI disk. No external backing image. |
+| `actrium-os-0.1.0-alpha.9-x86_64.qcow2` | A stand-alone UEFI disk. No external backing image. |
 | `verification.tar.gz` | The signed release and Runtime manifests, inner checksums, program inventories, package lists, public verification material, boot sections and separately verified Runtime data. |
 | `SHA256SUMS` | Transport checksums for the QCOW2 and verification archive. |
 
 The builder retains the full candidate under `work/candidate/release`.
-Record its `release.json` SHA-256, the external public key and certificate
-fingerprints, transport checksums, exact source revision and the scope
+Record its `release.json` SHA-256, the external public key fingerprint, transport checksums, exact source revision and the scope
 of actual tests through an authenticated release channel. The metadata
 archive has an internal checksum list that includes the omitted sparse
 RAW disk. The signed release manifest commits to that list.
@@ -183,7 +171,7 @@ Start with exactly the three downloaded files in a fresh directory.
 sha256sum -c SHA256SUMS
 mkdir -m 700 verified-input
 tar --no-same-owner --no-same-permissions -xzf verification.tar.gz -C verified-input
-cp actrium-os-0.1.0-alpha.2-x86_64.qcow2 verified-input/
+cp actrium-os-0.1.0-alpha.9-x86_64.qcow2 verified-input/
 ```
 
 Create a second private TOML file with `[run]` from the build example,
@@ -201,7 +189,7 @@ release_sha256 = "<approved release.json digest>"
 
 Use `./actrium-os inspect --config "$VERIFY_CONFIG"` for a candidate
 table containing only the verification inputs. Compare it with the
-trusted key, certificate, emulator and optional exclusion-file records
+trusted key, emulator and optional exclusion-file records
 and add the approved `[digests]` to the verification plan. Then run
 
 ```sh
@@ -211,11 +199,11 @@ and add the approved `[digests]` to the verification plan. Then run
 This command needs no signing keys or build inputs. It authenticates
 the signed manifests and inventories, reconstructs the sparse RAW
 disk when omitted, verifies the GPT, UKI and both dm-verity trees,
-extracts and checks both payloads offline, and repeats the 12
+extracts and checks both payloads offline, and repeats the 11
 [baseline boot checks](README.md#disposable-boots). It does not issue new
 delegations or repeat the build-only provisioning boots. Reserve enough
 free space for the extracted trees, the sparse virtual disk and temporary
-QEMU data. The GPT capacity is at least 20 GiB and rounds up to a whole
+QEMU data. The GPT capacity is at least 64 GiB and rounds up to a whole
 GiB when larger partition payloads require it. Check the signed
 `capacity` before allocating storage. A transport checksum alone cannot establish
 authenticity, successful boot, native attestation or authorization.
@@ -223,8 +211,7 @@ authenticity, successful boot, native attestation or authorization.
 ## Native handoff
 
 The guest has no operator console login, SSH server, default network
-authorization or application assignment. Match firmware trust to the
-actual certificate. Follow the [signed provisioning procedure](../PROVISIONING.md)
+authorization or application assignment. Verify the measured EFI application against the signed release. Follow the [signed provisioning procedure](../PROVISIONING.md)
 and [native canary checks](README.md#native-cutover-gate) on a new machine.
 External provisioning media has its own authorization lifetime and must
 remain outside release assets. Fresh hardware evidence must cover that boot. Reusing

@@ -590,14 +590,39 @@ mod linux {
 
     pub(super) fn run<T>(endpoint: Ipv4Addr, request: impl FnOnce() -> Result<T>) -> Result<T> {
         ensure!(unicast(endpoint), "invalid metadata destination");
+        eprintln!("ACTRIUM_USER_DATA stage=initial-link");
         let mut uplink = Uplink::new()?;
-        let result = (|| {
+        let result: Result<T> = (|| {
+            eprintln!("ACTRIUM_USER_DATA stage=dhcp");
             let lease = uplink.acquire(endpoint)?;
+            eprintln!("ACTRIUM_USER_DATA stage=restrict");
             uplink.restrict(&lease)?;
+            eprintln!("ACTRIUM_USER_DATA stage=exchange");
             let answer = request()?;
+            eprintln!("ACTRIUM_USER_DATA stage=recheck");
             uplink.verify(&lease)?;
             Ok(answer)
         })();
+        if let Err(ref error) = result {
+            let category = match error.to_string().as_str() {
+                "unexpected preexisting route" => "route-present",
+                "bootstrap network command failed" => "network-command",
+                "metadata request refused" => "http-refused",
+                "unexpected metadata protocol" => "http-protocol",
+                "invalid metadata header" => "header",
+                "unsupported metadata response" => "response-framing",
+                "unexpected metadata connection" => "connection-header",
+                "incomplete metadata response" => "length",
+                "metadata token unavailable" => "token-unavailable",
+                "bootstrap DHCP timeout" => "dhcp-timeout",
+                "DHCP assigned external routes" => "dhcp-routes",
+                "stale or inconsistent DHCP lease" => "lease",
+                "empty metadata response" => "empty-response",
+                _ => "other",
+            };
+            eprintln!("ACTRIUM_USER_DATA result=failed category={category}");
+        }
+        eprintln!("ACTRIUM_USER_DATA stage=cleanup");
         uplink.close()?;
         result
     }

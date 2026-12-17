@@ -86,6 +86,7 @@ def driver_map():
         "LICENSE": None,
         "nvidia-smi": "usr/bin/nvidia-smi",
         "nvidia-modprobe": "usr/bin/nvidia-modprobe",
+        "nvidia-persistenced": "usr/bin/nvidia-persistenced",
         **{name: f"{LIB}/{name}" for name in driver_payloads()},
         **{f"firmware/{name}": f"usr/lib/firmware/nvidia/{VERSION}/{name}"
            for name in ("gsp_ga10x.bin", "gsp_tu10x.bin")},
@@ -205,15 +206,6 @@ def sources(directory, dest):
             pass
 
 
-def module_parts(data):
-    require(data.endswith(MAGIC) and len(data) > len(MAGIC) + 12, "unsigned module")
-    body = data[:-len(MAGIC)]
-    length = int.from_bytes(body[-4:], "big")
-    require(body[-12:-4] == b"\x00\x00\x02" + bytes(5) and 0 < length < len(body) - 12,
-            "invalid kernel signature frame")
-    return body[:-12-length], body[-12-length:-12]
-
-
 def checked(cmd, **kwargs):
     subprocess.run(cmd, check=True, timeout=60, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL, env=ENV, **kwargs)
@@ -223,9 +215,6 @@ def modules(args, records):
     # Reconstruct the same relative-path/mode/hash commitment as actrium-os inspect.
     before = hashlib.sha256()
     with ExitStack() as stack:
-        cert = stack.enter_context(verified(args.cert, args.cert_sha256, MIB))
-        require(cert.read().count(b"-----BEGIN CERTIFICATE-----") == 1, "invalid signing anchor")
-        cert.seek(0)
         originals = {name: stack.enter_context(verified(args.modules / name, limit=128 * MIB))
                      for name in MODULES}
         for name, original in originals.items():
@@ -238,21 +227,14 @@ def modules(args, records):
             rel = f"usr/lib/modules/{KERNEL}/updates/{name}"
             with verified(args.root / rel, limit=128 * MIB) as module:
                 raw = module.read()
-            payload, signature = module_parts(raw)
+            require(not raw.endswith(MAGIC), "unexpected module signature")
             with os.fdopen(os.memfd_create("stripped"), "w+b") as output:
                 target = f"/proc/self/fd/{output.fileno()}"
                 checked(["/usr/bin/strip", "--strip-debug", "-o", target,
                          f"/proc/self/fd/{original.fileno()}"],
                         pass_fds=(output.fileno(), original.fileno()))
                 output.seek(0)
-                require(output.read() == payload, "module does not match approved build")
-                output.seek(0)
-                # The reviewed public certificate itself is the trust anchor.
-                # -nointern excludes every signer supplied by the CMS object.
-                checked(["/usr/bin/openssl", "cms", "-verify", "-binary", "-inform", "DER",
-                         "-content", target, "-certfile", f"/proc/self/fd/{cert.fileno()}",
-                         "-nointern", "-noverify"],
-                        input=signature, pass_fds=(output.fileno(), cert.fileno()))
+                require(output.read() == raw, "module does not match approved build")
             records[rel] = sha(raw)
 
 
@@ -270,7 +252,7 @@ def prepare(args, dest):
         (dest / f"{name}-copyright").write_bytes(notice)
     modules(args, records)
     sources(args.sources, dest)
-    require(len(records) == 18, "incomplete inventory")
+    require(len(records) == 19, "incomplete inventory")
     for name in ("dev/build-modules.sh", "dev/stage.py", "runtime.toml", "VENDOR-MATERIALS.md"):
         path = HERE.parent / name
         with verified(path) as f:
@@ -306,9 +288,8 @@ def export(args, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("root", "installer", "debs", "sources", "modules", "cert", "output"):
+    for key in ("root", "installer", "debs", "sources", "modules", "output"):
         parser.add_argument("--" + key, type=Path, required=True)
-    parser.add_argument("--cert-sha256", required=True)
     parser.add_argument("--modules-sha256", required=True)
     args = parser.parse_args()
     os.umask(0o077)

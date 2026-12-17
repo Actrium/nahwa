@@ -28,7 +28,7 @@ class ExportTests(unittest.TestCase):
             file.write_text(name)
 
     def publish(self):
-        export.export(self.source, self.out, None, None, "ab" * 32, ())
+        export.export(self.source, self.out, None, "ab" * 32, ())
 
     def test_excludes_aliases_even_for_allowed_filenames(self):
         path = self.source / "inputs.json"
@@ -153,7 +153,7 @@ class ExportTests(unittest.TestCase):
         with patch("export.readback"), patch("export.init_entries", return_value={}):
             def verify():
                 write("inputs.json", inputs)
-                export.verify(self.source, None, None, work, needles=(b"private-marker",))
+                export.verify(self.source, None, work, needles=(b"private-marker",))
 
             self.assertEqual(len(export.COMPONENTS), 9)
             verify()

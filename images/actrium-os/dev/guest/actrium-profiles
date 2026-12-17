@@ -15,7 +15,7 @@ if [ "$1" = runtime ]; then
     option=$("$exe" --version)
     test "$option" = "$version"
 else
-    test "$version" = 'actr @OS_VERSION@ (service runtime)'
+    test "$version" = 'actr @RUNTIME_VERSION@ (service runtime)'
 fi
 allows() {
     group=$1 command=$2

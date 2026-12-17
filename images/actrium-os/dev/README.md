@@ -2,13 +2,13 @@
 
 For routine operation use the [single build and verification entry point](PRERELEASE.md).
 The instructions here prepare trusted inputs for Actrium OS
-`0.1.0-alpha.2` and describe the checks that still need hardware.
+`0.1.0-alpha.9` and describe the checks that still need hardware.
 Never attach a development disk, shell
 key, test fixture or enrollment token to a release.
 
 ## Boot contract
 
-UEFI starts the signed UKI. [Early userspace](init) validates boot
+UEFI starts the unsigned UKI. [Early userspace](init) validates boot
 parameters and partition selection, then mounts both read-only
 dm-verity filesystems. It checks the detached Actrium Runtime signature
 and its expected manifest digest before switching to systemd.
@@ -26,8 +26,8 @@ Use a dedicated Ubuntu 24.04 x86-64 worker with Python 3.12 or later,
 APT, the Ubuntu archive keyring, systemd, user and mount namespaces,
 Bubblewrap, binutils, patchelf, kmod, zstd, squashfs-tools, cryptsetup,
 cpio, GPT and FAT inspection tools, `sgdisk`, `mkfs.ext4`, util-linux
-(including `setpriv`), OpenSSL 3 and sbsigntool. The pinned tools tree supplies matching kernel assets,
-systemd-repart, filesystem formatters, ukify and its signing tools.
+(including `setpriv`), OpenSSL 3. The pinned tools tree supplies matching kernel assets,
+systemd-repart, filesystem formatters, ukify and GCC for the NVML probe.
 The isolated QEMU suite uses QEMU x86-64, qemu-img, virt-fw-vars and a
 matching pair of 4 MiB OVMF firmware and variable templates.
 
@@ -182,14 +182,14 @@ forwarded port or option for a host data disk.
 
 | Path | Cases | Required result |
 | --- | --- | --- |
-| Build and verify | Two Secure Boot starts on NVMe and VirtIO | Confirm firmware enforcement, verity, local readiness and an unenrolled, offline boot. |
-| Build and verify | Six Secure Boot rejection cases | Reject a damaged UKI, root, Runtime or Runtime hash tree, a missing Runtime partition and a duplicate root label. |
-| Build and verify | Four direct-kernel cases | Reject an incorrect digest, offset, repeated parameter or invalid Runtime signature at the expected layer. |
-| Build only | One restart scenario spanning two Secure Boot starts | `prepared` on a new synthetic volume, then `resumed` on the same data and configuration disks. |
+| Build and verify | Two UEFI starts on NVMe and VirtIO | Confirm verity, local readiness and an unenrolled, offline boot. |
+| Build and verify | Five UEFI rejection cases | Reject a damaged root, Runtime or Runtime hash tree, a missing Runtime partition and a duplicate root label. |
+| Build and verify | Four embedded UKI fault cases | Reject an incorrect digest, offset, repeated parameter or invalid Runtime signature at the expected layer. |
+| Build only | One restart scenario spanning two UEFI starts | `prepared` on a new synthetic volume, then `resumed` on the same data and configuration disks. |
 | Build only | Four authorization failures | Reject a changed signature, expired grant, wrong signing authority or wrong OS root. Require `denied` and networking off. |
 | Build only | Six storage cases | A missing disk, a null volume authorization, an unformatted disk, insufficient space, a changed volume identity and unrelated existing data must all yield `prepared-storage-offline`. |
 
-Both paths run **12 baseline boots**. A new build adds **12 Secure Boot
+Both paths run **11 baseline boots**. A new build adds **12 UEFI
 starts across 11 scenarios** in [the provisioning suite](provision_probe.py).
 For attached disks that
 must remain untouched, check zero QMP writes and discards, unchanged
@@ -242,7 +242,7 @@ library and issues the sole live decision.
 
 1. Provision a new UEFI canary with the approved firmware, disk and
    public keys. Keep existing guests and data disks untouched.
-2. Confirm Secure Boot, exact boot parameters, kernel, both integrity
+2. Confirm the [TDX boot evidence](../../../docs/measured-boot.md), exact boot parameters, kernel, both integrity
    mappings and service checks through captured boot output. The image
    has no interactive console or SSH login. An independently authorized
    diagnostic mechanism can run the [read-only local check](check-native.sh)

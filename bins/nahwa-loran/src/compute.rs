@@ -84,6 +84,10 @@ struct Reference {
     mrtd: String,
     rtmrs: [String; 4],
     ccel_digest: String,
+    uki_pe_sha384: String,
+    kernel_pe_sha384: String,
+    load_options_sha384: String,
+    initrd_sha384: String,
     service_td: String,
     device_digest: String,
 }
@@ -200,6 +204,12 @@ pub(super) async fn serve(config: &Path, dir: &Path, vendor: &Path, operator: &s
             pccs_url: endorsements.collateral_origin,
         },
         deployment.reference,
+        [
+            hex_bytes(&reference.uki_pe_sha384)?,
+            hex_bytes(&reference.kernel_pe_sha384)?,
+            hex_bytes(&reference.load_options_sha384)?,
+            hex_bytes(&reference.initrd_sha384)?,
+        ],
     )?);
     let conn = |path: &Path| {
         SqliteConnectOptions::new()
