@@ -1,6 +1,6 @@
 # Updating Actrium OS and its embedded Runtime
 
-Actrium OS `0.1.0-alpha.9` and the embedded Hyper Runtime
+Actrium OS `0.1.0-alpha.10` and the embedded Hyper Runtime
 `0.1.0-alpha.2` ship in one signed release with an unsigned UEFI application. To change the Runtime,
 Agent, Launcher, Provisioner or another measured system component,
 build and qualify a complete OS image. Keep the running instance and

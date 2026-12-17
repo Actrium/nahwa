@@ -52,7 +52,7 @@ An operator-enabled `actr confidential evidence inspect` checks framing and expe
 
 ## M6 · Actrium OS
 
-The Actrium OS 0.1.0-alpha.9 candidate path assembles Ubuntu 24.04 offline through mkosi 26 with an unsigned UKI, separate OS and Runtime integrity, nine approved component pins and signed disk readback. Exercise NVMe and virtio UEFI boot and negative boot inputs using `actrium-os-0.1.0-alpha.9-x86_64.qcow2` and its verification inputs. The embedded Runtime has a separate signature and read-only partition. Changes require complete OS replacement. Verify the 11 baseline boots and the build-only provisioning suite separately from native canary enrollment and physical accelerator checks.
+The Actrium OS 0.1.0-alpha.10 candidate path assembles Ubuntu 24.04 offline through mkosi 26 with an unsigned UKI, separate OS and Runtime integrity, nine approved component pins and signed disk readback. Exercise NVMe and virtio UEFI boot and negative boot inputs using `actrium-os-0.1.0-alpha.10-x86_64.qcow2` and its verification inputs. The embedded Runtime has a separate signature and read-only partition. Changes require complete OS replacement. Verify the 11 baseline boots and the build-only provisioning suite separately from native canary enrollment and physical accelerator checks.
 
 The Rust `nahwa-provision` entry point verifies two signatures on the [configuration disk](../images/actrium-os/PROVISIONING.md). Storage availability is independent of registration. Without a usable authorized volume, require fresh enrollment material after a cold boot, zero advertised storage, no profiles and no broker. Enable deployments only on an authorized service volume. [Build and verification procedure](../images/actrium-os/dev/PRERELEASE.md)
 

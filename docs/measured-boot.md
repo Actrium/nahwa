@@ -1,6 +1,6 @@
 # TDX direct boot qualification
 
-Alpha.9 is an experimental unsigned UEFI profile. The release signature and
+Alpha.10 uses an experimental unsigned UEFI application. The release signature and
 Runtime signature are mandatory. An unapproved guest can execute before a
 remote decision. Never provision persistent secrets, assign a protected
 workload or trust an Agent solely because its OS readiness marker appeared.

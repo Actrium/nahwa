@@ -1,6 +1,6 @@
 # Authorizing a serving session
 
-**Integration status.** The standalone Service path uses the SDK pinned on main. The Alpha.9 tag predates v2 approvals. Rebuild and qualify the image before deployment. Qualify this path with fresh operator approvals and an independently authenticated client on a non-debug installation.
+**Integration status.** Alpha.10 includes the standalone Service path. Replace Alpha.9 approvals and deployment signatures with v2 approvals and matching signatures before deployment. Qualify this path with fresh operator approvals and an independently authenticated client on a non-debug installation.
 
 ## Service approval
 

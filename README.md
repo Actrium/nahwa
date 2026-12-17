@@ -4,9 +4,9 @@
 
 Nahwa runs signed Actrium OCI services inside a confidential VM. Its Rust launcher checks the deployment and archive, assigns one accelerator and starts the Guest under Syd. Loran Verifier decides whether that specific Guest may read the model and whether a peer may open an encrypted session. The Service can reach readiness without any caller online.
 
-**Current scope** · Linux x86-64, Intel TDX and one confidential NVIDIA H20. The policy covers approved public data. Private models, confidential prompts and key release are outside this scope. Actrium OS `0.1.0-alpha.9` ships with a signed Runtime, Hyper, ASP Agent and launcher. Native CVM qualification and binary distribution review remain open.
+**Current scope** · Linux x86-64, Intel TDX and one confidential NVIDIA H20. The policy covers approved public data. Private models, confidential prompts and key release are outside this scope. Actrium OS `0.1.0-alpha.10` ships with a signed Runtime, Hyper, ASP Agent and launcher. Native CVM qualification and binary distribution review remain open.
 
-**Standalone Service integration on main** uses the pinned public SDK and requires fresh v2 approvals. The Alpha.9 tag predates this integration. Build and qualify a new image before enabling it. See [Service approval and serving sessions](docs/serving-sessions.md) before preparing an assignment.
+**New in Alpha.10** · A signed OCI Service can reach readiness without a Front package or an online caller. Hyper checks the caller and serving grant for each request. The launcher rejects workload libraries that shadow approved GPU drivers. Deployments moving from Alpha.9 need fresh v2 approvals and new measurements. See [Service approval and serving sessions](docs/serving-sessions.md) before preparing an assignment.
 
 ## How a request reaches the Guest
 
@@ -85,7 +85,7 @@ images/actrium-os/actrium-os verify --config "$VERIFY_CONFIG"
 
 The [signed first-boot configuration](images/actrium-os/PROVISIONING.md) delegates enrollment to a separate operator. Without usable storage, a valid invitation can register the Agent with zero capacity. It cannot start a workload. Existing disks are never formatted automatically. The image contains no business archives, application weights or SSH credentials. Upgrade the host components by replacing the OS disk. ASP changes only application deployments.
 
-The builder checks the disk independently and runs isolated QEMU boots and tamper cases before exporting `actrium-os-0.1.0-alpha.9-x86_64.qcow2`, `verification.tar.gz` and `SHA256SUMS`. These checks cover the image and boot chain. Only a separate [native canary](images/actrium-os/PROVISIONING.md) can establish confidential boot and hardware evidence for that image. Reviewed binaries belong in [GitHub Releases](https://github.com/Actrium/nahwa/releases) after redistribution approval.
+The builder checks the disk independently and runs isolated QEMU boots and tamper cases before exporting `actrium-os-0.1.0-alpha.10-x86_64.qcow2`, `verification.tar.gz` and `SHA256SUMS`. These checks cover the image and boot chain. Only a separate [native canary](images/actrium-os/PROVISIONING.md) can establish confidential boot and hardware evidence for that image. Reviewed binaries belong in [GitHub Releases](https://github.com/Actrium/nahwa/releases) after redistribution approval.
 
 GitHub Actions builds tagged releases from digest-pinned public inputs and a verified download cache. Set [`OS_RELEASE_KEY_B64`](docs/github-release.md#signing-keys) to the Base64 body of the Ed25519 private key before [publishing a version](docs/github-release.md#publish-a-version).
 

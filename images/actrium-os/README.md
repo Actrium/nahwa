@@ -1,6 +1,6 @@
 # Actrium OS
 
-Actrium OS **0.1.0-alpha.9** is an x86-64 Ubuntu 24.04 LTS guest for a confidential VM. Its
+Actrium OS **0.1.0-alpha.10** is an x86-64 Ubuntu 24.04 LTS guest for a confidential VM. Its
 **unenrolled prerelease** boots through an unsigned Unified Kernel Image
 (UKI) and verifies separate OS and Actrium Runtime filesystems. It has no
 administrative login, service assignment, model, device lease or preloaded

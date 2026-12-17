@@ -344,7 +344,7 @@ class SignedFileSetTests(unittest.TestCase):
             self.verify()
 
     def test_release_pins_both_os_and_embedded_runtime(self):
-        self.assertEqual(preview.OS_VERSION, "0.1.0-alpha.9")
+        self.assertEqual(preview.OS_VERSION, "0.1.0-alpha.10")
         self.assertEqual(preview.RUNTIME_VERSION, "0.1.0-alpha.2")
         for name in ("os_version", "runtime_version", *RUNTIME_ABI):
             original = self.release[name]

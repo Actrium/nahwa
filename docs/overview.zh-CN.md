@@ -4,10 +4,12 @@
 
 Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actrium 提供签名包、OCI IPC、调度和 Realm 身份等通用接口。Loran Verifier 根据当前部署、租约、身份和证据作出准入决定。首个硬件配置面向 Linux x86-64、TDX 和一张独占的 NVIDIA H20 机密计算加速卡。[架构与依赖](architecture.md)
 
+Alpha.10 支持独立启动 OCI Service，无需预装 Front 包或等待调用方上线。实际请求仍须通过调用方认证和会话授权。由 Alpha.9 迁移时，请为新的镜像度量和部署重新签发 [v2 审批](serving-sessions.md)。
+
 ## 实施顺序
 
 1. 在获准的 Linux CVM 上验收签名 OCI、远程证明和加密服务。验证 ASP 分配、启动器隔离、真实 Actor 持钥证明、无调用方时的服务就绪、调用方认证、模型读取、推理、续期、撤销和清理。[第一阶段](qualification.md#phase-1-end-to-end-remote-attestation)
-2. 使用 Ubuntu 24.04 和 mkosi 26 构建 Actrium OS 0.1.0-alpha.9。读回签名镜像并完成隔离启动验证，再在独立原生 CVM 上重新注册、批准新的度量基线和复跑验收。[第二阶段](qualification.md#phase-2-actrium-os-migration) · [中文构建方案](actrium-os-build.zh-CN.md)
+2. 使用 Ubuntu 24.04 和 mkosi 26 构建 Actrium OS 0.1.0-alpha.10。读回签名镜像并完成隔离启动验证，再在独立原生 CVM 上重新注册、批准新的度量基线和复跑验收。[第二阶段](qualification.md#phase-2-actrium-os-migration) · [中文构建方案](actrium-os-build.zh-CN.md)
 
 能力验收可以在本地生成合成输入。测试数据、输出和验收记录保留在受控环境中。[验收方法](qualification.md)
 

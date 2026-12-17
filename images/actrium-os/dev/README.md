@@ -2,7 +2,7 @@
 
 For routine operation use the [single build and verification entry point](PRERELEASE.md).
 The instructions here prepare trusted inputs for Actrium OS
-`0.1.0-alpha.9` and describe the checks that still need hardware.
+`0.1.0-alpha.10` and describe the checks that still need hardware.
 Never attach a development disk, shell
 key, test fixture or enrollment token to a release.
 

@@ -5,7 +5,7 @@ The [operator guide](dev/PRERELEASE.md) describes the supported
 `./actrium-os verify --config "$VERIFY_CONFIG"` commands.
 Use [runtime.toml](runtime.toml) as the reviewed build contract.
 The output is an unenrolled UEFI candidate for a separate canary.
-Actrium OS `0.1.0-alpha.9` embeds Runtime `0.1.0-alpha.2`. The Runtime
+Actrium OS `0.1.0-alpha.10` embeds Runtime `0.1.0-alpha.2`. The Runtime
 has its own signed manifest and integrity mapping. The complete OS disk
 is the only upgrade unit. Native acceptance remains open. Reviewed source
 may be public. The executable artifacts remain private development inputs.

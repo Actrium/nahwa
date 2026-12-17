@@ -49,7 +49,7 @@ first accepted CSR. A locally restored disk cannot grant workload access.
 
 1. Independently [verify the OS release](dev/PRERELEASE.md#reverify-a-download)
    and qualify its [measured boot chain](../../docs/measured-boot.md) on the canary. Use the complete
-   Actrium OS `0.1.0-alpha.9` disk with its own embedded and separately
+   Actrium OS `0.1.0-alpha.10` disk with its own embedded and separately
    signed Runtime. It boots offline without provisioning media.
 2. Issue a **separate read-only configuration disk** as described below.
    The control plane must present both the entire device and its partition
@@ -319,8 +319,8 @@ provisioned, root-owned `control/service-client/identity.json` must contain the
 matching managed Service credential. Protect it from Agent and Guest writes.
 The launcher passes this secret to Hyper via systemd credentials.
 
-The proposed [standalone Service path](../../docs/serving-sessions.md) requires
-the matching SDK, a new signed OS and fresh approvals. Use one Service in the
+The [standalone Service path](../../docs/serving-sessions.md) in Alpha.10 requires
+the matching SDK, verified image measurements and fresh approvals. Use one Service in the
 invite-only Profile and sign the release under `actrium/asp-local-release/2`.
 Bind `rpc_sha256` to the exact contract bytes. Match the signed Profile’s
 `service_caller` to the release and workload policy `caller_type`. Keep the session signer's private key off the deployment host.
