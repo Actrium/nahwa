@@ -6,7 +6,11 @@ use issuer::{
     signer_client_wrapper::SignerClientWrapper,
 };
 use signer::GrpcClientConfig;
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::Path,
+};
 
 pub(super) async fn authority(config: &Path, realm: &str) -> Result<(AppProfiles, [u8; 32])> {
     let audience = parse_realm_name(realm)?.domain().to_owned();
@@ -195,6 +199,12 @@ pub(super) async fn serve(
             && endorsements.missing_expiry_deployment.as_ref() == Some(&scope),
     };
     let records = root.join("records");
+    let appraisal = root.join("appraisal");
+    match fs::DirBuilder::new().mode(0o700).create(&appraisal) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
     let provider = Arc::new(Hardware::new(
         Config {
             nvattest: PinnedFile {
@@ -206,7 +216,7 @@ pub(super) async fn serve(
                 sha256: hex_bytes(&endorsements.lib_sha256)?,
             },
             service_td: Some(hex_bytes(&reference.service_td)?),
-            work_dir: records.clone(),
+            work_dir: appraisal,
             pccs_url: endorsements.collateral_origin,
         },
         deployment.reference,
