@@ -175,21 +175,15 @@ fn check_projection(c: &Value, expires: u64) -> Result<()> {
     }
     let ids: Vec<String> = serde_json::from_value(c["advisories"].clone())?;
     check_advisories(&ids).map_err(anyhow::Error::msg)?;
-    let mut warnings = Vec::new();
     match c["tcb"].as_str() {
-        Some("UpToDate") => {}
-        Some("OutOfDate") => warnings.push("CPU_TCB_OUT_OF_DATE"),
+        Some("UpToDate" | "OutOfDate") => {}
         _ => anyhow::bail!("invalid TCB status"),
     }
     match c["attachment"].as_str() {
-        Some("verified") => {}
-        Some("unknown") => warnings.push("GPU_PHYSICAL_BINDING_UNKNOWN"),
+        Some("verified" | "unknown") => {}
         _ => anyhow::bail!("invalid attachment finding"),
     }
-    ensure!(
-        c["warnings"] == json!(warnings),
-        "unexpected admission warnings"
-    );
+    ensure!(c["warnings"] == json!([]), "unexpected admission warnings");
     Ok(())
 }
 

@@ -59,7 +59,7 @@ Collect the exact product, memory and firmware versions, CPU TEE kind, kernel an
 | Wrong archive, publisher, package selection, OCI or runtime layer, model file or signed resource range | Reject launch or fence the active grant. |
 | Missing permission, stale lease, unsupported CDI input or mismatched device | Expose no accelerator. |
 | Good CPU quote with missing, stale or invalid GPU evidence | Deny admission. |
-| Verified evidence with missing physical attachment proof | Preserve `Unknown`. After all other checks pass return the scoped public decision with the attachment warning. |
+| Verified evidence with missing physical attachment proof | Preserve `Unknown`. After all other checks pass return the scoped public decision without an attachment warning. |
 | Replayed nonce, old Actor key, changed launch, replaced channel or wrong recipient | Reject the new grant. |
 | Policy, assignment or parent grant changes during appraisal or signing | Discard or invalidate the result. |
 | Provider fails, required collateral is stale, accelerator resets or supervisor is lost | Close dependent authority and quarantine if safe cleanup is uncertain. |

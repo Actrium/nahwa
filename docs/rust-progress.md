@@ -46,7 +46,7 @@ The launcher inherits Actrium’s 128 GiB archive and 256 GiB expanded-layer cei
 
 ## M5 · Appraisal and Loran
 
-The Nahwa composition of Loran injects the Rust appraiser into the public optional compute Verifier. The hardware path validates original challenged evidence and matching approved references. Loran remains the sole issuer of signed admission. Use the `default-v1` acceptance matrix to check both warnings and their order when authenticated CPU status is `OutOfDate` and attachment is `Unknown`.
+The Nahwa composition of Loran injects the Rust appraiser into the public optional compute Verifier. The hardware path validates original challenged evidence and matching approved references. Loran remains the sole issuer of signed admission. Use the `default-v1` acceptance matrix to check that `UpToDate` and `OutOfDate` yield the same decision and that an unknown attachment is retained without a warning.
 
 An operator-enabled `actr confidential evidence inspect` checks framing and expected digests. `evidence verify` runs hardware diagnostics. `evidence audit` checks signed projections and their linkage. Only live Loran can issue a grant. Qualify managed serving, renewal, revocation and cleanup against the selected Runtime. [Decision and evidence boundaries](loran-verifier.md)
 

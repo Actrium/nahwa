@@ -47,10 +47,10 @@ The verifier evaluates required evidence once per challenge and applies one deci
 | Authenticated CPU TCB | Physical attachment | Decision | Warnings in order |
 | --- | --- | --- | --- |
 | `UpToDate` | `Verified` | `ALLOW` | None |
-| `UpToDate` | `Unknown` | `ALLOW` | `GPU_PHYSICAL_BINDING_UNKNOWN` |
-| `OutOfDate` | `Verified` | `ALLOW` | `CPU_TCB_OUT_OF_DATE` |
-| `OutOfDate` | `Unknown` | `ALLOW` | `CPU_TCB_OUT_OF_DATE`, `GPU_PHYSICAL_BINDING_UNKNOWN` |
+| `UpToDate` | `Unknown` | `ALLOW` | None |
+| `OutOfDate` | `Verified` | `ALLOW` | None |
+| `OutOfDate` | `Unknown` | `ALLOW` | None |
 
-Authenticated advisory IDs remain in the signed result. Reject malformed or duplicate IDs. New valid IDs do not by themselves change admission. Missing attachment evidence preserves `Unknown`. Failed vendor status, stale collateral, unapproved measurements and contradicted attachment fail the associated check.
+The authenticated CPU TCB status and advisory IDs remain in the signed result. The policy treats `UpToDate` and `OutOfDate` identically for decisions and warnings. Reject malformed or duplicate IDs. Missing attachment evidence preserves the signed `Unknown` finding without emitting a warning. Failed vendor status, stale collateral, unapproved measurements and contradicted attachment fail the associated check.
 
-A missing GPU OCSP expiry requires an explicitly approved exception tied to the exact deployment and its authorized development scope. The GPU OCSP status must still verify successfully. Record use of the exception separately from the two hardware warnings. Loran signs the result and the Guest-facing projection of the same admission. Receipts bind `default-v1`, measured facts, warnings, the specific request and current assignment. The policy only admits the approved public scope. Private prompts, private models and key release are outside it.
+A missing GPU OCSP expiry requires an explicitly approved exception tied to the exact deployment and its authorized development scope. The GPU OCSP status must still verify successfully. Record use of the exception in the signed findings. Loran signs the result and the Guest-facing projection of the same admission. Receipts bind `default-v1`, measured facts, warnings, the specific request and current assignment. The policy only admits the approved public scope. Private prompts, private models and key release are outside it.

@@ -151,18 +151,18 @@ Loran evaluates the required evidence once per challenged request and produces o
 | Verified CPU TCB status | Physical attachment coverage | Decision after all other checks pass | Exact warnings in order |
 | --- | --- | --- | --- |
 | `UpToDate` | `Verified` | `ALLOW` | None |
-| `UpToDate` | `Unknown` | `ALLOW` | `GPU_PHYSICAL_BINDING_UNKNOWN` |
-| `OutOfDate` | `Verified` | `ALLOW` | `CPU_TCB_OUT_OF_DATE` |
-| `OutOfDate` | `Unknown` | `ALLOW` | `CPU_TCB_OUT_OF_DATE`, `GPU_PHYSICAL_BINDING_UNKNOWN` |
+| `UpToDate` | `Unknown` | `ALLOW` | None |
+| `OutOfDate` | `Verified` | `ALLOW` | None |
+| `OutOfDate` | `Unknown` | `ALLOW` | None |
 
-- [x] Accept authenticated `OutOfDate` alongside `UpToDate`.
+- [x] Apply the same decisions and warnings to authenticated `OutOfDate` and `UpToDate`.
 - [x] Accept `Unknown` physical attachment when all required evidence passes.
 - [ ] Require the latest CPU TCB as an admission condition.
 - [ ] Require independently verified physical attachment as an admission condition.
 
 Preserve the original authenticated advisory IDs in the signed result. The verifier checks the list format and rejects duplicates. Newly observed, valid advisory IDs remain admissible. Vendor revocation, stale collateral, unsupported statuses, invalid signatures, missing required observations, changed references and contradicted attachment fail the relevant check. Challenge-bound GPU evidence can establish device identity and protection state. Physical attachment requires independent evidence. `Unknown` preserves that gap.
 
-A missing GPU OCSP expiry requires a separate, explicitly approved exception tied to the exact deployment and approved development scope. The verifier still requires successful GPU OCSP status checks. The policy bounds grant lifetime by its verified inputs and records whether the missing-expiry exception applied. The exception does not change the two hardware warning rules or create a separate verdict.
+A missing GPU OCSP expiry requires a separate, explicitly approved exception tied to the exact deployment and approved development scope. The verifier still requires successful GPU OCSP status checks. The policy bounds grant lifetime by its verified inputs and records whether the missing-expiry exception applied. The authenticated attachment status remains in the signed assessment.
 
 The signed result binds `default-v1`, the observation values, warnings, purpose and current assignment. Older policy formats cannot authorize current sessions. `ALLOW` can admit the approved public model or public data under its exact scope. Private models, private prompts and key release remain outside the policy.
 

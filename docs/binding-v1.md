@@ -43,7 +43,7 @@ Hash the exact byte sequence carried by the GPU evidence field. Do not parse and
 
 The verifier selects the CPU and accelerator adapters from the approved profile before decoding. The injected Rust appraiser checks original signatures, endorsements, vendor status, collateral, boot replay and the requested binding. Loran independently checks the authenticated nonce, exact report data, measurements and the current assignment. A replay of a different live report fails the binding comparison.
 
-**Claim limit.** The two report challenges associate evidence with the request. Physical attachment requires an independent authenticated observation. Keep that dimension `Unknown` when evidence does not establish it. Under `default-v1`, successful required checks can authorize the approved public scope with a signed warning. [Admission matrix](loran-verifier.md#default-v1-admission)
+**Claim limit.** The two report challenges associate evidence with the request. Physical attachment requires an independent authenticated observation. Keep that dimension `Unknown` when evidence does not establish it. Under `default-v1`, successful required checks can authorize the approved public scope without an attachment warning. [Admission matrix](loran-verifier.md#default-v1-admission)
 
 ## Evidence checks
 
@@ -63,6 +63,6 @@ The public receipt signs a versioned result over the bound context, evidence and
 | Append one whitespace byte to the synthetic GPU input | The same GPU nonce, a different GPU digest and different CPU report data |
 | Replace the Actr key, recipient or session after challenge creation | Reject the stale binding before release |
 | Use the same valid submission after consuming the challenge | Reject the replay, including after restart. An authorized current lookup is a distinct operation. |
-| Pass authentic CPU and GPU reports without attachment evidence | Keep attachment `Unknown`. After the other required checks pass, return scoped `ALLOW` with `GPU_PHYSICAL_BINDING_UNKNOWN`. |
+| Pass authentic CPU and GPU reports without attachment evidence | Keep attachment `Unknown`. After the other required checks pass, return scoped `ALLOW` without an attachment warning. |
 
 For a locally generated ASCII-only fixture, compact UTF-8 JSON suffices to reconstruct the canonical array. Implementations use the shared canonicalization rules and enforce field semantics. Keep generated test inputs and outputs outside published materials.

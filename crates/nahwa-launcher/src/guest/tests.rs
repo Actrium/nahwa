@@ -41,7 +41,7 @@ fn trial(peer: &Peer, purpose: Purpose, n: u8, expires: u64) -> Value {
         "cpu_collateral_expires":expires,"gpu_collateral_expires":null,
         "gpu_expiry_exception":true,"gpu_ocsp_verified":true,
         "archive_digest":h(18),"findings":h(19),"advisories":["TEST-SA-99999"],
-        "warnings":["CPU_TCB_OUT_OF_DATE","GPU_PHYSICAL_BINDING_UNKNOWN"],
+        "warnings":[],
         "private_release":false,"gpu":"success","tcb":"OutOfDate","attachment":"unknown",
         "audience":if purpose==Purpose::RuntimeAdmission {"runtime-verifier"}else{"session-peer"},
         "state":h(12),"launch":h(13),"reference":h(14),"deployment":h(15),"policy":h(16),
@@ -224,24 +224,16 @@ fn guest_rejects_ambiguous_results_and_malformed_collateral() {
             .is_ok()
     };
     let base = trial(&p, purpose, 4, 600);
-    for (tcb, binding, warnings) in [
-        ("UpToDate", "verified", json!([])),
-        (
-            "UpToDate",
-            "unknown",
-            json!(["GPU_PHYSICAL_BINDING_UNKNOWN"]),
-        ),
-        ("OutOfDate", "verified", json!(["CPU_TCB_OUT_OF_DATE"])),
-        (
-            "OutOfDate",
-            "unknown",
-            json!(["CPU_TCB_OUT_OF_DATE", "GPU_PHYSICAL_BINDING_UNKNOWN"]),
-        ),
+    for (tcb, binding) in [
+        ("UpToDate", "verified"),
+        ("UpToDate", "unknown"),
+        ("OutOfDate", "verified"),
+        ("OutOfDate", "unknown"),
     ] {
         let mut claims = base.clone();
         claims["tcb"] = json!(tcb);
         claims["attachment"] = json!(binding);
-        claims["warnings"] = warnings;
+        claims["warnings"] = json!([]);
         assert!(signed_ok(&claims));
         claims["warnings"]
             .as_array_mut()

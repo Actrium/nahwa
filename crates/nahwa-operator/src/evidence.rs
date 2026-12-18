@@ -682,7 +682,7 @@ mod tests {
         });
         let facts = json!({
             "policy_version":"default-v1","tcb":"OutOfDate","advisories":["NEW-ADVISORY"],"decision":"ALLOW",
-            "warnings":["CPU_TCB_OUT_OF_DATE","GPU_PHYSICAL_BINDING_UNKNOWN"],"attachment":"unknown",
+            "warnings":[],"attachment":"unknown",
             "admission":assessment.admission.map(hex::encode),"previous":assessment.previous.map(hex::encode),
             "findings":hex::encode(assessment.findings_digest),"model_visibility":"public","private_release":false,
             "gpu":"success","gpu_ocsp_verified":true,"gpu_expiry_exception":true,"events":1,

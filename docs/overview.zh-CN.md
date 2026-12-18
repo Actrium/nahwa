@@ -38,11 +38,11 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 | 已认证 CPU TCB | 设备物理归属 | 决策 | 签名警告顺序 |
 | --- | --- | --- | --- |
 | `UpToDate` | `Verified` | `ALLOW` | 无 |
-| `UpToDate` | `Unknown` | `ALLOW` | `GPU_PHYSICAL_BINDING_UNKNOWN` |
-| `OutOfDate` | `Verified` | `ALLOW` | `CPU_TCB_OUT_OF_DATE` |
-| `OutOfDate` | `Unknown` | `ALLOW` | `CPU_TCB_OUT_OF_DATE`、`GPU_PHYSICAL_BINDING_UNKNOWN` |
+| `UpToDate` | `Unknown` | `ALLOW` | 无 |
+| `OutOfDate` | `Verified` | `ALLOW` | 无 |
+| `OutOfDate` | `Unknown` | `ALLOW` | 无 |
 
-签名结果保留已认证的安全公告。缺少必要证据、校验失败、硬件声明相互矛盾、证书撤销或授权过期时拒绝签发有效准入。GPU OCSP 必须返回经核验的有效状态。只有明确批准的特定开发部署才允许缺少其有效期。当前策略适用于获准的公开数据范围，私密提示、私密模型和密钥发放不在该范围内。
+签名结果保留已认证的 CPU TCB 状态和安全公告。策略对 `UpToDate` 和 `OutOfDate` 应用相同的准入规则。未知的设备物理归属仍作为签名观测保留。缺少必要证据、校验失败、硬件声明相互矛盾、证书撤销或授权过期时拒绝签发有效准入。GPU OCSP 必须返回经核验的有效状态。只有明确批准的特定开发部署才允许缺少其有效期。当前策略适用于获准的公开数据范围，私密提示、私密模型和密钥发放不在该范围内。
 
 ## 资源池注册和存储
 

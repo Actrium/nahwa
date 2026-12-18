@@ -34,12 +34,12 @@ The signed ZIP64 `.actr` carries the OCI layer, workload userspace, model index 
 
 ## Admission policy
 
-Loran produces a single `ALLOW` or `DENY` under `default-v1`. These two conditions are eligible for admission only after all mandatory checks succeed.
+Loran produces a single `ALLOW` or `DENY` under `default-v1`. Admission requires all mandatory checks to pass.
 
 | Authenticated observation | Signed warning | Meaning |
 | --- | --- | --- |
-| CPU TCB is `OutOfDate` | `CPU_TCB_OUT_OF_DATE` | The TEE can be enabled while its security version falls below the latest baseline. The result preserves the advisory IDs. |
-| Physical attachment is `Unknown` | `GPU_PHYSICAL_BINDING_UNKNOWN` | A valid GPU report does not establish physical co-location with the VM. |
+| CPU TCB is `OutOfDate` | None | The signed observation preserves the reported TCB status and advisory IDs. The policy treats `UpToDate` and `OutOfDate` identically. |
+| Physical attachment is `Unknown` | None | A valid GPU report does not establish physical co-location with the VM. |
 
 Missing or invalid evidence, stale challenges, invalid or revoked certificates, conflicting attachment claims and unauthorized devices fail closed. Enforcing only the latest TCB or requiring proven physical attachment is outside this version. [Decision matrix](docs/loran-verifier.md#default-v1-admission) · [Evidence binding](docs/binding-v1.md)
 
