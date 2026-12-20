@@ -12,9 +12,9 @@ url = "https://codeload.github.com/systemd/mkosi/tar.gz/{version}"
 sha256 = "dc45a20d3437738d7cbc8317b383ad4073d85832fad90f2793893eb6f0a433e8"
 
 [archives.sdk]
-version = "ff3a81ab47bc2e90e6b49ba47c45d1fc8facdadc"
+version = "59ba4c96de5914241f8e5fcc38d35a311c876678"
 url = "https://codeload.github.com/Actrium/actrium/tar.gz/{version}"
-sha256 = "d6281bcc272e53f9144e271d5eb4672fe25dbab7e04af81a51877f5385813adf"
+sha256 = "d054d38095bd581f2d09bbb66ae832c9163c00a7962f4044ef882a46ed048b11"
 
 [archives.dstack]
 version = "5c93a28b3ee73f0da5c74686d4d80425afcf78bf"

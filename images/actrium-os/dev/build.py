@@ -513,6 +513,7 @@ def build(args):
             "admission": "none",
             "boot_reference": boot_reference(out / "boot"),
             "private_release": False,
+            **({"debug_enabled": False} if args.prerelease else {}),
             "checksums": digest(out / "SHA256SUMS"),
             "partitions": partitions,
             "rootfs": root,

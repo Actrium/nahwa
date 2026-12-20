@@ -38,6 +38,7 @@ fn digest(s: &str) -> Result<[u8; 32]> {
 
 struct Authority {
     verifier: VerifyingKey,
+    requires_report: bool,
     model: [u8; 32],
     archive: [u8; 32],
     profile: u64,
@@ -197,7 +198,7 @@ fn operation(value: &Value) -> Result<&str> {
     let obj = value.as_object().context("invalid control frame")?;
     let op = value["op"].as_str().context("missing operation")?;
     let fields: &[&str] = match op {
-        "identity" => &["op"],
+        "identity" | "identity_without_report" => &["op"],
         "prove" => &["op", "context", "signature"],
         "authorize" => &["op", "claims", "assessment", "current", "signature"],
         "revoke" => &["op", "channel", "id"],
@@ -229,7 +230,10 @@ async fn client(socket: UnixStream, actor: ActrRef, authority: Arc<Authority>) -
         );
         let value = signed_json::parse(&buf)?;
         let reply = match operation(&value)? {
-            "identity" => {
+            "identity" if authority.requires_report && !actor.has_fresh_verifier_state() => {
+                json!({"pending":true})
+            }
+            "identity" | "identity_without_report" => {
                 let credential = actor
                     .session_state()
                     .context("no active identity")?
@@ -350,6 +354,7 @@ pub(super) async fn managed_service(
     let gate = Arc::new(SessionGate::default());
     let managed::Registration {
         actor,
+        requires_report,
         profile,
         model,
         archive,
@@ -359,6 +364,7 @@ pub(super) async fn managed_service(
         capabilities,
     } = managed::register(input, dir, shared.clone()).await?;
     let authority = Arc::new(Authority {
+        requires_report,
         verifier,
         model,
         archive,
@@ -449,6 +455,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[33; 32]);
         let now = now_ms();
         let authority = Authority {
+            requires_report: false,
             verifier: key.verifying_key(),
             profile: 7,
             hardware_profile: [5; 32],

@@ -49,6 +49,7 @@ impl Authority {
         Ok(ApprovedReleaseBaseline {
             version: snapshot.version,
             statement_sha256: snapshot.statement_sha256,
+            debug_enabled: snapshot.debug_enabled,
             provision_trust_sha256: snapshot.manifest_sha256,
             provision_trust: snapshot.manifest,
             inventory: snapshot.inventory,

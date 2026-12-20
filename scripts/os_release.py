@@ -280,6 +280,9 @@ def authenticate(work, tag, hashes):
             "runtime_verity_sha256": runtime["verity"]["hash"],
             "boot_reference": boot,
         }
+        if "debug_enabled" in release:
+            require(release["debug_enabled"] is False, "unexpected signed release mode")
+            data["debug_enabled"] = release["debug_enabled"]
         if release_has_trust:
             data[trust_field] = trust
         require(all(valid_hash(data[n], 256) for n in (

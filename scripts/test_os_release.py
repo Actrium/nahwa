@@ -187,6 +187,23 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(Error):
                 ci["verify_attestation"](work, self.tag, hashes)
 
+    def test_compact_attestation_preserves_only_the_explicit_non_debug_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, mode in (("legacy", ABSENT), ("non-debug", False)):
+                work = root / name
+                work.mkdir()
+                make_fixture(work, debug_enabled=mode)
+                statement = json.loads((work / "delivery/attestation.json").read_bytes())
+                if mode is ABSENT:
+                    self.assertNotIn("debug_enabled", statement)
+                else:
+                    self.assertIs(statement["debug_enabled"], False)
+            debug = root / "debug"
+            debug.mkdir()
+            with self.assertRaises(Error):
+                make_fixture(debug, debug_enabled=True)
+
     def test_reject_inconsistent_or_invalid_signed_provision_trust(self):
         good = "a1" * 32
         bad_values = (None, False, {}, [], "", "0" * 64, "A1" * 32,
@@ -243,7 +260,7 @@ class ReleaseTests(unittest.TestCase):
                 ci["verify_attestation"](work, self.tag, hashes)
 
 
-def make_fixture(work, *, release_trust=ABSENT, input_trust=ABSENT, raw_inputs=ABSENT):
+def make_fixture(work, *, release_trust=ABSENT, input_trust=ABSENT, raw_inputs=ABSENT, debug_enabled=ABSENT):
     """Generate a disposable release using synthetic inputs and a temporary key."""
     work.mkdir(parents=True, exist_ok=True)
     folder = work / "delivery"
@@ -306,6 +323,8 @@ def make_fixture(work, *, release_trust=ABSENT, input_trust=ABSENT, raw_inputs=A
                    "rootfs": {"hash": root}, "runtime": verity, "admission": "none", "boot_reference": boot}
         if release_trust is not ABSENT:
             release["provision_trust_sha256"] = release_trust
+        if debug_enabled is not ABSENT:
+            release["debug_enabled"] = debug_enabled
         parts["release.json"] = ci["canonical"](release)
         parts["release.sig"] = signer.sign(parts["release.json"])
         with tarfile.open(folder / "verification.tar.gz", "w:gz") as archive:

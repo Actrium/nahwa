@@ -361,7 +361,11 @@ impl Boot {
         self.check()?;
         Ok(package)
     }
-    pub(super) async fn start_relay(&self, pkg: &Package) -> Result<Arc<Relay>> {
+    pub(super) fn guest_log(&self, package: &Package) -> Result<bool> {
+        package.guest_log(self.approval.release.guest_log)
+    }
+
+    pub(super) async fn start_relay(&self, pkg: &Package, guest_log: bool) -> Result<Arc<Relay>> {
         let a = &self.accounts;
         Ok(Arc::new(
             Relay::start(relay::Launch {
@@ -373,6 +377,7 @@ impl Boot {
                 gid: a.hyper_gid,
                 guest_uid: a.guest_uid,
                 guest_gid: a.guest_gid,
+                guest_log,
                 relay_sha256: self.inventory.tool("actr")?,
                 deployment: &self.asp,
                 target_package: &self.deployment.package_ref,
@@ -390,7 +395,12 @@ impl Boot {
             .await?,
         ))
     }
-    pub(super) fn sandbox(&self, slot: &Slot, rt: &Runtime) -> Result<(sandbox::Launch, [u8; 32])> {
+    pub(super) fn sandbox(
+        &self,
+        slot: &Slot,
+        rt: &Runtime,
+        guest_log: bool,
+    ) -> Result<(sandbox::Launch, [u8; 32])> {
         let a = &self.accounts;
         let policy = self.root.join("control/guest.syd-3");
         let layout = bundle::Layout {
@@ -428,6 +438,7 @@ impl Boot {
                 uid: a.guest_uid,
                 gid: a.guest_gid,
                 approved,
+                guest_log,
                 pins,
             },
             digest,

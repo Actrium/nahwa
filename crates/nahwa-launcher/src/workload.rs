@@ -76,15 +76,18 @@ impl Running {
             "premature model exposure"
         );
         eprintln!("Runtime mounted. Model hidden pending verified admission");
+        let guest_log = b.guest_log(&package)?;
         let relay = self.relay.insert(
-            b.start_relay(&package)
+            b.start_relay(&package, guest_log)
                 .await
                 .context("managed runtime registration")?,
         );
         slot.check()?;
         let listener = GuestListener::bind(&b.run, a.guest_uid, a.guest_gid, &b.verifier)?;
         let devices = self.devices.insert(slot.private_devices(a.guest_uid)?);
-        let (spec, measurement) = b.sandbox(slot, runtime).context("authorized mount plan")?;
+        let (spec, measurement) = b
+            .sandbox(slot, runtime, guest_log)
+            .context("authorized mount plan")?;
         let sandbox = self
             .sandbox
             .insert(Sandbox::start(spec, devices).context("OCI supervisor startup")?);
@@ -112,6 +115,7 @@ impl Running {
             slot,
             measurement,
             host.sandbox.closed_network_policy()?,
+            host.sandbox.guest_log_capture()?,
         )
         .await
         .context("register live Service with Loran")?;

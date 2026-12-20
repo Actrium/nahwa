@@ -128,6 +128,33 @@ fn matches_signed_inventory_and_exclusive_profile() -> Result<()> {
 }
 
 #[test]
+fn guest_log_requires_both_request_and_release_approval() -> Result<()> {
+    let spec = workload();
+    let artifact = artifact();
+    let (manifest, index, pins) = fixture(&artifact, &spec)?;
+
+    assert!(!guest_log(&manifest, false)?);
+    assert!(!guest_log(&manifest, true)?);
+    validate_manifest(&manifest, &pins, &index)?;
+
+    let mut requested = manifest.clone();
+    requested
+        .host
+        .required_capabilities
+        .push(OCI_GUEST_LOG_CAPABILITY.into());
+    validate_manifest(&requested, &pins, &index)?;
+    assert!(guest_log(&requested, false).is_err());
+    assert!(guest_log(&requested, true)?);
+
+    requested
+        .host
+        .required_capabilities
+        .push(OCI_GUEST_LOG_CAPABILITY.into());
+    assert!(validate_manifest(&requested, &pins, &index).is_err());
+    Ok(())
+}
+
+#[test]
 fn requires_external_identity_and_resource_limits() -> Result<()> {
     let spec = workload();
     let mut a = artifact();

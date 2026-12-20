@@ -44,6 +44,7 @@ impl<'a> Auth<'a> {
         slot: &Slot,
         config: [u8; 32],
         closed_network_syd_policy: [u8; 32],
+        guest_log_capture: bool,
     ) -> Result<Self> {
         let d = &boot.deployment;
         let launch = Launch {
@@ -60,9 +61,28 @@ impl<'a> Auth<'a> {
             guest_dh: guest.dh(),
             sandbox: "syd-oci/1".into(),
             closed_network_syd_policy: Some(closed_network_syd_policy),
+            guest_log_capture: Some(guest_log_capture),
         };
         launch.digest(d).map_err(anyhow::Error::msg)?;
-        let service = control_request(&relay, &json!({"op":"identity"})).await?;
+        // Reporting is separate from admission. A fresh verified report enables
+        // Discovery assurance, while the compute verifier can still admit the
+        // verified public workload on its independently authenticated identity.
+        let service = match timeout(Duration::from_secs(8), async {
+            loop {
+                let identity = control_request(&relay, &json!({"op":"identity"})).await?;
+                if identity != json!({"pending":true}) {
+                    break Ok::<_, anyhow::Error>(identity);
+                }
+                boot.check()?;
+                slot.check()?;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        })
+        .await
+        {
+            Ok(identity) => identity?,
+            Err(_) => control_request(&relay, &json!({"op":"identity_without_report"})).await?,
+        };
         ensure!(service["id"] == launch.actor, "different managed identity");
         let payload = json!({"launch":launch,"credential":service["credential"]});
         let registry = serde_json::from_value(boot.client.call("registration", payload).await?)?;

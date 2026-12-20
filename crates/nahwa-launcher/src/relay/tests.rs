@@ -279,6 +279,7 @@ fn authenticated_detached_metadata() -> Result<()> {
         gid: 1001,
         guest_uid: 1002,
         guest_gid: 1002,
+        guest_log: false,
         relay_sha256: [4; 32],
         deployment: &deployment,
         target_package: "solver",
@@ -381,5 +382,54 @@ fn authenticated_detached_metadata() -> Result<()> {
         .unwrap();
     let config: toml::Value = toml::from_str(std::str::from_utf8(&config.1)?)?;
     assert!(config["acl"]["rules"].as_array().unwrap().is_empty());
+
+    let (mut verifier_deployment, mut verifier_profile) = fixture();
+    verifier_profile["verifier"] = json!({
+        "url": format!("https://{TEST}/verifier/v1"),
+        "public_key": hex::encode(verifier.as_bytes()),
+        "policy_digest": hex::encode([6; 32])
+    });
+    let verifier_raw = signed(verifier_profile.clone());
+    verifier_deployment.realm_profile = Some(String::from_utf8(verifier_raw.clone())?);
+    let values = Launch {
+        deployment: &verifier_deployment,
+        profile: &verifier_raw,
+        profile_sha256: hash_bytes(&verifier_raw),
+        ..launch
+    }
+    .metadata()?;
+    let (_, config) = values
+        .iter()
+        .find(|(name, _)| *name == "actr.toml")
+        .unwrap();
+    let config: toml::Value = toml::from_str(std::str::from_utf8(config)?)?;
+    assert_eq!(
+        config["verifier"]["url"].as_str(),
+        Some(format!("https://{TEST}/verifier/v1").as_str())
+    );
+    assert_eq!(
+        config["verifier"]["public_key"].as_str(),
+        Some(hex::encode(verifier.as_bytes()).as_str())
+    );
+    assert_eq!(
+        config["verifier"]["policy_digest"].as_str(),
+        Some(hex::encode([6; 32]).as_str())
+    );
+    assert_eq!(config["verifier"]["profile_sequence"].as_integer(), Some(2));
+
+    let wrong_verifier = SigningKey::from_bytes(&[8; 32]).verifying_key();
+    verifier_profile["verifier"]["public_key"] = json!(hex::encode(wrong_verifier.as_bytes()));
+    let wrong_raw = signed(verifier_profile);
+    verifier_deployment.realm_profile = Some(String::from_utf8(wrong_raw.clone())?);
+    assert!(
+        Launch {
+            deployment: &verifier_deployment,
+            profile: &wrong_raw,
+            profile_sha256: hash_bytes(&wrong_raw),
+            ..launch
+        }
+        .metadata()
+        .is_err()
+    );
     Ok(())
 }

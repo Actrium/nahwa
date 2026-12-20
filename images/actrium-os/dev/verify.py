@@ -194,6 +194,9 @@ def verify_files(
         and desc["private_release"] is False,
         "unexpected release class",
     )
+    if "debug_enabled" in desc:
+        require(prerelease and desc["debug_enabled"] is False,
+                "unexpected signed release mode")
     capacity = signed_capacity(desc)
     require(
         (qcow_only or (out / image).stat().st_size == capacity)

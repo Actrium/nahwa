@@ -38,6 +38,7 @@ struct Actor {
 pub(super) struct Registration {
     pub actor: ActrRef,
     pub profile: u64,
+    pub requires_report: bool,
     pub hardware_profile: [u8; 32],
     pub deployment_digest: [u8; 32],
     pub instance: uuid::Uuid,
@@ -222,6 +223,7 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
         "target_package",
         "profile_sha256",
         "hardware_profile",
+        "guest_log",
     ];
     ensure!(
         meta["format"] == "nahwa.managed-service/4"
@@ -329,6 +331,17 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
         .context("invalid service commitment")?;
     ensure!(model != [0; 32] && archive != [0; 32], "empty commitment");
     let capabilities = manifest.host.required_capabilities.clone();
+    let guest_log = meta["guest_log"]
+        .as_bool()
+        .context("missing trusted Guest log policy")?;
+    let expected_verifier =
+        profile
+            .verifier
+            .clone()
+            .map(|config| actr_protocol::verifier::VerifierBinding {
+                config,
+                profile_sequence: profile.sequence,
+            });
     let id = actr_pack::compute_key_id(&public);
     use actr_protocol::app_profile::{AppStatus, MembershipMode};
     ensure!(
@@ -356,6 +369,7 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
         ensure!(
             config.realm == realm
                 && config.realm_client_key.is_none()
+                && config.verifier == expected_verifier
                 && config.signaling_url.as_str() == signaling
                 && config.issuer_endpoint == endpoint
                 && config.visible_in_discovery
@@ -372,7 +386,7 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
         .with_actr_type(ty)
         .link(Actor { relay, routes })
         .await?
-        .with_detached_oci_runtime(raw, sig, public, proto)
+        .with_detached_oci_runtime(raw, sig, public, proto, archive, guest_log)
         .await
         .context(Stage("service metadata"))?
         .with_realm_client_key(client_key)?
@@ -386,6 +400,7 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
     write_id(dir, &id)?;
     Ok(Registration {
         actor: live,
+        requires_report: expected_verifier.is_some(),
         profile: profile.sequence,
         hardware_profile,
         deployment_digest,

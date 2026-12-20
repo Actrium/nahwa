@@ -87,6 +87,23 @@ transcript commits to the checked Syd policy, the launched package, and the
 current instance. The managed relay rejects HTTP grants, dependency calls,
 and workload configuration for this closed OCI path.
 
+Guest log output requires both the publisher-signed `host:oci.guest-log`
+capability and the operator-signed local release's `guest_log` grant.
+Without this authorization, stdout and stderr are non-writable. The
+launcher checks the live descriptors before reporting that log capture is
+closed. Authorized capture uses a bounded local sink and remains a separate
+egress capability.
+
+The managed Hyper verifies the Realm Profile and reports its state in the
+background. The launcher briefly waits for a verified report before it binds
+hardware evidence. If the reporting endpoint is unavailable, the separately
+verified runtime can continue under its fallback binding and remains
+unverified in Discovery. Discovery checks
+that exact state against the current signed runtime admission and
+independently revalidates the local release, manifest, dependency lock, and
+Publisher key. Configure `operator_public_key` from an independent trust
+anchor for the deployment. The ASP record cannot supply its own trust key.
+
 Loran can project this admission as `CONTROLLED` for the Service when the
 running placement and GPU lease are current, the independently signed OS
 baseline remains valid, and the authenticated Realm selection and ASP
@@ -94,9 +111,8 @@ deployment grant no egress. Configure the exact audited OS release statement
 and Syd policy under `services.verifier.runtime_assurance.controlled_oci`
 using `release_attestation_sha256` and `syd_policy_sha256`. Both pins must
 describe the configuration reviewed for the closed OCI boundary. Approve
-only release images with no debugging or administrative path that can change
-the measured runtime or its isolation. A debug image with privileged SSH
-cannot provide this assurance.
+only release images whose signed release statement explicitly declares
+non-Debug mode. A debug image with privileged SSH cannot provide this assurance.
 
 Existing admissions without the new signed networking observation remain
 `UNVERIFIED`. A different release, a different policy, an egress grant, or a

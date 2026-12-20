@@ -24,6 +24,7 @@ pub struct Launch {
     pub uid: u32,
     pub gid: u32,
     pub approved: Value,
+    pub guest_log: bool,
     pub pins: Pins,
 }
 
@@ -150,23 +151,123 @@ mod linux {
         fs::{Mode, OFlags, fchmod, fchown, open},
         process::{Gid, Pid, PidfdFlags, Uid, pidfd_open},
     };
+    use serde::Deserialize;
     use serde_json::json;
     use sha2::{Digest, Sha256};
     use std::{
         fs::{self, File, OpenOptions, Permissions},
-        io::{ErrorKind, Read, Write},
+        io::{BufRead, BufReader, ErrorKind, Read, Write},
         os::{
             fd::{AsRawFd, OwnedFd},
-            unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown},
+            unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown},
         },
         path::{Path, PathBuf},
         process::{Child, Command, ExitStatus, Stdio},
+        sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
         thread,
         time::{Duration, Instant},
     };
 
     const CONFIG_LIMIT: u64 = 1024 * 1024;
     const POLICY_LIMIT: u64 = 128 * 1024;
+    const EVENT_LIMIT: u64 = 16 * 1024;
+    const GUEST_LOG_LIMIT: usize = 1024 * 1024;
+    const GUEST_LOG_QUEUE: usize = 64;
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(rename_all = "snake_case")]
+    enum LogStream {
+        Stdout,
+        Stderr,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+    enum SupervisorEvent {
+        Running {
+            pid: i32,
+        },
+        Exited {
+            code: Option<i32>,
+            signal: Option<i32>,
+            oom_killed: bool,
+        },
+        Log {
+            stream: LogStream,
+            message: String,
+        },
+        LogsDropped {
+            count: u64,
+        },
+    }
+
+    type EventResult = std::result::Result<SupervisorEvent, String>;
+
+    // Log writes run independently from supervision and have both queue and
+    // file limits. A blocked or full log destination cannot stall lease work.
+    fn log_sink(path: &Path) -> Result<SyncSender<Vec<u8>>> {
+        let mut file = new_file(path, b"", 0o600)?;
+        let (sender, receiver) = mpsc::sync_channel::<Vec<u8>>(GUEST_LOG_QUEUE);
+        thread::spawn(move || {
+            let mut bytes = 0;
+            for line in receiver {
+                if line.len() > GUEST_LOG_LIMIT - bytes {
+                    continue;
+                }
+                if file.write_all(&line).is_err() {
+                    break;
+                }
+                bytes += line.len();
+            }
+        });
+        Ok(sender)
+    }
+
+    fn read_supervisor_events(
+        mut reader: impl BufRead,
+        logs: Option<SyncSender<Vec<u8>>>,
+        events: &Sender<EventResult>,
+    ) -> Result<()> {
+        let mut running = false;
+        loop {
+            let mut line = Vec::new();
+            let count = Read::by_ref(&mut reader)
+                .take(EVENT_LIMIT + 1)
+                .read_until(b'\n', &mut line)?;
+            ensure!(
+                count > 0 && count as u64 <= EVENT_LIMIT && line.last() == Some(&b'\n'),
+                "incomplete or oversized supervisor event"
+            );
+            let event: SupervisorEvent =
+                serde_json::from_value(signed_json::parse(&line[..line.len() - 1])?)?;
+            match event {
+                SupervisorEvent::Running { pid } if !running && pid > 0 => {
+                    running = true;
+                    events
+                        .send(Ok(SupervisorEvent::Running { pid }))
+                        .map_err(|_| anyhow::anyhow!("supervisor listener closed"))?;
+                }
+                SupervisorEvent::Log { stream, message } if running => {
+                    let _stream = stream;
+                    ensure!(message.len() <= 3 * 1024, "invalid Guest log event");
+                    let sink = logs.as_ref().context("unapproved Guest log event")?;
+                    let _ = sink.try_send(line);
+                }
+                SupervisorEvent::LogsDropped { count } if running => {
+                    ensure!(count > 0, "invalid dropped-log count");
+                    let sink = logs.as_ref().context("unapproved Guest log event")?;
+                    let _ = sink.try_send(line);
+                }
+                exit @ SupervisorEvent::Exited { .. } if running => {
+                    events
+                        .send(Ok(exit))
+                        .map_err(|_| anyhow::anyhow!("supervisor listener closed"))?;
+                    return Ok(());
+                }
+                _ => anyhow::bail!("unexpected supervisor event order"),
+            }
+        }
+    }
 
     fn sealed_image(file: &File) -> bool {
         use rustix::fs::{SealFlags, fcntl_get_seals};
@@ -347,7 +448,56 @@ mod linux {
         }
     }
 
+    fn closed_guest_output(process: &Process) -> Result<()> {
+        let null = fs::metadata("/dev/null")?;
+        ensure!(null.file_type().is_char_device(), "invalid null device");
+        process.running()?;
+        for fd in [1, 2] {
+            let info = fs::read_to_string(proc_path(process.pid, &format!("fdinfo/{fd}")))?;
+            let mut flags = info.lines().filter_map(|line| line.strip_prefix("flags:"));
+            let raw = flags
+                .next()
+                .context("missing Guest descriptor flags")?
+                .trim();
+            let flags_value = u32::from_str_radix(raw, 8)?;
+            ensure!(
+                flags.next().is_none()
+                    && flags_value & libc::O_ACCMODE as u32 == libc::O_RDONLY as u32,
+                "Guest output descriptor is writable"
+            );
+            let descriptor = fs::metadata(proc_path(process.pid, &format!("fd/{fd}")))?;
+            ensure!(
+                descriptor.file_type().is_char_device() && descriptor.rdev() == null.rdev(),
+                "Guest output descriptor is not the private null device"
+            );
+        }
+        process.running()
+    }
+
     impl Launch {
+        fn supervisor_record(&self, group: &str) -> serde_json::Value {
+            let bundle = self.run.join("bundle");
+            json!({
+                "runtime":self.tools.join("syd-oci"), "bundle":bundle, "instance":self.unit,
+                "image_lock":self.run.join("bundle/owner.lock"),
+                "cgroup":format!("/sys/fs/cgroup{group}"), "guest_log":self.guest_log,
+            })
+        }
+
+        fn check_supervisor_record(&self, group: &str) -> Result<()> {
+            let file = metadata_file(&self.run.join("bundle/launch.json"))?;
+            let metadata = file.metadata()?;
+            ensure!(
+                metadata.uid() == 0 && metadata.mode() & 0o022 == 0,
+                "untrusted supervisor record"
+            );
+            ensure!(
+                signed_json::parse(&bounded(&file, 4096)?)? == self.supervisor_record(group),
+                "supervisor record changed"
+            );
+            Ok(())
+        }
+
         fn validate_directories(&self) -> Result<()> {
             directory(&self.run.join("trusted"), 0, self.gid, 0o750)?;
             directory(&self.run.join("volume"), 0, self.gid, 0o750)?;
@@ -422,13 +572,9 @@ mod linux {
                 fs::set_permissions(&target, Permissions::from_mode(0o755))?;
             }
             new_file(&bundle.join("config/syd/oci/default.syd-3"), &policy, 0o644)?;
-            let record = json!({
-                "runtime":self.tools.join("syd-oci"), "bundle":bundle, "instance":self.unit,
-                "image_lock":owner_lock, "cgroup":format!("/sys/fs/cgroup{group}")
-            });
             new_file(
                 &bundle.join("launch.json"),
-                &serde_json::to_vec(&record)?,
+                &serde_json::to_vec(&self.supervisor_record(group))?,
                 0o644,
             )?;
             for item in [
@@ -525,7 +671,7 @@ mod linux {
         .arg(spec.tools.join("actr-oci-supervisor"))
         .arg(spec.run.join("bundle/launch.json"))
         .stdin(Stdio::piped())
-        .stdout(new_file(&spec.run.join("supervisor.events"), b"", 0o600)?)
+        .stdout(Stdio::piped())
         .stderr(new_file(&spec.run.join("supervisor.stderr"), b"", 0o600)?);
         cmd.spawn().context("spawn systemd supervisor")
     }
@@ -619,6 +765,8 @@ mod linux {
         expected: serde_json::Value,
         marker: String,
         client: Child,
+        events: Receiver<EventResult>,
+        terminal: Option<SupervisorEvent>,
         running: Option<Running>,
         writer: Option<Writer>,
         closed: bool,
@@ -631,13 +779,27 @@ mod linux {
             let mut nonce = [0; 16];
             File::open("/dev/urandom")?.read_exact(&mut nonce)?;
             let marker = format!("nahwa-{}", hex::encode(nonce));
-            let client = spawn(&spec, &marker, devices)?;
+            let logs = if spec.guest_log {
+                Some(log_sink(&spec.run.join("guest.log"))?)
+            } else {
+                None
+            };
+            let mut client = spawn(&spec, &marker, devices)?;
+            let output = client.stdout.take().context("missing supervisor output")?;
+            let (sender, events) = mpsc::channel();
+            thread::spawn(move || {
+                if let Err(error) = read_supervisor_events(BufReader::new(output), logs, &sender) {
+                    let _ = sender.send(Err(error.to_string()));
+                }
+            });
             let mut guard = Self {
                 spec,
                 group,
                 expected,
                 marker,
                 client,
+                events,
+                terminal: None,
                 running: None,
                 writer: None,
                 closed: false,
@@ -648,41 +810,45 @@ mod linux {
 
         fn bootstrap(&mut self) -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(20);
-            let events = self.spec.run.join("supervisor.events");
             loop {
                 ensure!(
                     self.client.try_wait()?.is_none(),
                     "supervisor stopped during startup"
                 );
-                let raw = read(&events, 4096)?;
-                if raw.ends_with(b"\n") {
-                    let event = signed_json::parse(&raw)?;
-                    let pid = read_pid(&self.spec.run.join("bundle/init.pid"))?;
-                    ensure!(
-                        event == json!({"event":"running","pid":pid}),
-                        "mismatched supervisor startup"
-                    );
-                    let init = Process::pin(pid)?;
-                    member(pid, &self.spec, &self.group)?;
-                    let parent_group =
-                        format!("/system.slice/{}.service/supervisor", self.spec.unit);
-                    let pids = fs::read_to_string(cgroup_file(&parent_group, "cgroup.procs"))?;
-                    let mut pids = pids.split_whitespace();
-                    let supervisor =
-                        Process::pin(pids.next().context("no live supervisor")?.parse()?)?;
-                    ensure!(pids.next().is_none(), "multiple supervisors");
-                    member(supervisor.pid, &self.spec, &parent_group)?;
-                    supervisor.executable(self.spec.pins.supervisor)?;
-                    let network = network(&init, &supervisor, true)?;
-                    self.running = Some(Running {
-                        init,
-                        supervisor,
-                        network,
-                    });
-                    return Ok(());
+                match self.events.recv_timeout(Duration::from_millis(25)) {
+                    Ok(Ok(SupervisorEvent::Running { pid: reported })) => {
+                        let pid = read_pid(&self.spec.run.join("bundle/init.pid"))?;
+                        ensure!(
+                            i32::try_from(pid)? == reported,
+                            "mismatched supervisor startup"
+                        );
+                        let init = Process::pin(pid)?;
+                        member(pid, &self.spec, &self.group)?;
+                        let parent_group =
+                            format!("/system.slice/{}.service/supervisor", self.spec.unit);
+                        let pids = fs::read_to_string(cgroup_file(&parent_group, "cgroup.procs"))?;
+                        let mut pids = pids.split_whitespace();
+                        let supervisor =
+                            Process::pin(pids.next().context("no live supervisor")?.parse()?)?;
+                        ensure!(pids.next().is_none(), "multiple supervisors");
+                        member(supervisor.pid, &self.spec, &parent_group)?;
+                        supervisor.executable(self.spec.pins.supervisor)?;
+                        let network = network(&init, &supervisor, true)?;
+                        self.running = Some(Running {
+                            init,
+                            supervisor,
+                            network,
+                        });
+                        return Ok(());
+                    }
+                    Ok(Ok(_)) => anyhow::bail!("unexpected supervisor startup event"),
+                    Ok(Err(error)) => anyhow::bail!("invalid supervisor event: {error}"),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        anyhow::bail!("supervisor event stream closed")
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
                 ensure!(Instant::now() < deadline, "supervisor startup timed out");
-                thread::sleep(Duration::from_millis(25));
             }
         }
 
@@ -732,11 +898,39 @@ mod linux {
             Ok(self.spec.pins.policy)
         }
 
+        pub fn guest_log_capture(&self) -> Result<bool> {
+            self.checked_guest_log_capture()
+        }
+
+        fn checked_guest_log_capture(&self) -> Result<bool> {
+            ensure!(!self.closed, "sandbox already closed");
+            let active = self.running.as_ref().context("missing supervisor")?;
+            let writer = self.writer.as_ref().context("unauthenticated Guest")?;
+            active.supervisor.running()?;
+            active.init.running()?;
+            self.spec.check_supervisor_record(&self.group)?;
+            if !self.spec.guest_log {
+                closed_guest_output(&writer.process)?;
+            }
+            active.supervisor.running()?;
+            Ok(self.spec.guest_log)
+        }
+
         pub fn cgroup(&self) -> &str {
             &self.group
         }
 
         pub fn live(&mut self, devices: &PrivateDevices) -> Result<()> {
+            match self.events.try_recv() {
+                Ok(Ok(exit @ SupervisorEvent::Exited { .. })) => {
+                    self.terminal = Some(exit);
+                    anyhow::bail!("supervisor exited while the Guest was active");
+                }
+                Ok(Ok(_)) => anyhow::bail!("unexpected supervisor lifecycle event"),
+                Ok(Err(error)) => anyhow::bail!("invalid supervisor event: {error}"),
+                Err(TryRecvError::Disconnected) => anyhow::bail!("supervisor event stream closed"),
+                Err(TryRecvError::Empty) => {}
+            }
             ensure!(
                 !self.closed && self.client.try_wait()?.is_none(),
                 "supervisor unavailable"
@@ -779,6 +973,7 @@ mod linux {
                 .process
                 .executable(self.spec.pins.entry)
                 .context("verify live Guest executable")?;
+            self.checked_guest_log_capture()?;
             checks::isolated(&fs::read_to_string(proc_path(self.pid(), "status"))?)?;
             ensure!(
                 writer.namespaces == namespaces(self.pid(), active.supervisor.pid)?,
@@ -889,19 +1084,21 @@ mod linux {
             );
             let raw = read(&bundle.join("init-exit"), 2048)?;
             checks::stopped(&raw)?;
-            let events = read(&self.spec.run.join("supervisor.events"), 4096)?;
-            let first = events
-                .split(|c| *c == b'\n')
-                .next()
-                .context("no supervisor events")?;
+            let event = match self.terminal.take() {
+                Some(event) => event,
+                None => self
+                    .events
+                    .recv_timeout(Duration::from_secs(3))
+                    .context("missing supervisor exit event")?
+                    .map_err(|error| anyhow::anyhow!("invalid supervisor event: {error}"))?,
+            };
             ensure!(
-                signed_json::parse(first)? == json!({"event":"running","pid":active.init.pid}),
-                "invalid running event"
-            );
-            let rest = &events[first.len()..];
-            ensure!(
-                signed_json::parse(rest)?
-                    == json!({"event":"exited","code":0,"signal":null,"oom_killed":false}),
+                event
+                    == (SupervisorEvent::Exited {
+                        code: Some(0),
+                        signal: None,
+                        oom_killed: false,
+                    }),
                 "missing verified supervisor exit"
             );
             Ok(())
@@ -920,6 +1117,91 @@ mod linux {
             if !self.closed {
                 let _ = self.finish(false);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod supervisor_tests {
+        use super::*;
+        use std::io::Cursor;
+
+        const START: &str = "{\"event\":\"running\",\"pid\":43}\n";
+        const OUTPUT: &str =
+            "{\"event\":\"log\",\"stream\":\"stdout\",\"message\":\"diagnostic\"}\n";
+        const EXIT: &str =
+            "{\"event\":\"exited\",\"code\":0,\"signal\":null,\"oom_killed\":false}\n";
+
+        #[test]
+        fn unauthorized_log_events_are_rejected() {
+            let (send, receive) = mpsc::channel();
+            let input = format!("{START}{OUTPUT}{EXIT}");
+            assert!(read_supervisor_events(Cursor::new(input), None, &send).is_err());
+            assert_eq!(
+                receive.try_recv().unwrap().unwrap(),
+                SupervisorEvent::Running { pid: 43 }
+            );
+            assert!(receive.try_recv().is_err());
+        }
+
+        #[test]
+        fn authorized_logs_are_bounded_without_losing_lifecycle_events() -> Result<()> {
+            let (send, receive) = mpsc::channel();
+            let (log_send, log_receive) = mpsc::sync_channel(1);
+            let input = format!("{START}{}{EXIT}", OUTPUT.repeat(5));
+            read_supervisor_events(Cursor::new(input), Some(log_send), &send)?;
+            assert_eq!(
+                receive.try_recv().unwrap().unwrap(),
+                SupervisorEvent::Running { pid: 43 }
+            );
+            assert_eq!(
+                receive.try_recv().unwrap().unwrap(),
+                SupervisorEvent::Exited {
+                    code: Some(0),
+                    signal: None,
+                    oom_killed: false,
+                }
+            );
+            assert_eq!(log_receive.try_recv().unwrap(), OUTPUT.as_bytes());
+            assert!(log_receive.try_recv().is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn malformed_or_oversized_supervisor_output_fails_closed() {
+            for input in [
+                format!("{OUTPUT}{EXIT}"),
+                format!("{START}{{\"event\":\"running\",\"pid\":44}}\n"),
+                format!("{START}{}\n", "x".repeat(EVENT_LIMIT as usize)),
+                format!("{START}{{\"event\":\"exited\""),
+            ] {
+                let (send, _receive) = mpsc::channel();
+                assert!(read_supervisor_events(Cursor::new(input), None, &send).is_err());
+            }
+        }
+
+        #[test]
+        fn guest_descriptors_must_be_read_only_null_devices() -> Result<()> {
+            let null = File::open("/dev/null")?;
+            let mut closed = Command::new("/bin/sleep")
+                .arg("10")
+                .stdout(null.try_clone()?)
+                .stderr(null)
+                .spawn()?;
+            let closed_result = closed_guest_output(&Process::pin(closed.id())?);
+            closed.kill()?;
+            closed.wait()?;
+            closed_result?;
+
+            let mut writable = Command::new("/bin/sleep")
+                .arg("10")
+                .stdout(Stdio::piped())
+                .stderr(File::open("/dev/null")?)
+                .spawn()?;
+            let writable_result = closed_guest_output(&Process::pin(writable.id())?);
+            writable.kill()?;
+            writable.wait()?;
+            assert!(writable_result.is_err());
+            Ok(())
         }
     }
 }

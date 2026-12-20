@@ -74,6 +74,8 @@ impl Fixture {
             guest_sign: vk(4),
             guest_dh: [13; 32],
             sandbox: "syd-oci/1".into(),
+            closed_network_syd_policy: None,
+            guest_log_capture: None,
         };
         let r = Registration {
             principal: principal_id(&d.realm, "member"),

@@ -6,7 +6,7 @@ use actr_pack::{
     egress::PRIVACY_CONTRACT_PATH,
     oci::{
         ACTR_RECEIVE, CONTAINER_PROFILE, DATA_READ_ONLY, GPU_CUDA, OCI_AMD64_PLATFORM,
-        OCI_IPC_PROFILE, OciLimits,
+        OCI_GUEST_LOG_CAPABILITY, OCI_IPC_PROFILE, OciLimits,
         resources::{LocalPackage, ResourceLimits},
     },
 };
@@ -115,6 +115,13 @@ fn validate_manifest(
     let o = w.oci.as_ref().context("missing OCI descriptor")?;
     let mut caps = m.host.required_capabilities.clone();
     caps.sort();
+    let standard = [ACTR_RECEIVE, DATA_READ_ONLY, GPU_CUDA];
+    let with_logs = [
+        ACTR_RECEIVE,
+        DATA_READ_ONLY,
+        GPU_CUDA,
+        OCI_GUEST_LOG_CAPABILITY,
+    ];
     ensure!(
         m.actr_type() == spec.service
             && expected.artifact.actor_type == spec.service
@@ -127,7 +134,7 @@ fn validate_manifest(
             && m.dependencies.is_empty()
             && m.extensions.actrium.is_none()
             && m.host.optional_capabilities.is_empty()
-            && caps == [ACTR_RECEIVE, DATA_READ_ONLY, GPU_CUDA]
+            && (caps == standard || caps == with_logs)
             && o.platform == OCI_AMD64_PLATFORM
             && o.ipc == OCI_IPC_PROFILE
             && o.args == [spec.entry.as_str()]
@@ -209,6 +216,17 @@ fn validate_manifest(
         "model exceeds deployment budget"
     );
     Ok((bytes, runtime))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn guest_log(manifest: &ActrPackageManifest, allowed: bool) -> Result<bool> {
+    let requested = manifest
+        .host
+        .required_capabilities
+        .iter()
+        .any(|capability| capability == OCI_GUEST_LOG_CAPABILITY);
+    ensure!(!requested || allowed, "Guest logging is not approved");
+    Ok(requested)
 }
 
 fn trusted_dir(path: &Path) -> Result<Metadata> {
@@ -401,6 +419,13 @@ impl Package {
     }
     pub fn manifest(&self) -> &[u8] {
         &self.archive.package().verification().manifest_raw
+    }
+
+    /// The request comes from the verified archive; approval comes from the
+    /// independently operator-signed release.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn guest_log(&self, allowed: bool) -> Result<bool> {
+        guest_log(self.archive.package().manifest(), allowed)
     }
     pub fn signature(&self) -> &[u8] {
         &self.archive.package().verification().sig_raw

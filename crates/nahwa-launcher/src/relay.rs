@@ -5,11 +5,9 @@
 use crate::spec::Workload;
 use actr_pack::{ActrPackageManifest, compute_key_id};
 use actr_protocol::{
-    app_profile::{
-        AppPackageSelection, AppProfile, AppStatus, MAX_APP_PROFILE_BYTES, MembershipMode, jcs,
-    },
+    app_profile::{AppProfile, AppStatus, MAX_APP_PROFILE_BYTES, MembershipMode, jcs},
     signed_json,
-    verifier::hash_bytes,
+    verifier::{RealmVerifier, VerifierBinding, hash_bytes},
 };
 use actr_service_compat::spec_builder::validate_oci_rpc_routes;
 use anyhow::{Context, Result, ensure};
@@ -37,6 +35,7 @@ pub struct Launch<'a> {
     pub gid: u32,
     pub guest_uid: u32,
     pub guest_gid: u32,
+    pub guest_log: bool,
     pub relay_sha256: [u8; 32],
     pub deployment: &'a Deployment,
     /// The exact package reference from the signed compute deployment.
@@ -66,13 +65,37 @@ fn test_url(url: &str, scheme: &str, audience: &str) -> bool {
         })
 }
 
+fn verifier_binding(
+    config: Option<&RealmVerifier>,
+    profile_sequence: u64,
+    approved_key: &VerifyingKey,
+    audience: &str,
+) -> Result<Option<VerifierBinding>> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    config.validate().map_err(anyhow::Error::msg)?;
+    ensure!(
+        profile_sequence > 0 && config.key().map_err(anyhow::Error::msg)? == *approved_key,
+        "unapproved Realm verifier"
+    );
+    ensure!(
+        test_url(&config.url, "https", audience),
+        "Realm Verifier is outside the approved host network destination"
+    );
+    Ok(Some(VerifierBinding {
+        config: config.clone(),
+        profile_sequence,
+    }))
+}
+
 fn selection(
     spec: &Workload,
     d: &Deployment,
     target_ref: &str,
     raw: &[u8],
     pin: [u8; 32],
-) -> Result<(AppPackageSelection, Vec<String>)> {
+) -> Result<(AppProfile, Vec<String>)> {
     ensure!(
         raw.len() <= MAX_APP_PROFILE_BYTES
             && hash_bytes(raw) == pin
@@ -86,7 +109,7 @@ fn selection(
         .to_owned();
     let p: AppProfile = serde_json::from_value(signed_json::parse(raw)?)?;
     p.validate_fields(&d.realm).map_err(anyhow::Error::msg)?;
-    let selection = p.selection.context("missing package selection")?;
+    let selection = p.selection.as_ref().context("missing package selection")?;
     selection.check().map_err(anyhow::Error::msg)?;
     let target = selection
         .packages
@@ -176,7 +199,7 @@ fn selection(
         .into_iter()
         .filter_map(|(ty, direct)| (direct && ty == front.r#type).then_some(ty))
         .collect();
-    Ok((selection, callers))
+    Ok((p, callers))
 }
 
 fn contract(m: &ActrPackageManifest, path: &str, raw: &[u8]) -> Result<()> {
@@ -207,12 +230,25 @@ impl Launch<'_> {
         let spec = self.spec;
         spec.validate()?;
         let d = self.deployment;
-        let (selection, callers) = selection(
+        let (profile, callers) = selection(
             spec,
             d,
             self.target_package,
             self.profile,
             self.profile_sha256,
+        )?;
+        let selection = profile
+            .selection
+            .as_ref()
+            .context("missing package selection")?;
+        let audience = actr_protocol::uri::parse_realm_name(&d.realm)?
+            .domain()
+            .to_owned();
+        let verifier = verifier_binding(
+            profile.verifier.as_ref(),
+            profile.sequence,
+            self.verifier,
+            &audience,
         )?;
         let service = &d.package.service;
         let key_id = compute_key_id(self.publisher.as_bytes());
@@ -230,13 +266,22 @@ impl Launch<'_> {
             .verify_strict(self.manifest, &Signature::from_slice(self.signature)?)?;
         let m = ActrPackageManifest::from_toml(std::str::from_utf8(self.manifest)?)?;
         actr_pack::realm::check_realm_package_dependencies(
-            &selection,
+            selection,
             self.target_package,
             &m,
             &BTreeMap::new(),
         )?;
         let oci = m.workload.oci.as_ref().context("missing OCI descriptor")?;
         let mut grants = m.host.required_capabilities.clone();
+        let log = actr_pack::oci::OCI_GUEST_LOG_CAPABILITY;
+        let requested = grants.iter().position(|cap| cap == log);
+        ensure!(
+            requested.is_some() == self.guest_log,
+            "Guest log differs from signed authorization"
+        );
+        if let Some(index) = requested {
+            grants.remove(index);
+        }
         grants.sort();
         ensure!(
             m.actr_type() == spec.service
@@ -274,7 +319,7 @@ impl Launch<'_> {
             .iter()
             .map(|caller| json!({"permission":"allow","type":caller,"realm":"self"}))
             .collect();
-        let config = toml::to_string(&json!({
+        let mut config = json!({
             "edition":1, "package":{"path":"detached.actr"},
             "deployment":{"realm":d.realm}, "issuer_endpoint":{"url":d.issuer},
             "signaling":{"url":d.signaling}, "discovery":{"visible":true},
@@ -282,13 +327,17 @@ impl Launch<'_> {
             "hyper":{"data_dir":self.root.join("actor-state"),
                 "storage_root":self.root.join("actor-state/storage"),
                 "trust":{"kind":"static","pubkey_b64":public_key}}
-        }))?;
+        });
+        if let Some(verifier) = verifier {
+            config["verifier"] = serde_json::to_value(verifier)?;
+        }
+        let config = toml::to_string(&config)?;
         let meta = jcs(&json!({
             "instance":self.instance,"deployment_digest":hex::encode(self.deployment_digest),
             "audience":actr_protocol::uri::parse_realm_name(&d.realm)?.domain(),
             "package":{"service":d.package.service}, "realm":d.realm, "issuer":d.issuer, "signaling":d.signaling,
             "open_join":false, "profile_sequence":d.profile_sequence,
-            "routes":spec.routes,"model_index":spec.index,"format":"nahwa.managed-service/4",
+            "routes":spec.routes,"model_index":spec.index,"format":"nahwa.managed-service/4","guest_log":self.guest_log,
             "target_package":self.target_package,
             "profile_sha256":hex::encode(self.profile_sha256),"hardware_profile":hex::encode(self.hardware_profile)
         }));
@@ -313,3 +362,70 @@ impl Launch<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod verifier_config_tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    fn verifier() -> (RealmVerifier, VerifyingKey) {
+        let key = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        (
+            RealmVerifier {
+                url: "https://verifier.example/v1".into(),
+                public_key: hex::encode(key.as_bytes()),
+                policy_digest: hex::encode([3; 32]),
+            },
+            key,
+        )
+    }
+
+    #[test]
+    fn configured_verifier_keeps_signed_profile_values_and_sequence() -> Result<()> {
+        let (verifier, key) = verifier();
+        let binding = verifier_binding(Some(&verifier), 13, &key, "verifier.example")?.unwrap();
+        let serialized = toml::to_string(&json!({ "verifier": binding }))?;
+        let doc: toml::Value = toml::from_str(&serialized)?;
+        assert_eq!(doc["verifier"]["url"].as_str(), Some(verifier.url.as_str()));
+        assert_eq!(
+            doc["verifier"]["public_key"].as_str(),
+            Some(verifier.public_key.as_str())
+        );
+        assert_eq!(
+            doc["verifier"]["policy_digest"].as_str(),
+            Some(verifier.policy_digest.as_str())
+        );
+        assert_eq!(doc["verifier"]["profile_sequence"].as_integer(), Some(13));
+        Ok(())
+    }
+
+    #[test]
+    fn verifier_binding_rejects_unapproved_keys_and_invalid_profile_values() {
+        let (valid, key) = verifier();
+        let wrong_key = SigningKey::from_bytes(&[8; 32]).verifying_key();
+        assert!(verifier_binding(Some(&valid), 1, &key, "other.example").is_err());
+        assert!(verifier_binding(Some(&valid), 1, &wrong_key, "verifier.example").is_err());
+        assert!(verifier_binding(Some(&valid), 0, &key, "verifier.example").is_err());
+        for bad in [
+            RealmVerifier {
+                url: "http://verifier.example/v1".into(),
+                ..valid.clone()
+            },
+            RealmVerifier {
+                policy_digest: "not-a-digest".into(),
+                ..valid.clone()
+            },
+            RealmVerifier {
+                public_key: hex::encode([0; 32]),
+                ..valid.clone()
+            },
+        ] {
+            assert!(verifier_binding(Some(&bad), 1, &key, "verifier.example").is_err());
+        }
+        assert!(
+            verifier_binding(None, 1, &key, "verifier.example")
+                .unwrap()
+                .is_none()
+        );
+    }
+}

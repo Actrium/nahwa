@@ -146,7 +146,7 @@ fn challenge_lifetime_signature_and_renewal_are_enforced() {
         ("admission", json!(hex::encode([7; 16]))),
         ("archive_digest", json!(h(21))),
         ("epoch", json!(7)),
-        ("attachment", json!("verified")),
+        ("attachment", json!("contradicted")),
         ("private_release", json!(true)),
         ("expires", json!(650)),
         ("model_digest", json!(h(11))),
