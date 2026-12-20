@@ -1,5 +1,6 @@
 //! Purpose-specific Actrium command profiles. Each deployed process is built
 //! with one role. No privileged role is selected from a deployment document.
+#[cfg(any(feature = "agent", feature = "launcher", feature = "runtime"))]
 use actr_cli::host::{self, Capability, Command};
 use anyhow::{Result, ensure};
 
@@ -14,6 +15,7 @@ mod managed;
 #[cfg(all(feature = "runtime", target_os = "linux", target_arch = "x86_64"))]
 mod protected;
 
+#[cfg(any(feature = "agent", feature = "launcher", feature = "runtime"))]
 struct Profile;
 
 #[cfg(feature = "runtime")]
@@ -40,6 +42,7 @@ fn single_profile(flags: [bool; 4]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(feature = "agent", feature = "launcher", feature = "runtime"))]
 impl host::Host for Profile {
     fn capabilities(&self) -> &[Capability] {
         &[
@@ -51,8 +54,6 @@ impl host::Host for Profile {
             Capability::Workload,
             #[cfg(all(feature = "runtime", target_os = "linux", target_arch = "x86_64"))]
             Capability::ManagedRelay,
-            #[cfg(feature = "operator")]
-            Capability::Operator,
         ]
     }
 
@@ -83,8 +84,6 @@ impl host::Host for Profile {
                 );
                 nahwa_launcher::workload::run(&root, &deployment).await
             }
-            #[cfg(feature = "operator")]
-            Command::Operator(args) => nahwa_operator::run(args).await,
             #[cfg(all(feature = "runtime", target_os = "linux", target_arch = "x86_64"))]
             Command::ManagedRelay {
                 directory,
@@ -100,7 +99,6 @@ impl host::Host for Profile {
             #[cfg(not(all(
                 feature = "agent",
                 feature = "launcher",
-                feature = "operator",
                 feature = "runtime",
                 target_os = "linux",
                 target_arch = "x86_64"
@@ -112,13 +110,21 @@ impl host::Host for Profile {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    single_profile([
+    let profiles = [
         cfg!(feature = "runtime"),
         cfg!(feature = "agent"),
         cfg!(feature = "launcher"),
         cfg!(feature = "operator"),
-    ])?;
-    host::run(&Profile).await
+    ];
+    single_profile(profiles)?;
+    #[cfg(feature = "operator")]
+    if profiles[3] {
+        return nahwa_operator::run_cli(env!("CARGO_PKG_VERSION")).await;
+    }
+    #[cfg(any(feature = "agent", feature = "launcher", feature = "runtime"))]
+    return host::run(&Profile).await;
+    #[cfg(not(any(feature = "agent", feature = "launcher", feature = "runtime")))]
+    unreachable!("the command profile was validated");
 }
 
 #[cfg(test)]

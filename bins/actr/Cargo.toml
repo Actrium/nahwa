@@ -21,17 +21,17 @@ required-features = ["launcher"]
 [features]
 default = ["runtime"]
 runtime = [
-    "dep:actr-framework", "dep:actr-hyper", "dep:actr-config", "dep:actr-pack", "dep:actr-service-compat",
+    "dep:actr-cli", "dep:actr-framework", "dep:actr-hyper", "dep:actr-config", "dep:actr-pack", "dep:actr-service-compat",
     "dep:actr-protocol", "dep:async-trait", "dep:base64", "dep:ed25519-dalek", "dep:hex", "dep:libc",
     "dep:reqwest", "dep:serde_json", "dep:sha2", "dep:toml", "dep:uuid",
 ]
 operator = ["dep:nahwa-operator"]
-agent = ["dep:asp-agent", "dep:asp-protocol", "dep:actr-protocol", "dep:rustix", "dep:serde", "dep:serde_json", "dep:toml", "dep:uuid"]
-launcher = ["dep:nahwa-launcher", "dep:rustix", "dep:libc"]
+agent = ["dep:actr-cli", "dep:asp-agent", "dep:asp-protocol", "dep:actr-protocol", "dep:rustix", "dep:serde", "dep:serde_json", "dep:toml", "dep:uuid"]
+launcher = ["dep:actr-cli", "dep:nahwa-launcher", "dep:rustix", "dep:libc"]
 
 [dependencies]
 anyhow.workspace = true
-actr-cli.workspace = true
+actr-cli = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["full"] }
 nahwa-operator = { path = "../../crates/nahwa-operator", optional = true }
 

@@ -86,26 +86,6 @@ approves these values from independent inputs.
 | `reference_sha256`, `inventory_sha256` | SHA-256 commitments of the canonical boot reference and full runtime inventory |
 | `release_key_sha256` | SHA-256 of the 32 raw Ed25519 public-key bytes. `release.pub` stores those bytes as lowercase hex followed by LF. |
 
-## Offline diagnostic boundary
-
-Use a fresh verifier-generated 32-byte random challenge, represented as
-64 lowercase hexadecimal characters. An independently authorized collector
-must hash the ASCII prefix `actrium.boot.diagnostic.v1:` followed by this
-challenge with SHA-512 and place the result in REPORTDATA. Supply a JSON
-object with `nonce`, Base64 `quote` and Base64 `ccel` on standard input.
-Keep all records and diagnostic output outside the checkout and CI logs.
-
-```sh
-actr confidential evidence verify-boot "$NONCE" "$AUTHENTICATED_RELEASE_JSON" "$SERVICE_TD" "$PCCS_ORIGIN" < "$REPORT"
-```
-
-Authenticate the release manifest and its key independently **before**
-invoking this diagnostic. It uses the manifest as a trusted input. The
-observer supplies an approved service TD pin and HTTPS collateral origin.
-Compare returned measurements with approved firmware and launch values.
-The caller must guarantee challenge freshness and one-time use. This
-CPU-only check cannot issue a grant or authenticate the GPU.
-
 ## Required negative cases
 
 Change the kernel, initramfs, verity root and EFI invocation inputs one at

@@ -50,8 +50,8 @@ Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C
 ```sh
 export ACTRIUM="$PWD/../actrium-sdk"
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 0e800bdb3a0923fcfa066a260e2dba3b25e1be43
-git -C "$ACTRIUM" checkout --detach 0e800bdb3a0923fcfa066a260e2dba3b25e1be43
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git e104532d6b570d087ee15d1519843f309f0224d0
+git -C "$ACTRIUM" checkout --detach e104532d6b570d087ee15d1519843f309f0224d0
 scripts/link-actrium.sh "$ACTRIUM"
 python3 -B crates/nahwa-collector/prepare.py
 cargo build --release --locked -p nahwa-runtime --no-default-features --features runtime
@@ -63,7 +63,7 @@ cargo build --release --locked -p nahwa-provision -p nahwa-loran
 cargo build --release --locked --manifest-path crates/nahwa-collector/Cargo.toml
 ```
 
-The slim `actr` binary runs the measured Hyper host. The Collector, Agent and Loran remain separate processes with distinct privileges. The [appraiser](crates/nahwa-appraiser/) is a library injected into Loran. Build the optional operator CLI in a separate target directory so it cannot replace the service binary.
+The slim `actr` binary runs the measured Hyper host. The Collector, Agent and Loran remain separate processes with distinct privileges. The [appraiser](crates/nahwa-appraiser/) is a library injected into Loran. Nahwa owns the grammar and implementation of the optional operator CLI. Build it in a separate target directory so it cannot replace the service binary.
 
 ```sh
 cargo build --release --locked -p nahwa-runtime --no-default-features \

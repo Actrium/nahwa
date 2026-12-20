@@ -5,7 +5,7 @@ Build the operator feature in a separate working directory, following the
 Runtime does not need operator commands.
 
 ```sh
-cargo build --locked --release -p nahwa-runtime --bin actr --no-default-features --features operator
+cargo build --locked --release -p nahwa-runtime --bin actr --no-default-features --features operator --target-dir target/operator
 ```
 
 These commands never issue a ticket or authorize access. Only Loran can
