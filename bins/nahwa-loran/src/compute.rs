@@ -82,7 +82,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::{sync::Arc, time::Duration};
 
-#[cfg(feature = "release-baseline")]
 mod approved_release;
 
 #[derive(Deserialize, Serialize)]
@@ -142,11 +141,6 @@ pub(super) async fn serve(
     asp_audience: &str,
     release_baseline: Option<(PathBuf, u64)>,
 ) -> Result<()> {
-    #[cfg(not(feature = "release-baseline"))]
-    ensure!(
-        release_baseline.is_none(),
-        "release baseline requires a matching Actrium SDK and the release-baseline feature"
-    );
     let root = std::env::current_dir()?;
     let authority_dir = root.parent().context("missing Test service")?;
     ensure!(
@@ -207,7 +201,6 @@ pub(super) async fn serve(
         allow_unknown_accelerator_expiry: development
             && endorsements.missing_expiry_deployment.as_ref() == Some(&scope),
     };
-    #[cfg(feature = "release-baseline")]
     let baseline = release_baseline
         .map(|(directory, minimum)| {
             ensure!(
@@ -288,13 +281,10 @@ pub(super) async fn serve(
         records: ledger,
         allow_development_credentials: development,
     };
-    #[cfg(feature = "release-baseline")]
     let router = match baseline {
         Some(authority) => live::router_with_baseline(settings, authority).await?,
         None => live::router(settings).await?,
     };
-    #[cfg(not(feature = "release-baseline"))]
-    let router = live::router(settings).await?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 29445)).await?;
     eprintln!("Test compute authority listening");
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

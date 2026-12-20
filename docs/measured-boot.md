@@ -53,8 +53,7 @@ An enabled resource pool still needs valid storage and workload authorization.
 During an outage the guest can use its local release manifest to check installed
 tools, while new or expired remote admission remains unavailable.
 
-The private Loran composition enables this check with the
-`release-baseline` build feature and a compatible Actrium SDK. Pass
+The Nahwa Loran composition includes these checks. Pass
 `--release-baseline DIR --minimum-baseline-generation GENERATION` to its
 `compute` command. Keep `DIR` under the verifier administrator's control,
 separate from the operator deployment directory. It contains the approved
@@ -67,6 +66,14 @@ trusted state and advance it across restarts and storage recovery. Rebuilding
 or rolling back a guest cannot reset that floor.
 When revoking an approval, advance the durable floor past the revoked
 generation before restoring verifier service from a backup.
+
+In the corresponding Loran `[services.verifier.runtime_assurance]`
+configuration, set `baseline_status_port = 29445`. Keep the compute status
+endpoint on loopback and outside the public reverse proxy. Discovery obtains
+a fresh signed status for the current runtime grant on each query. An
+expired, replaced or revoked approval suppresses the next result. A client
+that already received a signed result may display it until its next query or
+the result's short expiry.
 
 Use canonical JSON with a trailing LF for `approval.json`. The administrator
 approves these values from independent inputs.

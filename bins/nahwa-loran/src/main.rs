@@ -1,7 +1,6 @@
 //! Private composition entry points. The local release API has no TCP listener.
 mod compute;
 mod hardware;
-#[cfg(any(test, feature = "release-baseline"))]
 mod release_baseline;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
