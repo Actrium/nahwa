@@ -50,8 +50,8 @@ Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C
 ```sh
 export ACTRIUM="$PWD/../actrium-sdk"
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 601ca05c5e570cd0f084c0dc9c85c61871f518ce
-git -C "$ACTRIUM" checkout --detach 601ca05c5e570cd0f084c0dc9c85c61871f518ce
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 0e800bdb3a0923fcfa066a260e2dba3b25e1be43
+git -C "$ACTRIUM" checkout --detach 0e800bdb3a0923fcfa066a260e2dba3b25e1be43
 scripts/link-actrium.sh "$ACTRIUM"
 python3 -B crates/nahwa-collector/prepare.py
 cargo build --release --locked -p nahwa-runtime --no-default-features --features runtime
