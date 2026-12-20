@@ -1,4 +1,4 @@
-//! Admit only the dedicated, preformatted partition in the signed enrollment.
+//! Admit only the preformatted volume explicitly named by the signed enrollment.
 //! UUIDs and this local marker prevent accidental reuse. They cannot authenticate
 //! restored storage or replace a fresh registration and external authorization.
 use anyhow::{Context, Result, ensure};
@@ -13,6 +13,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(any(test, target_os = "linux"))]
+mod whole;
+
 const MARKER: &str = ".actrium-volume";
 const LEASES: &str = "nahwa-device-leases";
 
@@ -21,11 +24,35 @@ const LEASES: &str = "nahwa-device-leases";
 pub(super) struct Volume {
     #[serde(deserialize_with = "canonical_uuid")]
     pub filesystem_uuid: Uuid,
-    #[serde(deserialize_with = "canonical_uuid")]
-    pub partition_uuid: Uuid,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_uuid"
+    )]
+    pub partition_uuid: Option<Uuid>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_string"
+    )]
+    kind: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_uuid"
+    )]
+    volume_uuid: Option<Uuid>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_string"
+    )]
+    wwid_sha256: Option<String>,
     pub minimum_bytes: u64,
     pub free_bytes: u64,
 }
+
+const WHOLE_DISK: &str = "whole-disk-ext4-nvme-wwid-v1";
 
 fn canonical_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Uuid, D::Error> {
     let text = String::deserialize(d)?;
@@ -35,31 +62,85 @@ fn canonical_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Uuid, D::Err
         .ok_or_else(|| serde::de::Error::custom("noncanonical volume UUID"))
 }
 
+fn optional_uuid<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Uuid>, D::Error> {
+    canonical_uuid(d).map(Some)
+}
+
+fn optional_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
 impl Volume {
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.filesystem_uuid.is_nil()
+                && !self.filesystem_uuid.is_max()
+                && self.free_bytes > 0
+                && self.free_bytes <= self.minimum_bytes,
+            "invalid volume authorization"
+        );
+        match self.kind.as_deref() {
+            None => ensure!(
+                self.partition_uuid
+                    .is_some_and(|v| !v.is_nil() && !v.is_max() && v != self.filesystem_uuid)
+                    && self.volume_uuid.is_none()
+                    && self.wwid_sha256.is_none(),
+                "invalid partition authorization"
+            ),
+            Some(WHOLE_DISK) => ensure!(
+                self.partition_uuid.is_none()
+                    && self
+                        .volume_uuid
+                        .is_some_and(|v| !v.is_nil() && !v.is_max() && v != self.filesystem_uuid)
+                    && self.wwid_sha256.as_deref().is_some_and(|v| {
+                        v.len() == 64
+                            && v.bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                            && v.bytes().any(|b| b != b'0')
+                    }),
+                "invalid whole disk authorization"
+            ),
+            _ => anyhow::bail!("unknown volume authorization"),
+        }
+        Ok(())
+    }
+
+    pub(super) fn whole(&self) -> bool {
+        self.kind.as_deref() == Some(WHOLE_DISK)
+    }
+
     fn marker(&self, directory: &str, binding: &[u8; 32]) -> Result<[u8; 32]> {
+        self.validate()?;
         let name = directory
             .strip_prefix("nahwa-")
             .context("invalid service directory")?;
         let id = Uuid::try_parse(name)?;
         ensure!(
-            !id.is_nil()
-                && id.simple().to_string() == name
-                && *binding != [0; 32]
-                && !self.filesystem_uuid.is_nil()
-                && !self.partition_uuid.is_nil()
-                && self.filesystem_uuid != self.partition_uuid
-                && self.free_bytes > 0
-                && self.free_bytes <= self.minimum_bytes,
+            !id.is_nil() && id.simple().to_string() == name && *binding != [0; 32],
             "invalid volume authorization"
         );
-        Ok(Sha256::new()
-            .chain_update(b"nahwa.volume/1\0")
-            .chain_update(self.filesystem_uuid.as_bytes())
-            .chain_update(self.partition_uuid.as_bytes())
-            .chain_update(binding)
-            .chain_update(directory.as_bytes())
-            .finalize()
-            .into())
+        let mut h = Sha256::new();
+        if let Some(partition) = self.partition_uuid {
+            h.update(b"nahwa.volume/1\0");
+            h.update(self.filesystem_uuid.as_bytes());
+            h.update(partition.as_bytes());
+        } else {
+            h.update(b"nahwa.whole-volume/1\0");
+            h.update(self.filesystem_uuid.as_bytes());
+            h.update(
+                self.volume_uuid
+                    .context("missing volume identity")?
+                    .as_bytes(),
+            );
+            h.update(hex::decode(
+                self.wwid_sha256
+                    .as_deref()
+                    .context("missing disk identity")?,
+            )?);
+        }
+        h.update(binding);
+        h.update(directory.as_bytes());
+        Ok(h.finalize().into())
     }
 
     fn capacity(&self, blocks: u64, available: u64, unit: u64) -> Result<()> {
@@ -79,6 +160,7 @@ impl Volume {
     // Use low-level blkid fields, never the udev cache or a label. Reject a
     // partial match as well as an ambiguous result across multiple partitions.
     fn matches(&self, probe: &str) -> Result<bool> {
+        self.validate()?;
         let mut fields = BTreeMap::new();
         for line in probe.lines().filter(|line| !line.is_empty()) {
             let (key, value) = line.split_once('=').context("invalid partition probe")?;
@@ -93,7 +175,23 @@ impl Volume {
                 .is_some_and(|value| value.eq_ignore_ascii_case(&id.to_string()))
         };
         let fs = matches_id("UUID", self.filesystem_uuid);
-        let part = matches_id("PART_ENTRY_UUID", self.partition_uuid);
+        if self.whole() {
+            if !fs {
+                return Ok(false);
+            }
+            ensure!(
+                fields.get("TYPE") == Some(&"ext4")
+                    && !fields.contains_key("PART_ENTRY_UUID")
+                    && !fields.contains_key("PART_ENTRY_SCHEME")
+                    && !fields.contains_key("PTTYPE"),
+                "whole disk filesystem or layout disagree"
+            );
+            return Ok(true);
+        }
+        let part = matches_id(
+            "PART_ENTRY_UUID",
+            self.partition_uuid.context("missing partition")?,
+        );
         if !fs && !part {
             return Ok(false);
         }
@@ -205,6 +303,9 @@ struct Binding<'a> {
     identity: &'a [u8; 32],
     marker: [u8; 32],
     initialize: bool,
+    // The caller has verified an existing host lease directory and its bind
+    // mount. Reusing that exact inode preserves quarantine across upgrades.
+    external_lease: bool,
 }
 
 // First use admits an empty ext4 filesystem only. Without an invitation,
@@ -265,7 +366,7 @@ fn bound(path: &Path, binding: &Binding<'_>, owner: (u32, u32)) -> Result<bool> 
         }
     }
     ensure!(
-        !interrupted || (sealed && !leases),
+        !interrupted || (sealed && (!leases || binding.external_lease)),
         "untrusted partial enrollment"
     );
     ensure!(
@@ -273,7 +374,8 @@ fn bound(path: &Path, binding: &Binding<'_>, owner: (u32, u32)) -> Result<bool> 
         "unbound or inaccessible data volume"
     );
     ensure!(
-        (binding.initialize && !leases) || (sealed && enrolled && leases),
+        (binding.initialize && (!leases || binding.external_lease))
+            || (sealed && enrolled && leases),
         "incomplete volume enrollment"
     );
     Ok(sealed)
@@ -281,12 +383,53 @@ fn bound(path: &Path, binding: &Binding<'_>, owner: (u32, u32)) -> Result<bool> 
 
 #[cfg(target_os = "linux")]
 pub(super) fn mount(volume: &Volume, service: &str, binding: &[u8; 32]) -> Result<()> {
-    linux::attach(volume, service, binding, true)
+    if volume.whole() {
+        whole::attach(volume, service, binding, true)
+    } else {
+        linux::attach(volume, service, binding, true)
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn resume(volume: &Volume, service: &str, binding: &[u8; 32]) -> Result<()> {
-    linux::attach(volume, service, binding, false)
+    if volume.whole() {
+        whole::attach(volume, service, binding, false)
+    } else {
+        linux::attach(volume, service, binding, false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn unsafe_whole_mount(volume: &Volume) -> Result<bool> {
+    // A private mount must not survive a failed authorization attempt. In
+    // particular, do not hide a failed cleanup behind registration-only mode.
+    private_mount_present(
+        &fs::read_to_string("/proc/self/mountinfo")?,
+        &whole::scope_name(volume)?,
+    )
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn private_mount_present(mounts: &str, namespace: &str) -> Result<bool> {
+    let scope = format!("/{namespace}");
+    for line in mounts.lines() {
+        let (left, _) = line.split_once(" - ").context("invalid mount table")?;
+        let mut fields = left.split_ascii_whitespace();
+        let root = fields.nth(3).context("missing mount root")?;
+        let target = fields.next().context("missing mountpoint")?;
+        if target == "/run/actrium/private-volume/volume"
+            || (target == "/data" && root == scope)
+            || target == "/data/nahwa-device-leases"
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn cleanup_failed(error: &anyhow::Error) -> bool {
+    error.is::<whole::UnsafeCleanup>()
 }
 
 #[cfg(target_os = "linux")]
@@ -310,7 +453,7 @@ mod linux {
         Ok(dir.read_dir()?.next().is_none())
     }
 
-    fn probe(path: &Path) -> Result<String> {
+    pub(super) fn probe(path: &Path) -> Result<String> {
         let output = Command::new("/usr/bin/timeout")
             .env_clear()
             .args(["-k", "1", "5", "/usr/sbin/blkid", "-p", "-o", "export"])
@@ -336,7 +479,7 @@ mod linux {
         Ok(String::from_utf8(output.stdout)?)
     }
 
-    fn device_number(dev: u64) -> String {
+    pub(super) fn device_number(dev: u64) -> String {
         format!("{}:{}", major(dev), minor(dev))
     }
 
@@ -467,7 +610,7 @@ mod linux {
         }
     }
 
-    fn bind_new(seal: &[u8; 32]) -> Result<()> {
+    pub(super) fn bind_new(seal: &[u8; 32]) -> Result<()> {
         let root = File::open(DATA)?;
         root.set_permissions(Permissions::from_mode(0o711))?;
         // Publish the sealed inode without overwriting any named file.
@@ -495,6 +638,7 @@ mod linux {
             identity: binding,
             marker: volume.marker(service, binding)?,
             initialize,
+            external_lease: false,
         };
         let target = Path::new(DATA).symlink_metadata()?;
         ensure!(
@@ -556,7 +700,10 @@ mod tests {
     fn spec() -> Volume {
         Volume {
             filesystem_uuid: Uuid::new_v4(),
-            partition_uuid: Uuid::new_v4(),
+            partition_uuid: Some(Uuid::new_v4()),
+            kind: None,
+            volume_uuid: None,
+            wwid_sha256: None,
             minimum_bytes: 8192,
             free_bytes: 4096,
         }
@@ -571,7 +718,7 @@ mod tests {
         let mut v = spec();
         let mut value = serde_json::to_value(&v)?;
         let mut alternate = value.clone();
-        alternate["partition_uuid"] = v.partition_uuid.simple().to_string().into();
+        alternate["partition_uuid"] = v.partition_uuid.unwrap().simple().to_string().into();
         assert!(serde_json::from_value::<Volume>(alternate).is_err());
         value["extra"] = true.into();
         assert!(serde_json::from_value::<Volume>(value).is_err());
@@ -583,7 +730,7 @@ mod tests {
         for invalid in ["/data", "nahwa-../", LEASES, "nahwa-"] {
             assert!(v.marker(invalid, &[1; 32]).is_err());
         }
-        v.partition_uuid = v.filesystem_uuid;
+        v.partition_uuid = Some(v.filesystem_uuid);
         assert!(v.marker(&name, &[1; 32]).is_err());
         Ok(())
     }
@@ -593,14 +740,15 @@ mod tests {
         let v = spec();
         let output = format!(
             "UUID={}\nTYPE=ext4\nPART_ENTRY_UUID={}\nPART_ENTRY_SCHEME=gpt\n",
-            v.filesystem_uuid, v.partition_uuid
+            v.filesystem_uuid,
+            v.partition_uuid.unwrap()
         );
         assert!(v.matches(&output)?);
         assert!(!spec().matches(&output)?);
         for changed in [
             output.replace("gpt", "dos"),
             output.replace("ext4", "ext3"),
-            output.replace(&v.partition_uuid.to_string(), ""),
+            output.replace(&v.partition_uuid.unwrap().to_string(), ""),
             output.replace(&v.filesystem_uuid.to_string(), ""),
             format!("{output}TYPE=ext4\n"),
             format!("{output}PTTYPE=dos\n"),
@@ -666,6 +814,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_whole_disk_cleanup_is_not_treated_as_missing_storage() -> Result<()> {
+        let ns = ".actrium-storage-id";
+        assert!(!private_mount_present(
+            "4 1 8:1 / /data rw - ext4 /dev/test rw\n",
+            ns
+        )?);
+        assert!(private_mount_present(
+            "4 1 8:1 / /run/actrium/private-volume/volume ro - ext4 /dev/test ro\n",
+            ns
+        )?);
+        assert!(private_mount_present(
+            "4 1 8:1 /.actrium-storage-id /data rw - ext4 /dev/test rw\n",
+            ns
+        )?);
+        assert!(private_mount_present(
+            "4 1 8:1 /nahwa-device-leases /data/nahwa-device-leases rw - ext4 /dev/test rw\n",
+            ns
+        )?);
+        assert!(private_mount_present("malformed", ns).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn resume_checks_both_pins_without_initializing_an_empty_volume() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -679,6 +850,7 @@ mod tests {
             identity: &identity,
             marker: tag,
             initialize: false,
+            external_lease: false,
         };
         let inspect = || bound(root, &scope, owner);
         let mode = |path: &Path, bits| fs::set_permissions(path, fs::Permissions::from_mode(bits));
@@ -725,6 +897,7 @@ mod tests {
             identity: &[1; 32],
             marker: spec().marker(&service, &[1; 32])?,
             initialize: true,
+            external_lease: false,
         };
         let inspect = || bound(root, &scope, owner);
         let mode = |p: &Path, bits| fs::set_permissions(p, fs::Permissions::from_mode(bits));
@@ -797,6 +970,7 @@ mod tests {
             identity: &[1; 32],
             marker: tag,
             initialize: true,
+            external_lease: false,
         };
         let inspect = || bound(root, &scope, owner);
         let mode = |path: &Path, bits| fs::set_permissions(path, fs::Permissions::from_mode(bits));
