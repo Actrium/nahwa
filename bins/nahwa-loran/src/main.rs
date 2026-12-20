@@ -1,6 +1,8 @@
 //! Private composition entry points. The local release API has no TCP listener.
 mod compute;
 mod hardware;
+#[cfg(any(test, feature = "release-baseline"))]
+mod release_baseline;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::VerifyingKey;
@@ -38,6 +40,12 @@ enum Mode {
         /// Locally trusted ASP domain for signed release approvals.
         #[arg(long)]
         asp_audience: String,
+        /// Directory with the independently approved OS release baseline.
+        #[arg(long, requires = "minimum_baseline_generation")]
+        release_baseline: Option<PathBuf>,
+        /// Rollback floor retained by the verifier administrator across restarts.
+        #[arg(long, requires = "release_baseline", value_parser = clap::value_parser!(u64).range(1..))]
+        minimum_baseline_generation: Option<u64>,
     },
     /// Resolve the current public Realm assurance key from the local Test Signer.
     ComputeKey {
@@ -72,13 +80,23 @@ async fn main() -> Result<()> {
             vendor,
             operator,
             asp_audience,
+            release_baseline,
+            minimum_baseline_generation,
         } => {
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::WARN)
                 .with_ansi(false)
                 .with_target(false)
                 .init();
-            compute::serve(&config, &approval, &vendor, &operator, &asp_audience).await
+            compute::serve(
+                &config,
+                &approval,
+                &vendor,
+                &operator,
+                &asp_audience,
+                release_baseline.zip(minimum_baseline_generation),
+            )
+            .await
         }
         Mode::ComputeKey { config, realm } => {
             let (_, key) = compute::authority(&config, &realm).await?;

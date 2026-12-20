@@ -9,7 +9,7 @@ use signer::GrpcClientConfig;
 use std::{
     fs,
     os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(super) async fn authority(config: &Path, realm: &str) -> Result<(AppProfiles, [u8; 32])> {
@@ -82,6 +82,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::{sync::Arc, time::Duration};
 
+#[cfg(feature = "release-baseline")]
+mod approved_release;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Reference {
@@ -137,7 +140,13 @@ pub(super) async fn serve(
     vendor: &Path,
     operator: &str,
     asp_audience: &str,
+    release_baseline: Option<(PathBuf, u64)>,
 ) -> Result<()> {
+    #[cfg(not(feature = "release-baseline"))]
+    ensure!(
+        release_baseline.is_none(),
+        "release baseline requires a matching Actrium SDK and the release-baseline feature"
+    );
     let root = std::env::current_dir()?;
     let authority_dir = root.parent().context("missing Test service")?;
     ensure!(
@@ -198,6 +207,24 @@ pub(super) async fn serve(
         allow_unknown_accelerator_expiry: development
             && endorsements.missing_expiry_deployment.as_ref() == Some(&scope),
     };
+    #[cfg(feature = "release-baseline")]
+    let baseline = release_baseline
+        .map(|(directory, minimum)| {
+            ensure!(
+                !directory.starts_with(dir),
+                "the verifier baseline must be independent of the operator deployment"
+            );
+            approved_release::Authority::new(
+                &directory,
+                minimum,
+                &operator,
+                &deployment,
+                &reference,
+                &policy,
+            )
+            .map(Arc::new)
+        })
+        .transpose()?;
     let records = root.join("records");
     let appraisal = root.join("appraisal");
     match fs::DirBuilder::new().mode(0o700).create(&appraisal) {
@@ -246,7 +273,7 @@ pub(super) async fn serve(
     let asp_path = authority_dir.join("state/asp/asp.sqlite3");
     ensure!(asp_path.symlink_metadata()?.is_file(), "missing ASP state");
     let asp = Arc::new(Store::open(&asp_path)?);
-    let router = live::router(Settings {
+    let settings = Settings {
         asp_audience: asp_audience.to_owned(),
         operator,
         deployment,
@@ -260,8 +287,14 @@ pub(super) async fn serve(
         identities,
         records: ledger,
         allow_development_credentials: development,
-    })
-    .await?;
+    };
+    #[cfg(feature = "release-baseline")]
+    let router = match baseline {
+        Some(authority) => live::router_with_baseline(settings, authority).await?,
+        None => live::router(settings).await?,
+    };
+    #[cfg(not(feature = "release-baseline"))]
+    let router = live::router(settings).await?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 29445)).await?;
     eprintln!("Test compute authority listening");
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

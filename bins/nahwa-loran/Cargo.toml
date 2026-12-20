@@ -8,6 +8,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# Requires an Actrium SDK exposing live::router_with_baseline.
+release-baseline = []
+
 [dependencies]
 actr-protocol.workspace = true
 anyhow.workspace = true

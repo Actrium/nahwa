@@ -33,6 +33,52 @@ Do not promote the debug image or enroll its measurements as production pins.
    Additional events require independent qualification. The complete log,
    quote, service TD, MRTD, accelerator and workload checks still apply.
 
+### Provisioning-capable release baselines
+
+The signed release and lightweight attestation bind the SHA-256 of
+`/etc/actrium/provision-trust.json`. Its exact bytes include the authorized
+operator key and the eleven tool pins. The approved OS boot reference
+authenticates the root which contains the manifest. The manifest does
+not contain its own root hash.
+
+Import the exact manifest into the verifier from the independently verified
+image or its verified readback and match the signed digest. Check the
+operator against the deployment signer and the tool table against the full
+inventory committed by the current deployment and launch. The fresh Quote
+and CCEL must satisfy the approved reference for this release. Accepting an
+unsigned inventory claim from an Agent does not establish a release baseline.
+
+Evaluate release approval and revocation when issuing or renewing admission.
+An enabled resource pool still needs valid storage and workload authorization.
+During an outage the guest can use its local release manifest to check installed
+tools, while new or expired remote admission remains unavailable.
+
+The private Loran composition enables this check with the
+`release-baseline` build feature and a compatible Actrium SDK. Pass
+`--release-baseline DIR --minimum-baseline-generation GENERATION` to its
+`compute` command. Keep `DIR` under the verifier administrator's control,
+separate from the operator deployment directory. It contains the approved
+`approval.json` policy, independently trusted `release.pub`, signed
+`attestation.json` and `attestation.sig`, exact `provision-trust.json`, and
+the approved full `inventory.json`. Obtain the manifest bytes from the
+independently verified image readback. Approve the full inventory separately,
+including the deployment-specific CDI digest. Keep the minimum generation in external
+trusted state and advance it across restarts and storage recovery. Rebuilding
+or rolling back a guest cannot reset that floor.
+When revoking an approval, advance the durable floor past the revoked
+generation before restoring verifier service from a backup.
+
+Use canonical JSON with a trailing LF for `approval.json`. The administrator
+approves these values from independent inputs.
+
+| Fields | Approved values |
+| --- | --- |
+| `format`, `state` | `nahwa.os-baseline-approval/1` and `active` or `revoked` |
+| `generation`, `issued_ms`, `expires_ms` | An increasing approval generation and the applicable Unix millisecond window |
+| `os_version`, `os_release_sha256`, `attestation_sha256` | The approved release version, release manifest digest, and exact signed attestation byte digest |
+| `reference_sha256`, `inventory_sha256` | SHA-256 commitments of the canonical boot reference and full runtime inventory |
+| `release_key_sha256` | SHA-256 of the 32 raw Ed25519 public-key bytes. `release.pub` stores those bytes as lowercase hex followed by LF. |
+
 ## Offline diagnostic boundary
 
 Use a fresh verifier-generated 32-byte random challenge, represented as
