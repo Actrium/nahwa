@@ -30,6 +30,23 @@ def write(path, payload):
 
 
 class MediaTests(unittest.TestCase):
+    def test_volume_formats_require_distinct_exact_bindings(self):
+        gpt = deepcopy(self.seed["volume"])
+        media.volume_policy(gpt)
+        whole = dict(gpt)
+        whole["volume_uuid"] = whole.pop("partition_uuid")
+        whole.update(kind="whole-disk-ext4-nvme-wwid-v1", wwid_sha256="ab" * 32)
+        media.volume_policy(whole)
+        for malformed in (
+            dict(whole, kind="automatic"),
+            dict(whole, partition_uuid=gpt["partition_uuid"]),
+            dict(whole, volume_uuid=whole["filesystem_uuid"]),
+            dict(whole, wwid_sha256="00" * 32),
+            {key: value for key, value in whole.items() if key != "kind"},
+        ):
+            with self.assertRaises(ValueError):
+                media.volume_policy(malformed)
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()

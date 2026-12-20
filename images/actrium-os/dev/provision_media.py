@@ -215,6 +215,22 @@ def enrollment(obj, permit):
             require(base64.b64encode(der).decode("ascii") == "".join(pem.splitlines()[1:-1]))
 
 
+def volume_policy(volume):
+    if isinstance(volume, dict) and "kind" in volume:
+        fields(volume, "kind filesystem_uuid volume_uuid wwid_sha256 minimum_bytes free_bytes")
+        require(volume["kind"] == "whole-disk-ext4-nvme-wwid-v1")
+        pin(volume["wwid_sha256"])
+        device_uuid = volume["volume_uuid"]
+    else:
+        fields(volume, "filesystem_uuid partition_uuid minimum_bytes free_bytes")
+        device_uuid = volume["partition_uuid"]
+    identity(volume["filesystem_uuid"])
+    identity(device_uuid)
+    number(volume["minimum_bytes"])
+    number(volume["free_bytes"], volume["minimum_bytes"])
+    require(volume["filesystem_uuid"] != device_uuid)
+
+
 def seed_policy(obj, permit, now):
     fields(obj, "format rootfs issued_ms expires_ms generation mode enrollment network", "volume")
     for name in ("generation", "issued_ms", "expires_ms"):
@@ -226,12 +242,7 @@ def seed_policy(obj, permit, now):
     # Registration and data-volume eligibility are separate decisions.
     volume = obj.get("volume")
     if volume is not None:
-        fields(volume, "filesystem_uuid partition_uuid minimum_bytes free_bytes")
-        identity(volume["filesystem_uuid"])
-        identity(volume["partition_uuid"])
-        number(volume["minimum_bytes"])
-        number(volume["free_bytes"], volume["minimum_bytes"])
-        require(volume["filesystem_uuid"] != volume["partition_uuid"])
+        volume_policy(volume)
     net = obj["network"]
     if obj["mode"] == "prepare":
         require(net is None)

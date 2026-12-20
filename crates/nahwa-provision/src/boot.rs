@@ -155,15 +155,24 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
     let scope = format!("nahwa-{}", e.service.simple());
     let binding = e.binding()?;
     *phase = "volume";
-    let available = e.storage_bytes > 0
-        && s.volume.as_ref().is_some_and(|v| {
-            if e.invitation.is_some() {
-                volume::mount(v, &scope, &binding)
-            } else {
-                volume::resume(v, &scope, &binding)
+    let available = if let Some(v) = s.volume.as_ref().filter(|_| e.storage_bytes > 0) {
+        let result = if e.invitation.is_some() {
+            volume::mount(v, &scope, &binding)
+        } else {
+            volume::resume(v, &scope, &binding)
+        };
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                if volume::cleanup_failed(&error) || volume::unsafe_whole_mount(v)? {
+                    return Err(error.context("unresolved workload volume mount"));
+                }
+                false
             }
-            .is_ok()
-        });
+        }
+    } else {
+        false
+    };
     let root = if available {
         Path::new("/data").join(scope)
     } else {

@@ -148,6 +148,9 @@ pub fn verify(
     );
     seed.valid_at(now)?;
     seed.enrollment.validate()?;
+    if let Some(volume) = &seed.volume {
+        volume.validate()?;
+    }
     match (seed.mode, &seed.network) {
         (Mode::Prepare, None) => ensure!(
             seed.enrollment.invitation.is_some(),

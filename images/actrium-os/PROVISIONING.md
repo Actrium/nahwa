@@ -282,8 +282,17 @@ reuse a disk from a different machine to bypass enrollment. UUIDs and local mark
 accidental selection. Provide storage integrity and rollback protection
 through the trusted infrastructure.
 
-The active mount permits execution and private device nodes, with
-`nosuid` and `noatime`. The provisioner binds a service directory named
+An existing whole-device ext4 NVMe volume can use the explicitly signed
+`whole-disk-ext4-nvme-wwid-v1` layout. It binds the filesystem UUID, a
+distinct volume UUID and the SHA-256 of the canonical device WWID without
+the trailing newline. The guest probes the device read-only and exposes
+the authorized service area and lease directory through the workload mount.
+Sibling data stays in place. A missing identity or an inconsistent layout
+fails closed without formatting or repartitioning the disk.
+
+The writable mount permits execution with `nosuid`, `noatime`, and `nodev`.
+Each GPU task uses its own bounded device tmpfs under `/run`.
+The provisioner binds a service directory named
 `/data/nahwa-<32 lowercase UUID digits>`, preserves the host-wide
 `/data/nahwa-device-leases` directory and checks the installed inventory.
 For the Collector, the copied library has the fixed name
