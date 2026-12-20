@@ -43,6 +43,7 @@ impl<'a> Auth<'a> {
         relay: Arc<Relay>,
         slot: &Slot,
         config: [u8; 32],
+        closed_network_syd_policy: [u8; 32],
     ) -> Result<Self> {
         let d = &boot.deployment;
         let launch = Launch {
@@ -58,6 +59,7 @@ impl<'a> Auth<'a> {
             guest_sign: guest.sign(),
             guest_dh: guest.dh(),
             sandbox: "syd-oci/1".into(),
+            closed_network_syd_policy: Some(closed_network_syd_policy),
         };
         launch.digest(d).map_err(anyhow::Error::msg)?;
         let service = control_request(&relay, &json!({"op":"identity"})).await?;

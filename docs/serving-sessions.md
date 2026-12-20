@@ -77,3 +77,30 @@ Each frame is one UTF-8 JSON object followed by LF. Submit at most 512 bytes inc
 The launcher checks for disconnects every 250 ms between serialized operations. This is not a hard latency bound. A disconnect, unexpected input, failed renewal proof or failed delivery retires the corresponding session. The launcher fences dispatch in Hyper before requesting Loran revocation and removing the Guest channel. Loss of an already granted session in Loran also fences the channel in Hyper and the Guest. Trusted runtime failures still fail closed for the workload.
 
 On socket loss, deadline, failed verification or unexpected reply, revoke the local channel and abandon pending calls. A replacement runtime admission requires a fresh connection and handshake. Public-model admission never releases model keys.
+
+### Discovery assurance for closed OCI networking
+
+The protected launcher verifies the applied Syd configuration and checks the
+live Guest network namespace for a single loopback interface. It repeats the
+network check when it validates the running sandbox. The signed admission
+transcript commits to the checked Syd policy, the launched package, and the
+current instance. The managed relay rejects HTTP grants, dependency calls,
+and workload configuration for this closed OCI path.
+
+Loran can project this admission as `CONTROLLED` for the Service when the
+running placement and GPU lease are current, the independently signed OS
+baseline remains valid, and the authenticated Realm selection and ASP
+deployment grant no egress. Configure the exact audited OS release statement
+and Syd policy under `services.verifier.runtime_assurance.controlled_oci`
+using `release_attestation_sha256` and `syd_policy_sha256`. Both pins must
+describe the configuration reviewed for the closed OCI boundary. Approve
+only release images with no debugging or administrative path that can change
+the measured runtime or its isolation. A debug image with privileged SSH
+cannot provide this assurance.
+
+Existing admissions without the new signed networking observation remain
+`UNVERIFIED`. A different release, a different policy, an egress grant, or a
+warning also prevents a controlled result. A stale execution, retired
+instance, revoked baseline, or expired lease cannot be projected as current.
+The Front retains its own assurance. Discovery evaluates the application
+using both member results.

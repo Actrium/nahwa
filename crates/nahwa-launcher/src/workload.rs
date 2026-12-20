@@ -105,9 +105,16 @@ impl Running {
             guest,
         };
         host.check(b)?;
-        let auth = Auth::register(b, host.guest, relay.clone(), slot, measurement)
-            .await
-            .context("register live Service with Loran")?;
+        let auth = Auth::register(
+            b,
+            host.guest,
+            relay.clone(),
+            slot,
+            measurement,
+            host.sandbox.closed_network_policy()?,
+        )
+        .await
+        .context("register live Service with Loran")?;
         self.registered = true;
         eprintln!("Managed identity and live accelerator assignment verified");
         let mut grant = auth

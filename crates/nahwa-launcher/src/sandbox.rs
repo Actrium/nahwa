@@ -530,7 +530,7 @@ mod linux {
         cmd.spawn().context("spawn systemd supervisor")
     }
 
-    fn network(init: &Process, supervisor: &Process) -> Result<u64> {
+    fn network(init: &Process, supervisor: &Process, initialize: bool) -> Result<u64> {
         let ns = File::open(proc_path(init.pid, "ns/net"))?;
         let id = ns.metadata()?.ino();
         ensure!(
@@ -562,8 +562,10 @@ mod linux {
             );
             Ok(out.stdout)
         };
-        checks::loopback(&ip(&["-j", "link", "show"])?, false)?;
-        ip(&["link", "set", "dev", "lo", "up"])?;
+        if initialize {
+            checks::loopback(&ip(&["-j", "link", "show"])?, false)?;
+            ip(&["link", "set", "dev", "lo", "up"])?;
+        }
         checks::loopback(&ip(&["-j", "link", "show"])?, true)?;
         ensure!(
             id == fs::metadata(proc_path(init.pid, "ns/net"))?.ino(),
@@ -671,7 +673,7 @@ mod linux {
                     ensure!(pids.next().is_none(), "multiple supervisors");
                     member(supervisor.pid, &self.spec, &parent_group)?;
                     supervisor.executable(self.spec.pins.supervisor)?;
-                    let network = network(&init, &supervisor)?;
+                    let network = network(&init, &supervisor, true)?;
                     self.running = Some(Running {
                         init,
                         supervisor,
@@ -719,6 +721,17 @@ mod linux {
         pub fn network(&self) -> u64 {
             self.running.as_ref().map_or(0, |r| r.network)
         }
+        /// Policy committed by the launcher after the exact profile and live
+        /// namespace have both been checked.
+        pub fn closed_network_policy(&self) -> Result<[u8; 32]> {
+            let active = self.running.as_ref().context("missing supervisor")?;
+            ensure!(
+                network(&active.init, &active.supervisor, false)? == active.network,
+                "Guest network namespace changed"
+            );
+            Ok(self.spec.pins.policy)
+        }
+
         pub fn cgroup(&self) -> &str {
             &self.group
         }
@@ -772,6 +785,7 @@ mod linux {
                 "Guest namespace identity changed"
             );
             devices.check_process(self.pid(), &self.group, active.network)?;
+            self.closed_network_policy()?;
             self.spec.validate_directories()?;
             let config = metadata_file(&bundle.join("config.json"))?;
             ensure!(
