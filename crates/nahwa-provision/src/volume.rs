@@ -156,28 +156,18 @@ fn mounted(table: &str, device: &str, parent: &str) -> Result<Mount> {
                 && root == "/"
                 && fs.next() == Some("ext4")
                 && has("nosuid")
-                && has("noatime"),
+                && has("noatime")
+                && has("nodev"),
             "disallowed data mount"
         );
         let super_flags = fs.nth(1).context("missing filesystem flags")?;
         let flag = |f| super_flags.split(',').any(|v| v == f);
-        state = if has("ro")
-            && !has("rw")
-            && has("nodev")
-            && has("noexec")
-            && flag("ro")
-            && !flag("rw")
-        {
+        state = if has("ro") && !has("rw") && has("noexec") && flag("ro") && !flag("rw") {
             Mount::Probe
         } else {
             ensure!(
-                has("rw")
-                    && !has("ro")
-                    && !has("nodev")
-                    && !has("noexec")
-                    && flag("rw")
-                    && !flag("ro"),
-                "data volume requires devices and execution"
+                has("rw") && !has("ro") && !has("noexec") && flag("rw") && !flag("ro"),
+                "data volume requires writable and executable access"
             );
             Mount::Active
         };
@@ -445,12 +435,9 @@ mod linux {
             );
             drop(fd);
             ensure!(volume.matches(&probe(&self.path)?)?, "data volume changed");
-            let flags = MountFlags::NOATIME | MountFlags::NOSUID;
+            let flags = MountFlags::NOATIME | MountFlags::NOSUID | MountFlags::NODEV;
             let (flags, options) = if probing {
-                (
-                    flags | MountFlags::RDONLY | MountFlags::NODEV | MountFlags::NOEXEC,
-                    c"noload",
-                )
+                (flags | MountFlags::RDONLY | MountFlags::NOEXEC, c"noload")
             } else {
                 (flags, c"errors=remount-ro")
             };
@@ -646,12 +633,12 @@ mod tests {
 
     #[test]
     fn mount_must_be_unique_and_fit_the_current_phase() -> Result<()> {
-        let active = "4 1 8:1 / /data rw,nosuid,noatime shared:4 - ext4 /dev/test rw\n";
+        let active = "4 1 8:1 / /data rw,nosuid,noatime,nodev shared:4 - ext4 /dev/test rw\n";
         let check = |s: &str| mounted(s, "8:1", "8:0");
         assert_eq!(check("")?, Mount::Absent);
         assert_eq!(check(active)?, Mount::Active);
         let probe = active
-            .replace("rw,", "ro,nodev,noexec,")
+            .replace("rw,", "ro,noexec,")
             .replace(" rw\n", " ro,noload\n");
         assert_eq!(check(&probe)?, Mount::Probe);
         for (from, to) in [
@@ -659,13 +646,14 @@ mod tests {
             (" / ", " /sub "),
             ("/data", "/elsewhere"),
             ("nosuid", "suid"),
-            ("rw,", "rw,nodev,"),
+            (",nodev", ""),
             ("rw,", "rw,noexec,"),
             ("ext4", "xfs"),
             (" rw\n", " ro\n"),
         ] {
             assert!(check(&active.replace(from, to)).is_err());
         }
+        assert!(check(&probe.replace(",nodev", "")).is_err());
         for next in [
             active.to_string(),
             active.replace("/data", "/data/extra"),
