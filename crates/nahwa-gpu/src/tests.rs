@@ -126,7 +126,7 @@ fn isolated_h20_mapping() -> Result<()> {
     let mut observation = sample(&approval, request.challenge());
     let signed = key.sign(&observation.signing_input()?).to_bytes();
     let mut slot = request.verify(&observation, &signed)?.acquire(plan, idle)?;
-    let nodes = slot.private_devices(&work, uid)?;
+    let nodes = slot.private_devices(uid)?;
     let props = nodes.properties()?;
     ensure!(props.len() == 8, "unexpected runtime grant");
     let unit = |allow: bool| -> Result<()> {
@@ -205,11 +205,6 @@ fn isolated_h20_mapping() -> Result<()> {
     slot.release(lookup.verify(&observation, &sig)?, || {
         DevicePlan::require_idle(&idle()?)
     })?;
-    ensure!(
-        fs::read_dir(work)?
-            .flatten()
-            .all(|p| !p.file_name().as_encoded_bytes().starts_with(b".devices-")),
-        "private nodes left behind"
-    );
+    device::check_no_private_devices()?;
     Ok(())
 }

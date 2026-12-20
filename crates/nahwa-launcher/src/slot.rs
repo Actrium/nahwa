@@ -7,8 +7,6 @@ use asp_protocol::accelerator::Lease;
 #[cfg(target_os = "linux")]
 use nahwa_gpu::device::PrivateDevices;
 use nahwa_gpu::{ActiveSlot, Assignment, device::DevicePlan};
-#[cfg(target_os = "linux")]
-use std::path::Path;
 use std::{
     process::Stdio,
     sync::{Arc, Mutex},
@@ -218,9 +216,9 @@ impl Slot {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn private_devices(&self, parent: &Path, uid: u32) -> Result<PrivateDevices> {
+    pub fn private_devices(&self, uid: u32) -> Result<PrivateDevices> {
         self.check()?;
-        lock(&self.state)?.active.private_devices(parent, uid)
+        lock(&self.state)?.active.private_devices(uid)
     }
 
     /// Wake immediately on an authority failure and also check the local

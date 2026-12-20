@@ -239,13 +239,9 @@ impl ActiveSlot {
         })
     }
     #[cfg(target_os = "linux")]
-    pub fn private_devices(
-        &mut self,
-        parent: &std::path::Path,
-        uid: u32,
-    ) -> Result<device::PrivateDevices> {
+    pub fn private_devices(&mut self, uid: u32) -> Result<device::PrivateDevices> {
         self.check()?;
-        let nodes = device::PrivateDevices::create(&self.plan, parent, uid)?;
+        let nodes = device::PrivateDevices::create(&self.plan, uid)?;
         self.check()?;
         Ok(nodes)
     }

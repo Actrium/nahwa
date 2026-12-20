@@ -56,9 +56,15 @@ fn drained(root: &Path, lease: &Lease) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     }
+    nahwa_gpu::device::check_no_private_devices()?;
     for dir in ["grant", "runtime", "volume"] {
         let path = run.join(dir);
-        let md = path.symlink_metadata()?;
+        let md = match path.symlink_metadata() {
+            Ok(md) => md,
+            // Prior launches kept their private nodes in the data volume.
+            Err(e) if dir == "grant" && e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
         ensure!(
             md.is_dir()
                 && md.uid() == 0

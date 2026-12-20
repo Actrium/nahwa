@@ -240,7 +240,6 @@ impl Boot {
             accounts.guest_gid,
             0o700,
         )?;
-        directory(&run.join("grant"), 0, 0, 0o700)?;
         Ok(Self {
             root: root.into(),
             snapshot: snapshot.into(),

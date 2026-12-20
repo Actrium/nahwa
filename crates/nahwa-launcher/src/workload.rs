@@ -83,9 +83,7 @@ impl Running {
         );
         slot.check()?;
         let listener = GuestListener::bind(&b.run, a.guest_uid, a.guest_gid, &b.verifier)?;
-        let devices = self
-            .devices
-            .insert(slot.private_devices(&b.run.join("grant"), a.guest_uid)?);
+        let devices = self.devices.insert(slot.private_devices(a.guest_uid)?);
         let (spec, measurement) = b.sandbox(slot, runtime).context("authorized mount plan")?;
         let sandbox = self
             .sandbox
@@ -220,6 +218,7 @@ impl Running {
             eprintln!("Device removal: {e}");
             drained = false;
         }
+        drained &= nahwa_gpu::device::check_no_private_devices().is_ok();
         if let Some(view) = self.volume.take()
             && let Err(e) = view.unmount()
         {
