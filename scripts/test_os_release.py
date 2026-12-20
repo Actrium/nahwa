@@ -1,6 +1,7 @@
 """Offline release tests. Never contact a service or load a signing key."""
 import json
 import io
+import hashlib
 from pathlib import Path
 import runpy
 import subprocess
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 ci = runpy.run_path(str(Path(__file__).with_name("os_release.py")))
 Error = ci["ReleaseError"]
+ABSENT = object()
 
 
 class ReleaseTests(unittest.TestCase):
@@ -150,6 +152,7 @@ class ReleaseTests(unittest.TestCase):
             statement = json.loads(body.read_bytes())
             self.assertEqual(statement["os_version"], self.tag[1:])
             self.assertNotIn("release.pub", statement)
+            self.assertNotIn("provision_trust_sha256", statement)
             for name in ("attestation.json", "attestation.sig"):
                 target = work / "delivery" / name
                 original = target.read_bytes()
@@ -157,6 +160,52 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaises((Error, subprocess.CalledProcessError)):
                     ci["verify_attestation"](work, self.tag, hashes)
                 target.write_bytes(original)
+
+    def test_compact_attestation_commits_to_authenticated_provision_trust(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            trust = "a1" * 32
+            make_fixture(work, release_trust=trust, input_trust=trust)
+            folder = work / "delivery"
+            hashes = ci["asset_set"](folder, self.tag)
+            ci["verify_attestation"](work, self.tag, hashes)
+            body = folder / "attestation.json"
+            statement = json.loads(body.read_bytes())
+            self.assertEqual(statement["provision_trust_sha256"], trust)
+            with tarfile.open(folder / "verification.tar.gz", "r:gz") as archive:
+                release_bytes = archive.extractfile("release.json").read()
+            self.assertEqual(json.loads(release_bytes)["provision_trust_sha256"], trust)
+            self.assertEqual(statement["os_release_sha256"], hashlib.sha256(release_bytes).hexdigest())
+
+            # Recomputing the outer checksum cannot substitute the signed pin.
+            statement["provision_trust_sha256"] = "b2" * 32
+            body.write_bytes(ci["canonical"](statement))
+            names = (self.disk.name, "verification.tar.gz", "attestation.json", "attestation.sig")
+            (folder / "SHA256SUMS").write_text("".join(
+                f"{ci['digest'](folder / name)}  {name}\n" for name in names))
+            hashes = ci["asset_set"](folder, self.tag)
+            with self.assertRaises(Error):
+                ci["verify_attestation"](work, self.tag, hashes)
+
+    def test_reject_inconsistent_or_invalid_signed_provision_trust(self):
+        good = "a1" * 32
+        bad_values = (None, False, {}, [], "", "0" * 64, "A1" * 32,
+                      "g1" * 32, "1" * 63, "1" * 65)
+        cases = [(value, value) for value in bad_values]
+        cases += [(good, ABSENT), (ABSENT, good), (good, "b2" * 32)]
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, (release_trust, input_trust) in enumerate(cases):
+                with self.subTest(release_trust=release_trust, input_trust=input_trust):
+                    with self.assertRaises(Error):
+                        make_fixture(Path(tmp) / str(index),
+                                     release_trust=release_trust, input_trust=input_trust)
+
+    def test_reject_ambiguous_authenticated_inputs(self):
+        # A duplicate object could otherwise conceal a trust-file commitment.
+        raw = (b'{"os":{"etc/actrium/provision-trust.json":"' + b"a1" * 32
+               + b'"},"os":{}}\n')
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(Error):
+            make_fixture(Path(tmp), raw_inputs=raw)
 
     def test_readback_requires_exact_remote_bytes(self):
         function = ci["readback_attestation"]
@@ -194,7 +243,7 @@ class ReleaseTests(unittest.TestCase):
                 ci["verify_attestation"](work, self.tag, hashes)
 
 
-def make_fixture(work):
+def make_fixture(work, *, release_trust=ABSENT, input_trust=ABSENT, raw_inputs=ABSENT):
     """Generate a disposable release using synthetic inputs and a temporary key."""
     work.mkdir(parents=True, exist_ok=True)
     folder = work / "delivery"
@@ -212,6 +261,10 @@ def make_fixture(work):
     parts = {name: ("synthetic " + name).encode() for name in (
         *boot_names, "boot/os-release", "guest.packages", "inputs.json",
         "runtime/runtime.squashfs", "runtime/runtime.verity", "tools.packages")}
+    inputs = {"os": {}}
+    if input_trust is not ABSENT:
+        inputs["os"]["etc/actrium/provision-trust.json"] = input_trust
+    parts["inputs.json"] = ci["canonical"](inputs) if raw_inputs is ABSENT else raw_inputs
     with tempfile.TemporaryDirectory() as tmp:
         private = Path(tmp) / "synthetic.pem"
         subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", private],
@@ -251,6 +304,8 @@ def make_fixture(work):
                    "os_version": tag[1:], "runtime_version": runtime_version,
                    "qcow2": image, "image": image[:-6] + ".raw", "checksums": sha(parts["SHA256SUMS"]),
                    "rootfs": {"hash": root}, "runtime": verity, "admission": "none", "boot_reference": boot}
+        if release_trust is not ABSENT:
+            release["provision_trust_sha256"] = release_trust
         parts["release.json"] = ci["canonical"](release)
         parts["release.sig"] = signer.sign(parts["release.json"])
         with tarfile.open(folder / "verification.tar.gz", "w:gz") as archive:

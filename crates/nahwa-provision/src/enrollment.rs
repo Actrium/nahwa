@@ -24,8 +24,8 @@ const LIMITED: &str = "/run/actrium/registration";
 const AGENT_BIN: &str = "/opt/actr/agent/actr";
 const INVITE: &str = "/run/actrium/agent/invite";
 const NVAT: &str = "nvat/usr/lib/x86_64-linux-gnu/libnvat.so.2";
-// The signed seed selects digests, never input or output paths. CDI is supplied
-// separately with the platform-specific deployment, before any workload.
+// The protected release manifest pins these fixed roles. The signed seed must
+// agree with those pins. CDI is supplied separately by the approved deployment.
 pub(super) const TOOLS: [(&str, &str); 11] = [
     ("actr", "/opt/actr/runtime/bin/actr"),
     ("agent/actr", AGENT_BIN),
@@ -174,6 +174,14 @@ fn single_certificate(pem: &str) -> Result<()> {
 }
 
 impl Enrollment {
+    #[cfg(target_os = "linux")]
+    pub(super) fn authorize_release(
+        &self,
+        trust: &crate::release_trust::ReleaseTrust,
+    ) -> Result<()> {
+        trust.authorize(&self.operator, &self.tools)
+    }
+
     pub(super) fn binding(&self) -> Result<[u8; 32]> {
         let binding = serde_json::to_vec(&(
             "nahwa.enrollment/1",

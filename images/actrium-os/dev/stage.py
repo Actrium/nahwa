@@ -236,6 +236,22 @@ ELF_INPUTS = (
 )
 PROBE = "usr/local/libexec/actrium-profiles"
 
+PROVISION_TRUST = "etc/actrium/provision-trust.json"
+PROVISION_TOOLS = {
+    "actr": ("runtime", "bin/actr"),
+    "agent/actr": ("root", "opt/actr/agent/actr"),
+    "launcher/actr": ("root", "opt/actr/launcher/actr"),
+    "actr-oci-supervisor": ("root", "opt/actr/bin/actr-oci-supervisor"),
+    "bwrap": ("root", "usr/bin/bwrap"),
+    "syd-oci": ("root", "opt/actr/bin/syd-oci"),
+    "jit-guard": ("root", "usr/local/libexec/jit-guard"),
+    "nahwa-collector": ("root", "usr/local/libexec/nahwa-collector"),
+    "seccomp/lib/libseccomp.so.2": ("root", "opt/actr/lib/libseccomp.so.2"),
+    "nvat/usr/bin/nvattest": ("root", "usr/bin/nvattest"),
+    "nvat/usr/lib/x86_64-linux-gnu/libnvat.so.2": ("root", NVAT),
+}
+PROVISION_TRUST_FORMAT = "nahwa.provision-trust/1"
+
 
 def check_pins(pins):
     require(
@@ -310,10 +326,138 @@ def guest_assets():
     return assets
 
 
+def read_provision_trust(tree):
+    """Parse the exact optional manifest stored in the verified OS root."""
+    path = tree / PROVISION_TRUST
+    if not os.path.lexists(path):
+        return None
+    parent = path.parent.lstat()
+    md = path.lstat()
+    require(path.parent.resolve(strict=True) == path.parent.absolute()
+            and stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.geteuid()
+            and not parent.st_mode & 0o022
+            and path.resolve(strict=True) == path.absolute()
+            and stat.S_ISREG(md.st_mode) and stat.S_IMODE(md.st_mode) == 0o644
+            and md.st_nlink == 1 and md.st_uid == os.geteuid()
+            and 0 < md.st_size <= 16384, "invalid provisioning trust manifest")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        opened = os.fstat(src.fileno())
+        require(os.path.samestat(md, opened), "changed provisioning trust manifest")
+        raw = src.read(16385)
+        after = os.fstat(src.fileno())
+        require(len(raw) == opened.st_size and opened.st_ctime_ns == after.st_ctime_ns
+                and os.path.samestat(after, path.lstat()),
+                "changed provisioning trust manifest")
+    try:
+        value = json.loads(raw)
+        canonical = (json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                allow_nan=False, ensure_ascii=True) + "\n").encode("ascii")
+    except (ValueError, UnicodeError, TypeError) as error:
+        raise ValueError("invalid provisioning trust manifest") from error
+    require(raw == canonical and isinstance(value, dict)
+            and set(value) == {"format", "operator", "tools"}
+            and value["format"] == PROVISION_TRUST_FORMAT
+            and isinstance(value["operator"], str)
+            and re.fullmatch("[a-f0-9]{64}", value["operator"])
+            and value["operator"] != "0" * 64
+            and isinstance(value["tools"], dict)
+            and set(value["tools"]) == set(PROVISION_TOOLS)
+            and all(isinstance(pin, str) and re.fullmatch("[a-f0-9]{64}", pin)
+                    and pin != "0" * 64 for pin in value["tools"].values())
+            and len(set(value["tools"].values())) == len(PROVISION_TOOLS),
+            "invalid provisioning trust manifest")
+    return value
+
+
+def installed_provision_tools(tree, runtime):
+    """Hash the final, regular installed files under each verified filesystem."""
+    roots = {"root": tree.resolve(strict=True), "runtime": runtime.resolve(strict=True)}
+    pins = {}
+    for role, (partition, relative) in PROVISION_TOOLS.items():
+        path = roots[partition] / relative
+        md = path.lstat()
+        require(path.resolve(strict=True) == path and stat.S_ISREG(md.st_mode)
+                and md.st_nlink == 1 and md.st_uid == os.geteuid()
+                and not md.st_mode & 0o022 and md.st_size > 0,
+                "unsafe installed provisioning tool")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+            opened = os.fstat(src.fileno())
+            require(os.path.samestat(md, opened), "changed installed provisioning tool")
+            pin = hashlib.file_digest(src, "sha256").hexdigest()
+            after = os.fstat(src.fileno())
+            require(opened.st_size == after.st_size and opened.st_ctime_ns == after.st_ctime_ns
+                    and os.path.samestat(after, path.lstat()) and path.resolve(strict=True) == path,
+                    "changed installed provisioning tool")
+            pins[role] = pin
+    return pins
+
+
+def stage_provision_trust(tree, runtime, keys):
+    """Commit the reviewed public key and installed tool bytes into the OS root."""
+    from provision_media import public
+
+    target = tree / PROVISION_TRUST
+    key = keys / "provision-operator.pub"
+    require(not os.path.lexists(target), "unexpected provisioning trust manifest")
+    if not os.path.lexists(key):
+        return None
+    md = key.lstat()
+    require(key.resolve(strict=True) == key.absolute() and stat.S_ISREG(md.st_mode)
+            and md.st_nlink == 1 and md.st_uid in (0, os.geteuid())
+            and not md.st_mode & 0o022 and 0 < md.st_size <= 16384,
+            "invalid provisioning operator public key")
+    with os.fdopen(os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+        opened = os.fstat(src.fileno())
+        require(os.path.samestat(md, opened), "changed provisioning operator public key")
+        pem = src.read(16385)
+        after = os.fstat(src.fileno())
+        require(len(pem) == opened.st_size and opened.st_ctime_ns == after.st_ctime_ns
+                and os.path.samestat(after, key.lstat()),
+                "changed provisioning operator public key")
+    operator = public(pem)
+    parent = target.parent.lstat()
+    require(target.parent.resolve(strict=True) == target.parent.absolute()
+            and stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.geteuid()
+            and not parent.st_mode & 0o022,
+            "unsafe provisioning trust directory")
+    release_key = tree / "etc/actrium/runtime.pub"
+    require(release_key.resolve(strict=True) == release_key.absolute()
+            and release_key.is_file() and not release_key.is_symlink(),
+            "invalid release public key")
+    require(any(operator) and operator != public(release_key.read_bytes()),
+            "invalid or reused provisioning operator public key")
+    document(target, {
+        "format": PROVISION_TRUST_FORMAT,
+        "operator": operator.hex(),
+        "tools": installed_provision_tools(tree, runtime),
+    })
+    return check_provision_trust(tree, runtime)
+
+
+def check_provision_trust(tree, runtime):
+    """Recompute all installed digests from independently read filesystem trees."""
+    manifest = read_provision_trust(tree)
+    if manifest is None:
+        return None
+    from provision_media import public
+
+    release_key = tree / "etc/actrium/runtime.pub"
+    require(release_key.resolve(strict=True) == release_key.absolute()
+            and release_key.is_file() and not release_key.is_symlink()
+            and manifest["operator"] != public(release_key.read_bytes()).hex(),
+            "invalid or reused provisioning operator public key")
+    require(manifest["tools"] == installed_provision_tools(tree, runtime),
+            "provisioning trust does not match installed tools")
+    return digest(tree / PROVISION_TRUST)
+
+
 def provision_inputs(tree):
     """Require approved templates, offline defaults and immutable service dependencies."""
     preview.check_network_policy(tree)
     assets = guest_assets()
+    trust = read_provision_trust(tree)
+    if trust is not None:
+        assets[PROVISION_TRUST] = ((tree / PROVISION_TRUST).read_text(encoding="ascii"), 0o644)
     extra = HERE.parent / "mkosi/assembly/mkosi.extra"
     for rel in ("etc/tmpfiles.d/actrium.conf", "etc/fstab"):
         assets[rel] = ((extra / rel).read_text(), 0o644)
@@ -569,6 +713,7 @@ def stage(args, work, in_tools):
     provision(extra, args.keys, prerelease=args.prerelease)
     assemble(args, work, project, seed, tools)
     verify_system(tree, args.prerelease)
+    stage_provision_trust(tree, runtime, args.keys)
     assets = provision_inputs(tree)
     for binary in binaries:
         loader_files(tree, "/" + binary)

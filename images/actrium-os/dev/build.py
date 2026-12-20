@@ -16,6 +16,7 @@ from stage import (
     BASE,
     EPOCH,
     KERNEL,
+    PROVISION_TRUST,
     RUNTIME_ABI,
     SPEC,
     digest,
@@ -516,6 +517,8 @@ def build(args):
             "partitions": partitions,
             "rootfs": root,
             "runtime": runtime,
+            **({"provision_trust_sha256": inputs["os"][PROVISION_TRUST]}
+               if PROVISION_TRUST in inputs["os"] else {}),
         },
     )
     if args.prerelease:

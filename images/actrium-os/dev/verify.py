@@ -25,9 +25,11 @@ from stage import (
     KERNEL,
     MOUNT_INPUTS,
     OS_RELEASE,
+    PROVISION_TRUST,
     RUNTIME_ABI,
     SYD_SECCOMP,
     check_components,
+    check_provision_trust,
     digest,
     launcher_inputs,
     provision_inputs,
@@ -113,6 +115,19 @@ def signed_capacity(desc):
         "capacity differs from signed partitions",
     )
     return capacity
+
+
+def verify_provision_trust(rootfs, runtime, desc, inputs):
+    """Bind readback contents to both independently signed release records."""
+    trust_digest = check_provision_trust(rootfs, runtime)
+    require(
+        (trust_digest is None and "provision_trust_sha256" not in desc
+         and PROVISION_TRUST not in inputs["os"])
+        or (trust_digest is not None
+            and desc.get("provision_trust_sha256") == trust_digest
+            and inputs["os"].get(PROVISION_TRUST) == trust_digest),
+        "provisioning trust differs from the signed release",
+    )
 
 
 def standalone_header(path, capacity):
@@ -436,6 +451,7 @@ def _readback(out, key, work, desc, raw_digest, qcow_only, prerelease, needles):
         preview.verify_catalog(rootfs)
         preview.check_tree(rootfs, work / "runtime", needles)
     check_components(inputs)
+    verify_provision_trust(rootfs, work / "runtime", desc, inputs)
     if not prerelease:
         preview.check_host_roles(rootfs)
     launcher_inputs(rootfs)

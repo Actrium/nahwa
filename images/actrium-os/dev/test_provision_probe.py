@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import runpy
 import shutil
 import struct
 import subprocess
@@ -11,6 +12,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import provision_media as media
@@ -18,12 +20,126 @@ import provision_probe as probe
 from build import sign
 from stage import digest, document
 
+cli = runpy.run_path(str(Path(__file__).resolve().parents[1] / "actrium-os"))
+
 
 class ProbeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+
+    def test_optional_provision_operator_inventory_rejects_untrusted_files(self):
+        keys = self.root / "keys"
+        keys.mkdir(mode=0o700)
+        pin = keys / "provision-operator.pub"
+        self.assertIsNone(cli["provision_operator"](keys))
+        pin.write_bytes(b"synthetic public key")
+        pin.chmod(0o644)
+        self.assertEqual(cli["provision_operator"](keys), digest(pin))
+        pin.chmod(0o666)
+        with self.assertRaisesRegex(ValueError, "provision operator"):
+            cli["provision_operator"](keys)
+        pin.chmod(0o644)
+        alias = keys / "alias"
+        os.link(pin, alias)
+        with self.assertRaisesRegex(ValueError, "provision operator"):
+            cli["provision_operator"](keys)
+        alias.unlink()
+        pin.unlink()
+        pin.symlink_to("missing")
+        with self.assertRaisesRegex(ValueError, "provision operator"):
+            cli["provision_operator"](keys)
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL required")
+    def test_release_readback_binds_the_reviewed_operator_input(self):
+        keys = self.root / "keys"
+        keys.mkdir(mode=0o700)
+        private = probe.new_key(keys / "fixture.pem")
+        public = keys / "provision-operator.pub"
+        public.write_bytes(probe.run("openssl", "pkey", "-in", private, "-pubout"))
+        public.chmod(0o644)
+        approved = cli["provision_operator"](keys)
+        readback = self.root / "readback"
+        trust = readback / "root/etc/actrium/provision-trust.json"
+        trust.parent.mkdir(parents=True)
+        document(trust, {"format": "nahwa.provision-trust/1", "operator": media.public_hex(private),
+                         "tools": {}})
+        release = self.root / "release"
+        release.mkdir()
+        document(release / "release.json", {"provision_trust_sha256": digest(trust)})
+        check = cli["check_release_operator"]
+        check(readback, release, keys, approved)
+        with self.assertRaisesRegex(ValueError, "unexpected provision trust"):
+            check(readback, release, keys, None)
+        with self.assertRaisesRegex(ValueError, "input changed"):
+            check(readback, release, keys, "0" * 64)
+        other = probe.new_key(keys / "other.pem")
+        document(trust, {"format": "nahwa.provision-trust/1", "operator": media.public_hex(other),
+                         "tools": {}})
+        document(release / "release.json", {"provision_trust_sha256": digest(trust)})
+        with self.assertRaisesRegex(ValueError, "differs"):
+            check(readback, release, keys, approved)
+
+    def test_qemu_runs_signed_and_metadata_probes_only_with_a_fixture_key(self):
+        release = self.root / "release"
+        release.mkdir()
+        boot_files = ("release.json", "boot/BOOTX64.EFI", "boot/initramfs.cpio.gz",
+                      "boot/cmdline.txt", "boot/vmlinuz", "runtime/manifest.sig", cli["preview"].QCOW)
+        for name in boot_files:
+            path = release / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"synthetic boot input")
+            path.chmod(0o644)
+        raw = self.root / "raw.img"
+        raw.write_bytes(b"synthetic disk")
+        raw.chmod(0o644)
+        tools = self.root / "tools"
+        tools.mkdir()
+        profile = self.root / "metadata.toml"
+        profile.write_text('address = "192.0.2.5"\nttl_header = "X-Ttl"\ntoken_header = "X-Token"\n')
+        keys = self.root / "keys"
+        keys.mkdir(mode=0o700)
+        fixture = keys / "provision-operator-fixture.pem"
+        public = keys / "provision-operator.pub"
+        calls = []
+
+        def fake_run(*args):
+            calls.append(tuple(map(str, args)))
+
+        boot = cli["boot"]
+        replacements = {"run": fake_run,
+                        "view": lambda qa, state: (qa, state),
+                        "sandbox": lambda qa, state, uid, gid: ["sandbox"],
+                        "pwd": SimpleNamespace(getpwnam=lambda name: SimpleNamespace(pw_uid=1001, pw_gid=1002))}
+        with patch.dict(boot.__globals__, replacements), patch("os.chown"), \
+                patch.object(os, "sched_getaffinity", create=True, return_value={0, 1, 2, 3}), \
+                patch("builtins.print"):
+            host = {"work": self.root / "work-without-key", "qemu_user": "test", "qemu_tools": tools}
+            host["work"].mkdir()
+            self.assertFalse(boot(host, release, raw, keys, profile))
+            self.assertFalse(any("fixtures" in c or "metadata_probe.py" in " ".join(c) for c in calls))
+            calls.clear()
+            fixture.write_bytes(b"fixture")
+            fixture.chmod(0o600)
+            host["work"] = self.root / "work-missing-public"
+            host["work"].mkdir()
+            with self.assertRaisesRegex(ValueError, "fixture operator requires"):
+                boot(host, release, raw, keys, profile)
+            calls.clear()
+            public.write_bytes(b"public")
+            public.chmod(0o644)
+            host["work"] = self.root / "work-with-key"
+            host["work"].mkdir()
+            self.assertTrue(boot(host, release, raw, keys, profile))
+            fixture_commands = [c for c in calls if "fixtures" in c]
+            self.assertEqual(len(fixture_commands), 1)
+            self.assertIn(str(fixture), fixture_commands[0])
+            metadata_commands = [c for c in calls if "/sdk/dev/metadata_probe.py" in c]
+            self.assertEqual(len(metadata_commands), 5)
+            provisioning_commands = [c for c in calls if "/sdk/dev/provision_probe.py" in c]
+            for case in ("resume", "wrong-operator", "wrong-tools"):
+                self.assertTrue(any(case in command for command in provisioning_commands))
 
     def test_verdict_requires_boot_evidence_and_explicit_network_off(self):
         evidence = [
@@ -124,7 +240,8 @@ class ProbeTests(unittest.TestCase):
                 self.assertEqual(observations, [("valid.raw", "prepared", True),
                                                 ("valid.raw", "resumed", True)])
                 offline = {"occupied", "replaced", "missing", "no-volume", "unformatted", "low-space"}
-                denied = {"expired", "bad-signature", "wrong-root", "wrong-authority"}
+                denied = {"expired", "bad-signature", "wrong-root", "wrong-authority",
+                          "wrong-operator", "wrong-tools"}
                 self.assertEqual(set(probe.CASES), offline | denied | {"resume"})
                 for case in offline | denied:
                     probe.exercise(case, self.root, images)
@@ -157,19 +274,33 @@ class ProbeTests(unittest.TestCase):
                 inputs["runtime"] = digest(file)
             else:
                 inputs["os"][rel.removeprefix("root/")] = digest(file)
+        operator = probe.new_key(self.root / "fixture-operator.pem")
+        trust = readback / "root/etc/actrium/provision-trust.json"
+        document(trust, {"format": "nahwa.provision-trust/1", "operator": media.public_hex(operator),
+                         "tools": {name: digest(readback / rel) for name, rel in probe.TOOLS.items()}})
+        trust.chmod(0o644)
+        inputs["os"]["etc/actrium/provision-trust.json"] = digest(trust)
         document(release / "inputs.json", inputs)
         sums = release / "SHA256SUMS"
         sums.write_text(digest(release / "inputs.json") + "  inputs.json\n")
         root = hashlib.sha256(os.urandom(32)).hexdigest()
         desc = release / "release.json"
         document(desc, dict(format=probe.preview.FORMAT, admission="none", checksums=digest(sums),
-                            rootfs={"hash": root}))
+                            rootfs={"hash": root}, provision_trust_sha256=digest(trust)))
         sign(self.root, desc)
-        rootfs, pins = probe.reviewed_inputs(readback, release, key)
+        rootfs, pins = probe.reviewed_inputs(readback, release, key, operator)
         self.assertEqual(root, rootfs)
+        other_operator = probe.new_key(self.root / "unmatched-operator.pem")
+        with self.assertRaisesRegex(ValueError, "fixture operator"):
+            probe.reviewed_inputs(readback, release, key, other_operator)
+        trust_bytes = trust.read_bytes()
+        trust.write_bytes(trust_bytes + b" ")
+        with self.assertRaisesRegex(ValueError, "signed release"):
+            probe.reviewed_inputs(readback, release, key, operator)
+        trust.write_bytes(trust_bytes)
         images = self.root / "images"
         images.mkdir(mode=0o700)
-        volume = probe.config_images(self.root, images, key, rootfs, pins)
+        volume = probe.config_images(self.root, images, key, rootfs, pins, operator)
         self.assertNotEqual(volume["filesystem_uuid"], volume["partition_uuid"])
         now = time.time_ns() // 1_000_000
         public = bytes.fromhex(media.public_hex(key))
@@ -177,11 +308,18 @@ class ProbeTests(unittest.TestCase):
         for item in images.iterdir():
             raw = item.read_bytes()
             self.assertFalse(b"PRIVATE KEY" in raw)
-            if item.stem in {"valid", "no-volume", "low-space"}:
+            if item.stem in {"valid", "no-volume", "low-space", "wrong-operator", "wrong-tools"}:
                 media.verify(raw, public, now, rootfs=rootfs, mode="prepare")
                 delegation, length = struct.unpack_from("<II", raw, media.OFFSET + 16)
                 offset = media.OFFSET + 24 + delegation + 64
                 payload = media.parse(raw[offset:offset + length], 65536)
+                if item.stem == "wrong-operator":
+                    self.assertNotEqual(payload["enrollment"]["operator"], media.public_hex(operator))
+                elif item.stem == "wrong-tools":
+                    self.assertNotEqual(payload["enrollment"]["tools"], pins)
+                else:
+                    self.assertEqual(payload["enrollment"]["operator"], media.public_hex(operator))
+                    self.assertEqual(payload["enrollment"]["tools"], pins)
                 observed = payload["volume"]
                 if item.stem == "no-volume":
                     self.assertIsNone(observed)
@@ -197,11 +335,11 @@ class ProbeTests(unittest.TestCase):
                     media.verify(raw, public, now, rootfs=rootfs, mode="prepare")
         file.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "changed"):
-            probe.reviewed_inputs(readback, release, key)
+            probe.reviewed_inputs(readback, release, key, operator)
         totals = release / "inputs.json"
         totals.write_bytes(totals.read_bytes() + b" ")
         with self.assertRaisesRegex(ValueError, "source"):
-            probe.reviewed_inputs(readback, release, key)
+            probe.reviewed_inputs(readback, release, key, operator)
 
     def test_unformatted_requires_a_matching_gpt_and_an_entirely_blank_partition(self):
         part = uuid.uuid4()

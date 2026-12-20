@@ -55,6 +55,8 @@ CASES = {
     "low-space": ("low-space", "empty"),
     "wrong-authority": ("wrong-authority", "empty"),
     "wrong-root": ("wrong-root", "empty"),
+    "wrong-operator": ("wrong-operator", "empty"),
+    "wrong-tools": ("wrong-tools", "empty"),
 }
 STORAGE_CASES = {"occupied", "replaced", "missing", "no-volume", "unformatted", "low-space"}
 
@@ -90,7 +92,7 @@ def tool_pins(readback, inputs):
     return pins
 
 
-def reviewed_inputs(readback, release, key):
+def reviewed_inputs(readback, release, key, operator_key):
     # The caller has completed verify.py's full readback. Bind that exact
     # extracted inventory to the signer before issuing a short-lived test seed.
     from verify import canonical
@@ -108,7 +110,25 @@ def reviewed_inputs(readback, release, key):
             and hashlib.sha256(sums).hexdigest() == desc["checksums"]
             and entries == [digest(inputs).encode() + b"  inputs.json"],
             "unexpected fixture source")
-    return desc["rootfs"]["hash"], tool_pins(readback, canonical(inputs))
+    inputs = canonical(inputs)
+    pins = tool_pins(readback, inputs)
+    trust = readback / "root/etc/actrium/provision-trust.json"
+    md = trust.lstat()
+    require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1
+            and 0 < md.st_size <= 65536 and not md.st_mode & 0o022
+            and trust.resolve(strict=True) == trust.absolute(), "invalid provision trust")
+    trust_digest = digest(trust)
+    require(desc.get("provision_trust_sha256") == trust_digest
+            and inputs["os"].get("etc/actrium/provision-trust.json") == trust_digest,
+            "provision trust does not match the signed release")
+    manifest = canonical(trust)
+    require(isinstance(manifest, dict) and set(manifest) == {"format", "operator", "tools"}
+            and manifest["format"] == "nahwa.provision-trust/1" and manifest["tools"] == pins,
+            "provision trust does not match the readback tools")
+    from provision_media import public_hex
+
+    require(public_hex(operator_key) == manifest["operator"], "fixture operator does not match image")
+    return desc["rootfs"]["hash"], pins
 
 
 def new_key(path):
@@ -147,11 +167,10 @@ def corrupt_signature(raw):
     return mutated
 
 
-def config_images(private, output, key, rootfs, pins):
+def config_images(private, output, key, rootfs, pins, operator):
     # Neither the media writer nor any signing inputs enter the QEMU sandbox.
     from provision_media import build_media, public_hex
 
-    operator = new_key(private / "operator.pem")
     ca_key = new_key(private / "ca.pem")
     ca = run("openssl", "req", "-new", "-x509", "-key", ca_key, "-days", "2",
              "-subj", "/CN=Ephemeral Provisioning CA", "-addext", "basicConstraints=critical,CA:TRUE",
@@ -170,6 +189,13 @@ def config_images(private, output, key, rootfs, pins):
                 now_ms=now)
     other = dict(valid, rootfs=hashlib.sha256(bytes.fromhex(rootfs)).hexdigest())
     build_media(other, key, operator, output / "wrong-root.raw", now_ms=now)
+    other_operator = new_key(private / "other-operator.pem")
+    changed = dict(valid, enrollment=dict(valid["enrollment"], operator=public_hex(other_operator)))
+    build_media(changed, key, other_operator, output / "wrong-operator.raw", now_ms=now)
+    changed_pins = dict(pins, actr=hashlib.sha256(b"unapproved fixture executable").hexdigest())
+    require(changed_pins["actr"] not in pins.values(), "invalid altered fixture")
+    changed = dict(valid, enrollment=dict(valid["enrollment"], tools=changed_pins))
+    build_media(changed, key, operator, output / "wrong-tools.raw", now_ms=now)
     return valid["volume"]
 
 
@@ -228,14 +254,14 @@ def fixtures(args):
             and output.parent.resolve(strict=True) == output.parent
             and output.parent.stat().st_uid == 0 and not output.parent.stat().st_mode & 0o022
             and not any(p.resolve(strict=True).is_relative_to(parent)
-                        for p in (args.readback, args.release, args.key))
+                        for p in (args.readback, args.release, args.key, args.operator_key))
             and not os.path.lexists(output), "unsafe fixture workspace")
-    rootfs, pins = reviewed_inputs(args.readback, args.release, args.key)
+    rootfs, pins = reviewed_inputs(args.readback, args.release, args.key, args.operator_key)
     with tempfile.TemporaryDirectory(dir=parent, prefix=".provision-") as tmp:
         private = Path(tmp)
         images = private / "images"
         images.mkdir(mode=0o700)
-        volume = config_images(private, images, args.key, rootfs, pins)
+        volume = config_images(private, images, args.key, rootfs, pins, args.operator_key)
         data_image(images / "empty.raw", volume)
         data_image(images / "occupied.raw", volume, private / "content")
         data_image(images / "replaced.raw", dict(volume, filesystem_uuid=str(uuid.uuid4())))
@@ -422,7 +448,7 @@ def main():
     parser = Parser(description=__doc__, allow_abbrev=False)
     actions = parser.add_subparsers(dest="action", required=True)
     builder = actions.add_parser("fixtures")
-    for name in ("readback", "release", "key", "output"):
+    for name in ("readback", "release", "key", "operator-key", "output"):
         builder.add_argument("--" + name, required=True, type=Path)
     runner = actions.add_parser("probe")
     runner.add_argument("--case", required=True, choices=tuple(CASES))

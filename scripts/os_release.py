@@ -243,6 +243,22 @@ def authenticate(work, tag, hashes):
             checks[name] = pin
         require(checks.keys() == names | {image, release["image"]} and checks[image] == hashes[image]
                 and all(actual[name] == checks[name] for name in names), "signed contents do not match")
+        input_bytes = tar.extractfile("inputs.json").read()
+        try:
+            inputs = json.loads(input_bytes)
+            input_is_canonical = input_bytes == canonical(inputs)
+        except (ValueError, UnicodeDecodeError):
+            raise ReleaseError("invalid signed input inventory") from None
+        require(isinstance(inputs, dict) and isinstance(inputs.get("os"), dict) and input_is_canonical,
+                "invalid signed input inventory")
+        trust_field = "provision_trust_sha256"
+        trust_path = "etc/actrium/provision-trust.json"
+        release_has_trust = trust_field in release
+        require(release_has_trust == (trust_path in inputs["os"]), "incomplete provision trust commitment")
+        if release_has_trust:
+            trust = release[trust_field]
+            require(valid_hash(trust, 256) and inputs["os"][trust_path] == trust,
+                    "invalid provision trust commitment")
         for field, name in (("uki_sha256", "boot/BOOTX64.EFI"),
                             ("cmdline_sha256", "boot/cmdline.txt"),
                             ("initrd_sha256", "boot/initramfs.cpio.gz"),
@@ -264,6 +280,8 @@ def authenticate(work, tag, hashes):
             "runtime_verity_sha256": runtime["verity"]["hash"],
             "boot_reference": boot,
         }
+        if release_has_trust:
+            data[trust_field] = trust
         require(all(valid_hash(data[n], 256) for n in (
             "os_release_sha256", "image_sha256", "rootfs_verity_sha256", "runtime_manifest_sha256",
             "runtime_binary_sha256", "runtime_squashfs_sha256", "runtime_verity_tree_sha256",

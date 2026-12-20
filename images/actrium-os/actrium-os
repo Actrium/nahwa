@@ -105,6 +105,55 @@ def tree_digest(root, names=()):
     return h.hexdigest()
 
 
+def read_provision_operator(keys):
+    path = keys / "provision-operator.pub"
+    if not os.path.lexists(path):
+        return None
+    require(keys.resolve(strict=True) == keys.absolute(), "invalid provision operator directory")
+    require(stat.S_ISREG(path.lstat().st_mode), "invalid provision operator input")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                and 0 < before.st_size <= 16384 and before.st_uid in (0, os.geteuid())
+                and not before.st_mode & 0o022, "invalid provision operator input")
+        raw = stream.read(16385)
+        after = os.fstat(stream.fileno())
+        current = path.lstat()
+        require(len(raw) == before.st_size and before.st_ctime_ns == after.st_ctime_ns
+                and after.st_ctime_ns == current.st_ctime_ns
+                and os.path.samestat(after, current), "changed provision operator input")
+    return raw
+
+
+def provision_operator(keys):
+    raw = read_provision_operator(keys)
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def check_release_operator(readback, release, keys, approved):
+    """Compare the protected readback against the independently approved input."""
+    from provision_media import public
+    from verify import canonical
+
+    raw = read_provision_operator(keys)
+    trust = readback / "root/etc/actrium/provision-trust.json"
+    if approved is None:
+        require(raw is None and not os.path.lexists(trust), "unexpected provision trust")
+        return
+    require(raw is not None and hashlib.sha256(raw).hexdigest() == approved,
+            "provision operator input changed after approval")
+    md = trust.lstat()
+    require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1 and 0 < md.st_size <= 65536
+            and not md.st_mode & 0o022 and trust.resolve(strict=True) == trust.absolute(),
+            "invalid provision trust readback")
+    manifest = canonical(trust)
+    desc = canonical(release / "release.json")
+    require(isinstance(manifest, dict) and manifest.get("format") == "nahwa.provision-trust/1"
+            and manifest.get("operator") == public(raw).hex()
+            and desc.get("provision_trust_sha256") == digest(trust),
+            "provision trust differs from approved operator")
+
+
 def inventory(config):
     host = config["run"]
     pins = {"key": digest(host["key"]),
@@ -113,6 +162,9 @@ def inventory(config):
         pins["exclude_markers"] = digest(host["exclude_markers"])
     if "build" in config:
         b = config["build"]
+        operator = provision_operator(b["keys"])
+        if operator is not None:
+            pins["provision_operator"] = operator
         if "metadata_profile" in b:
             pins["metadata_profile"] = digest(b["metadata_profile"])
         seed = b["seed"]
@@ -253,16 +305,26 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
     # Establish the private tmpfs view before preparing any emulators.
     isolated("firmware")
     ovmf = "/tools/usr/share/OVMF"
-    # Only the builder holds the offline key. Plain re-verification uses
-    # the 11 baseline tests and cannot issue fresh provisioning statements.
+    # Fixture signing keys are confined to the builder and never enter a
+    # QEMU view. A release without the fixture key still runs boot checks.
+    fixture_key = None
     if signing_dir is not None:
+        operator_key = signing_dir / "provision-operator-fixture.pem"
+        if os.path.lexists(operator_key):
+            require(provision_operator(signing_dir) is not None,
+                    "fixture operator requires a provision trust input")
+            fixture_key = operator_key
+    if fixture_key is not None:
         run(PYTHON, "-B", DEV / "provision_probe.py", "fixtures",
             "--readback", host["work"] / "readback", "--release", release,
-            "--key", signing_dir / "dev.pem", "--output", payload / "provision")
+            "--key", signing_dir / "dev.pem", "--operator-key", fixture_key,
+            "--output", payload / "provision")
+    else:
+        print("Provisioning and metadata probes not run: fixture operator key unavailable.", flush=True)
     # Construct all views on this thread. Each emulator sees exactly one
     # writable directory and an independent network and PID namespace.
     commands = []
-    if metadata_profile is not None:
+    if metadata_profile is not None and fixture_key is not None:
         profile = tomllib.loads(metadata_profile.read_text())
         require(set(profile) == {"address", "ttl_header", "token_header"}, "unexpected protocol constants")
         ip = str(ipaddress.IPv4Address(profile["address"]))
@@ -280,9 +342,9 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
             "--case", case, "--release", "/inputs", "--ovmf", ovmf,
             "--data-dir", "/tools/usr/share/qemu", "--work", "/state/run", *options])
 
-    if signing_dir is not None:
+    if fixture_key is not None:
         for case in ("resume", "missing", "no-volume", "unformatted", "low-space", "bad-signature", "expired", "replaced", "occupied",
-                     "wrong-authority", "wrong-root"):
+                     "wrong-authority", "wrong-root", "wrong-operator", "wrong-tools"):
             commands.append([*isolated("provision-" + case), PYTHON, "-B", "/sdk/dev/provision_probe.py",
                 "probe", "--case", case])
     # TCG guests each need two vCPUs plus headroom for the verifier.
@@ -291,6 +353,7 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
         futures = [workers.submit(run, *argv) for argv in commands]
         for job in concurrent.futures.as_completed(futures):
             job.result()
+    return fixture_key is not None
 
 
 def qualify(config, release, pin):
@@ -305,11 +368,16 @@ def qualify(config, release, pin):
     readback(release, host["key"], work, qcow_only=compact,
              expected_release=pin, prerelease=True,
              needles=preview.markers(host.get("exclude_markers")))
-    boot(host, release, work / preview.IMAGE if compact else raw,
-         config.get("build", {}).get("keys"), config.get("build", {}).get("metadata_profile"))
+    build = config.get("build", {})
+    if "keys" in build:
+        check_release_operator(work, release, build["keys"],
+                               config.get("digests", {}).get("provision_operator"))
+    provisioning_checked = boot(host, release, work / preview.IMAGE if compact else raw,
+                                build.get("keys"), build.get("metadata_profile"))
     if "build" in config:
         run(PYTHON, "-B", DEV / "export.py", *options, "--output", config["build"]["output"])
-    print(f"Qualified signed prerelease {pin} in isolated QEMU. Native acceptance remains open.")
+    scope = "including provisioning" if provisioning_checked else "boot and integrity only"
+    print(f"Qualified signed prerelease {pin} in isolated QEMU ({scope}). Native acceptance remains open.")
 
 
 def compose(config):

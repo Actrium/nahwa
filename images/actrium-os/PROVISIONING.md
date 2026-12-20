@@ -99,6 +99,39 @@ the public release anchor already in `/etc/actrium/runtime.pub`. It verifies
 the delegation before accepting the operator's signature over the seed.
 The configuration medium contains neither private key.
 
+### Release-owned provisioning trust
+
+A provisioning-capable image takes the authorized Ed25519 public key from
+`build.keys/provision-operator.pub`. During image assembly the builder
+hashes the 11 installed tool roles, including the separately verified Runtime
+executable, and writes the exact role mapping and public key to
+`/etc/actrium/provision-trust.json` in the verified root. The release signs
+the root and the trust document digest. Independent disk readback checks
+the document and the actual tool bytes against that signed release.
+
+The provisioner accepts a signed enrollment only when its operator and
+tool pins match the embedded document. It checks this before opening a
+workload volume or materializing the tool set. Existing pins on installed
+copies remain effective when the workload uses writable storage. Release-only
+images built without a provisioning public key can boot without enrollment.
+Such images reject signed provisioning inputs until replaced with a
+provisioning-capable image.
+
+Supply the public key as PEM and retain its private signing key on the
+operator's signing system. Keep the operator key separate from the OS release
+key and from the storage grant issuer. To authorize a different operator or
+change an embedded tool, build and approve a new signed image. Local file
+integrity depends on the authenticated verity root and boot chain. A verifier
+can reject runtime admission for an unapproved or revoked release while the
+OS remains available for local diagnostics.
+
+Verifier operators import the approved release signing anchor independently.
+Keep the exact trust document with the signed release metadata, approved
+boot reference, and expected runtime inventory. A current endorsement of
+the release is required before combining it with fresh hardware and launch
+evidence. The release approval does not authorize storage access or a
+specific workload deployment.
+
 Use absolute, canonical paths without symlinks. Inputs must be regular
 single-link files owned by root or the invoking account, mode `0400` or
 `0600`, including the trusted public key copy. Use private `0700` output

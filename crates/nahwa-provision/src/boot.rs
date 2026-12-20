@@ -1,6 +1,6 @@
 //! Only an attached read-only partition can carry this boot's authorization.
 //! The operator is delegated by the release anchor, never by the data volume.
-use crate::{enrollment, network, seed, volume};
+use crate::{enrollment, network, release_trust::ReleaseTrust, seed, volume};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{major, minor};
 use std::{
@@ -150,6 +150,8 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
     let key = seed::anchor(&fs::read_to_string("/etc/actrium/runtime.pub")?)?;
     let (s, frame) = seed::verify(&bytes, &root_hash()?, &key, now()?)?;
     let e = &s.enrollment;
+    *phase = "release-trust";
+    e.authorize_release(&ReleaseTrust::load()?)?;
     let scope = format!("nahwa-{}", e.service.simple());
     let binding = e.binding()?;
     *phase = "volume";
