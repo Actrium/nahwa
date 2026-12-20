@@ -164,7 +164,7 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
         match result {
             Ok(()) => true,
             Err(error) => {
-                if volume::cleanup_failed(&error) || volume::unsafe_whole_mount(v)? {
+                if volume::cleanup_failed(&error) || (v.whole() && volume::unsafe_whole_mount(v)?) {
                     return Err(error.context("unresolved workload volume mount"));
                 }
                 false
