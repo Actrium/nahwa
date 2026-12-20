@@ -125,6 +125,26 @@ impl Broker {
         Ok((ticket, raw))
     }
 
+    async fn verify_workload_grant(&self) -> Result<()> {
+        if !Path::new("/run/actrium/registration-profile.json").exists() {
+            return Ok(());
+        }
+        let accepted = timeout(
+            Duration::from_secs(15),
+            tokio::process::Command::new("/usr/local/libexec/nahwa-provision")
+                .args(["verify-broker", &self.service.to_string()])
+                .env_clear()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await??;
+        ensure!(accepted.success(), "workload authorization refused");
+        Ok(())
+    }
+
     async fn start(&self, request: &Request, uid: u32) -> Result<()> {
         // Keep room for status and stop even when the Agent retries a cold start.
         let _permit = self
@@ -137,12 +157,17 @@ impl Broker {
                 files::service_id(&self.root)? == self.service,
                 "Service pin changed"
             );
+            self.verify_workload_grant().await?;
             let (ticket, raw) = self.ticket(request, uid)?;
             let previous = files::current(&self.root)?;
             let state = unit::show(self.service).await?;
             let start = should_start(previous.as_ref(), &ticket, state.live())?;
+            if start && let Some(previous) = previous {
+                files::confirm_gpu_release(&self.root, &previous.ticket)?;
+            }
             let snapshot = files::snapshot(&self.root, &ticket, &raw)?;
             if start {
+                files::snapshot_credential(&self.root, &ticket, &raw, uid)?;
                 // Persist the high-water mark before side effects. Never launch
                 // twice on ambiguous completion. A failed attempt needs a new op.
                 files::record(&self.root, &ticket, false)?;
@@ -194,24 +219,20 @@ impl Broker {
             current.ticket.service == self.service,
             "unrelated VM cursor"
         );
-        let serving = if state.running() {
+        if state.running() {
             let notice = files::ready(&self.root, &current.ticket)?;
             state.validate(&current.ticket, &notice)?;
-            Some(notice.invocation)
-        } else {
-            None
-        };
+        }
         if state.live() && state.pid > 0 {
             unit::check_workload(&self.executable, &current.ticket, &state)?;
         }
         files::record(&self.root, &current.ticket, true)?;
         if state.live() {
             unit::stop(&self.executable, &current.ticket, &state).await?;
-            if let Some(invocation) = serving {
-                files::require_release(&self.root, &current.ticket, &invocation)?;
-            }
         }
         ensure!(!unit::show(self.service).await?.live(), "VM still running");
+        files::confirm_gpu_release(&self.root, &current.ticket)?;
+        files::remove_credential(&self.root, &current.ticket)?;
         if clean {
             files::clean(&self.root, &current.ticket)?;
         }
@@ -221,6 +242,7 @@ impl Broker {
     async fn dispatch(&self, req: Request, uid: u32) -> Result<Value> {
         match req.action {
             Action::PackageStatus => {
+                self.verify_workload_grant().await?;
                 let (ticket, raw) = self.ticket(&req, uid)?;
                 let previous = files::current(&self.root)?;
                 should_start(
@@ -234,7 +256,7 @@ impl Broker {
             Action::Start => self.start(&req, uid).await?,
             Action::Stop | Action::Clean => self.stop(req.action == Action::Clean).await?,
             Action::ReadReady => {
-                let (ticket, _) = self.ticket(&req, uid)?;
+                let ticket = ready_ticket(files::current(&self.root)?, &req)?;
                 let state = unit::show(self.service).await?;
                 let id = self.ready(&ticket, &state)?;
                 let after = unit::show(self.service).await?;
@@ -283,6 +305,18 @@ impl Broker {
         };
         timeout(wait, self.dispatch(request, uid)).await?
     }
+}
+
+fn ready_ticket(cursor: Option<Cursor>, request: &Request) -> Result<Ticket> {
+    let Cursor { ticket, retired } = cursor.context("no current VM operation")?;
+    ensure!(
+        !retired
+            && request.service == Some(ticket.service)
+            && request.operation_id == Some(ticket.operation_id)
+            && request.revision == Some(ticket.revision),
+        "unrelated readiness request"
+    );
+    Ok(ticket)
 }
 
 fn should_start(previous: Option<&Cursor>, next: &Ticket, live: bool) -> Result<bool> {
@@ -449,8 +483,19 @@ pub fn notify_ready(root: &Path, deployment: &Path, actor_id: &str) -> Result<()
     Ok(())
 }
 
+/// Persist the invocation before requesting exclusive GPU access.
+pub(crate) fn gpu_attempt_notice(root: &Path, deployment: &Path) -> Result<()> {
+    let ticket = operation_ticket(root, deployment)?;
+    files::save_gpu_attempt(root, &ticket, &std::env::var("INVOCATION_ID")?)
+}
+
 /// Written only after the hardware authority confirms a complete drain.
 pub(crate) fn release_notice(root: &Path, deployment: &Path) -> Result<()> {
+    let ticket = operation_ticket(root, deployment)?;
+    files::save_release(root, &ticket, &std::env::var("INVOCATION_ID")?)
+}
+
+fn operation_ticket(root: &Path, deployment: &Path) -> Result<Ticket> {
     files::check_root(root)?;
     let ticket = files::ticket(
         &files::read_snapshot(root, deployment)?,
@@ -459,9 +504,29 @@ pub(crate) fn release_notice(root: &Path, deployment: &Path) -> Result<()> {
     )?;
     ensure!(
         deployment == files::snapshot_path(root, &ticket),
-        "unrelated stop snapshot"
+        "unrelated workload snapshot"
     );
-    files::save_release(root, &ticket, &std::env::var("INVOCATION_ID")?)
+    Ok(ticket)
+}
+
+/// Use only after signed accelerator recovery has confirmed release.
+pub(crate) fn recovered_release(
+    root: &Path,
+    owner: &asp_protocol::accelerator::Owner,
+) -> Result<()> {
+    let cursor = files::current(root)?.context("missing recovery cursor")?;
+    let ticket = cursor.ticket;
+    ensure!(
+        cursor.retired
+            && ticket.service == owner.service_id
+            && ticket.operation_id == owner.operation_id
+            && ticket.revision == owner.revision,
+        "unrelated recovery operation"
+    );
+    if let Some(invocation) = files::gpu_invocation(root, &ticket)? {
+        files::save_release(root, &ticket, &invocation)?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn offline_service(root: &Path) -> Result<Uuid> {

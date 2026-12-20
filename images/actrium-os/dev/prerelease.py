@@ -23,7 +23,7 @@ OS_VERSION, RUNTIME_VERSION = versions()
 IMAGE = f"actrium-os-{OS_VERSION}-x86_64.raw"
 QCOW = IMAGE.removesuffix(".raw") + ".qcow2"
 PUBLIC = "release.pub"
-FORMAT = "nahwa.uefi.preview/1"
+FORMAT = "nahwa.uefi.preview/2"
 RUNTIME = "nahwa.runtime.preview/1"
 OS_RELEASE = (
     'NAME="Actrium OS"\nPRETTY_NAME="Actrium OS (Ubuntu 24.04 LTS, prerelease)"\n'

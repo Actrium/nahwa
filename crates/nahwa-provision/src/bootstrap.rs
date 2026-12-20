@@ -7,6 +7,12 @@ pub trait BootstrapProvider {
     fn load(&self) -> Result<Option<Vec<u8>>>;
 }
 
+pub enum Input {
+    Seed(Vec<u8>),
+    Registration(Vec<u8>),
+    Recovery(Vec<u8>),
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -44,7 +50,7 @@ fn unpack(bytes: &[u8]) -> Result<Vec<u8>> {
 pub fn select(
     disk: &impl BootstrapProvider,
     metadata: &impl BootstrapProvider,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Input>> {
     eprintln!("ACTRIUM_USER_DATA stage=config-disk");
     let drive = disk.load()?;
     eprintln!(
@@ -58,11 +64,25 @@ pub fn select(
     );
     match (drive, data) {
         (Some(_), Some(_)) => anyhow::bail!("conflicting boot sources"),
-        (Some(v), None) => Ok(Some(v)),
+        (Some(v), None) => Ok(Some(Input::Seed(v))),
         (None, Some(v)) if v.iter().all(u8::is_ascii_whitespace) => Ok(None),
-        (None, Some(v)) => unpack(&v).map(Some).inspect_err(|_| {
-            eprintln!("ACTRIUM_USER_DATA rejected=unsupported-or-invalid-input");
-        }),
+        (None, Some(v)) => {
+            if v.len() <= crate::registration::MAX_REGISTRATION_BYTES
+                && serde_json::from_slice::<serde_json::Value>(&v)
+                    .is_ok_and(|obj| obj["format"] == crate::registration::FORMAT)
+            {
+                return Ok(Some(Input::Registration(v)));
+            }
+            if v.len() <= crate::registration::MAX_REGISTRATION_BYTES
+                && serde_json::from_slice::<serde_json::Value>(&v)
+                    .is_ok_and(|obj| obj["format"] == "actrium.pool-resume/1")
+            {
+                return Ok(Some(Input::Recovery(v)));
+            }
+            unpack(&v).map(Input::Seed).map(Some).inspect_err(|_| {
+                eprintln!("ACTRIUM_USER_DATA rejected=unsupported-or-invalid-input");
+            })
+        }
         (None, None) => Ok(None),
     }
 }
@@ -126,6 +146,19 @@ mod tests {
         assert!(select(&empty, &unsigned).is_err());
         assert!(select(&disk, &disk).is_err());
         assert!(select(&empty, &disk).is_err());
+        let resume = br#"{"format":"actrium.pool-resume/1","reset_data":false}"#;
+        let Some(Input::Recovery(raw)) = select(&empty, &Fixture(Some(resume.to_vec())))? else {
+            anyhow::bail!("recovery frame missing");
+        };
+        assert_eq!(raw, resume);
+        let registration =
+            br#"{"format":"actrium.pool-registration/1","payload":"signed-body","signature":"signature"}"#;
+        let only = Fixture(Some(registration.to_vec()));
+        let Some(Input::Registration(raw)) = select(&empty, &only)? else {
+            anyhow::bail!("registration frame missing");
+        };
+        assert_eq!(raw, registration);
+        assert!(select(&disk, &only).is_err());
         let mut frame = vec![0; 154];
         frame[16] = 1;
         frame[20] = 1;
@@ -137,7 +170,9 @@ mod tests {
             .unwrap()
         };
         let mut encoded = encode(&frame);
-        let data = select(&empty, &Fixture(Some(encoded.clone())))?.unwrap();
+        let Some(Input::Seed(data)) = select(&empty, &Fixture(Some(encoded.clone())))? else {
+            anyhow::bail!("signed seed missing");
+        };
         assert_eq!(&data[..154], frame);
         assert_eq!(data.len(), crate::seed::BYTES);
         encoded.push(b'\n');

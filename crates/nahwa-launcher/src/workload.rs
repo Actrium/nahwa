@@ -57,6 +57,7 @@ struct Running {
 impl Running {
     async fn execute(&mut self, b: &Boot, mut package: Package, slot: &Slot) -> Result<()> {
         let a = &b.accounts;
+        b.check_fresh()?;
         slot.check()?;
         let runtime = self
             .runtime
@@ -177,6 +178,27 @@ impl Running {
         if let Some(vol) = &self.volume {
             vol.fence()
         }
+        // Stop local inference before any network call. A disconnected
+        // authority must never delay sending the Guest its fence.
+        let mut graceful = false;
+        if let Some(mut guest) = self.guest.take() {
+            // Bound the graceful shutdown window even when the Guest is unresponsive.
+            let closed = timeout(Duration::from_secs(6), async {
+                guest.fence().await?;
+                guest.revoke().await
+            })
+            .await;
+            graceful = matches!(closed, Ok(Ok(())));
+            if !graceful {
+                eprintln!("Guest control closed before graceful exit")
+            }
+        }
+        if let Some(mut sandbox) = self.sandbox.take()
+            && let Err(e) = sandbox.shutdown(graceful)
+        {
+            eprintln!("Sandbox shutdown: {e}");
+            drained = false;
+        }
         if self.registered {
             let revoked = b
                 .client
@@ -185,22 +207,6 @@ impl Running {
             if !matches!(revoked,Ok(ref answer) if answer["ok"]==true) {
                 eprintln!("Live grant invalidation was not acknowledged");
             }
-        }
-        if let Some(mut guest) = self.guest.take() {
-            let closed = timeout(Duration::from_secs(19), async {
-                guest.fence().await?;
-                guest.revoke().await
-            })
-            .await;
-            if !matches!(closed, Ok(Ok(()))) {
-                eprintln!("Guest control closed before graceful exit")
-            }
-        }
-        if let Some(mut sandbox) = self.sandbox.take()
-            && let Err(e) = sandbox.shutdown()
-        {
-            eprintln!("Sandbox shutdown: {e}");
-            drained = false;
         }
         if let Some(relay) = self.relay.take() {
             let mut relay = relay;
@@ -317,7 +323,10 @@ pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
         result=b.package(&cancelled)=>result.context("local signed package")?,
     };
     let plan = b.inventory.plan(root)?;
-    let slot = Slot::acquire(b.client.clone(), b.assignment()?, plan)
+    let assignment = b.assignment()?;
+    b.check_fresh()?;
+    crate::control::gpu_attempt_notice(&b.root, &b.snapshot)?;
+    let slot = Slot::acquire(b.client.clone(), assignment, plan)
         .await
         .context("acquire exclusive accelerator")?;
     let mut service = Running::default();
@@ -326,6 +335,7 @@ pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
         _=stop.recv()=>Ok(()),
         _=interrupt.recv()=>Ok(()),
         _=slot.revoked()=>Err(anyhow::anyhow!("accelerator revoked")),
+        _=b.authority_revoked()=>Err(anyhow::anyhow!("current authorization lost")),
         result=service.execute(&b,package,&slot)=>result,
     };
     cancelled.store(true, Ordering::Release);

@@ -222,8 +222,7 @@ fn validate_permit(
             && a.lease.generation >= floor
             && a.issued_ms >= a.lease.issued_at_ms
             && (a.issued_ms..a.expires_ms).contains(&now)
-            && a.expires_ms - a.issued_ms <= 300_000
-            && a.expires_ms <= old.expires_ms,
+            && a.expires_ms - a.issued_ms <= 300_000,
         "invalid or stale Runtime activation"
     );
     Ok(())

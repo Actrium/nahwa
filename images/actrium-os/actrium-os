@@ -25,7 +25,7 @@ DEV = BASE / "dev"
 sys.path.insert(0, str(DEV))
 import prerelease as preview
 from stage import BUILD, DRIVER, SPEC, digest, driver_payloads, require
-from export import verify as readback
+from export import export, verify as readback
 
 DISK_CASES = ("nvme", "virtio", "bad-root", "bad-runtime",
           "bad-tree", "missing-runtime", "duplicate-root")
@@ -277,7 +277,7 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
         folder = qa / path
         folder.mkdir()
         folder.chmod(0o755)
-    scripts = ["boot.py", "prerelease.py", "stage.py", "build.py", "provision_probe.py"]
+    scripts = ["boot.py", "prerelease.py", "stage.py", "build.py", "disk_integrity.py", "provision_probe.py"]
     if metadata_profile is not None:
         scripts.append("metadata_probe.py")
     for name in scripts:
@@ -300,7 +300,11 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
         else:
             run("cp", "--reflink=auto", "--sparse=always", "--", source, target)
             target.chmod(0o444)
-            require(digest(target) == digest(source), "changed boot input")
+            if name == preview.IMAGE:
+                require(target.stat().st_size == source.stat().st_size, "changed boot disk size")
+                run("qemu-img", "compare", "-q", "-f", "raw", "-F", "raw", source, target)
+            else:
+                require(digest(target) == digest(source), "changed boot input")
 
     # Establish the private tmpfs view before preparing any emulators.
     isolated("firmware")
@@ -359,23 +363,24 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
 def qualify(config, release, pin):
     host = config["run"]
     work = host["work"] / "readback"
-    options = ["--release", release, "--key", host["key"],
-               "--release-sha256", pin]
-    if "exclude_markers" in host:
-        options += ["--exclude-markers", host["exclude_markers"]]
-    raw = release / preview.IMAGE
-    compact = not os.path.lexists(raw)
-    readback(release, host["key"], work, qcow_only=compact,
-             expected_release=pin, prerelease=True,
-             needles=preview.markers(host.get("exclude_markers")))
+    needles = preview.markers(host.get("exclude_markers"))
     build = config.get("build", {})
-    if "keys" in build:
-        check_release_operator(work, release, build["keys"],
-                               config.get("digests", {}).get("provision_operator"))
-    provisioning_checked = boot(host, release, work / preview.IMAGE if compact else raw,
-                                build.get("keys"), build.get("metadata_profile"))
+
+    def check(source, verified, raw):
+        if "keys" in build:
+            check_release_operator(verified, source, build["keys"],
+                                   config.get("digests", {}).get("provision_operator"))
+        return boot(host, source, raw, build.get("keys"), build.get("metadata_profile"))
+
     if "build" in config:
-        run(PYTHON, "-B", DEV / "export.py", *options, "--output", config["build"]["output"])
+        provisioning_checked = export(release, build["output"], host["key"], pin, needles,
+                                      readback_dir=work, qualify=check)
+    else:
+        raw = release / preview.IMAGE
+        compact = not os.path.lexists(raw)
+        readback(release, host["key"], work, qcow_only=compact,
+                 expected_release=pin, prerelease=True, needles=needles)
+        provisioning_checked = check(release, work, work / preview.IMAGE if compact else raw)
     scope = "including provisioning" if provisioning_checked else "boot and integrity only"
     print(f"Qualified signed prerelease {pin} in isolated QEMU ({scope}). Native acceptance remains open.")
 

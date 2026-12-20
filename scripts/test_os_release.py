@@ -310,15 +310,15 @@ def make_fixture(work, *, release_trust=ABSENT, input_trust=ABSENT, raw_inputs=A
         parts["runtime/manifest.sig"] = signer.sign(parts["runtime/manifest.json"])
         checks = {name: sha(value) for name, value in parts.items()}
         checks[image] = ci["digest"](folder / image)
-        checks[image[:-6] + ".raw"] = sha(b"synthetic raw disk")
         parts["SHA256SUMS"] = "".join(f"{checks[name]}  {name}\n" for name in sorted(checks)).encode()
         boot = {name: "12" * 48 for name in (
             "pe_sha384", "kernel_pe_sha384", "load_options_sha384", "initrd_sha384")}
         for field, name in zip(("uki_sha256", "cmdline_sha256", "initrd_sha256", "linux_sha256"), boot_names):
             boot[field] = checks[name]
-        release = {"format": "nahwa.uefi.preview/1", "private_release": False,
+        release = {"format": "nahwa.uefi.preview/2", "private_release": False,
                    "platform": "tdx", "profile": "oci_gpu", "base": {"architecture": "x86-64"},
                    "os_version": tag[1:], "runtime_version": runtime_version,
+                   "qcow2_sha256": checks[image], "gpt_sha256": sha(b"test GPT"),
                    "qcow2": image, "image": image[:-6] + ".raw", "checksums": sha(parts["SHA256SUMS"]),
                    "rootfs": {"hash": root}, "runtime": verity, "admission": "none", "boot_reference": boot}
         if release_trust is not ABSENT:

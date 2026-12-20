@@ -221,7 +221,7 @@ def authenticate(work, tag, hashes):
         require(release_bytes == canonical(release) and runtime_bytes == canonical(runtime),
                 "noncanonical signed metadata")
         spec = tomllib.loads((OS / "runtime.toml").read_text())
-        require(release["format"] == "nahwa.uefi.preview/1"
+        require(release["format"] == "nahwa.uefi.preview/2"
                 and release["private_release"] is False and release["platform"] == "tdx"
                 and release["profile"] == "oci_gpu" and release["base"]["architecture"] == "x86-64"
                 and runtime["format"] == "nahwa.runtime.preview/1" and runtime["entry"] == "bin/actr"
@@ -241,7 +241,8 @@ def authenticate(work, tag, hashes):
             pin, name = line.split("  ", 1)
             require(re.fullmatch("[a-f0-9]{64}", pin) and name not in checks, "invalid signed inventory")
             checks[name] = pin
-        require(checks.keys() == names | {image, release["image"]} and checks[image] == hashes[image]
+        require(checks.keys() == names | {image} and checks[image] == hashes[image]
+                and release["qcow2_sha256"] == hashes[image] and valid_hash(release["gpt_sha256"], 256)
                 and all(actual[name] == checks[name] for name in names), "signed contents do not match")
         input_bytes = tar.extractfile("inputs.json").read()
         try:

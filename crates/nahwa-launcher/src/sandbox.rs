@@ -148,8 +148,8 @@ mod linux {
     use nahwa_integrity::tree::trusted_file_digest;
     use rustix::{
         event::{PollFd, PollFlags, Timespec, poll},
-        fs::{Mode, OFlags, fchmod, fchown, open},
-        process::{Gid, Pid, PidfdFlags, Uid, pidfd_open},
+        fs::{Mode, OFlags, fchmod, fchown, fcntl_getfl, major, minor, open},
+        process::{Gid, Pid, PidfdFlags, PidfdGetfdFlags, Uid, pidfd_getfd, pidfd_open},
     };
     use serde::Deserialize;
     use serde_json::json;
@@ -448,29 +448,55 @@ mod linux {
         }
     }
 
-    fn closed_guest_output(process: &Process) -> Result<()> {
-        let null = fs::metadata("/dev/null")?;
-        ensure!(null.file_type().is_char_device(), "invalid null device");
+    fn output_snapshot(process: &Process, fd: i32) -> Result<File> {
+        // Obtain the access mode and device identity from one open file
+        // description. Separate /proc reads can observe different descriptors.
+        let descriptor = File::from(pidfd_getfd(&process.fd, fd, PidfdGetfdFlags::empty())?);
+        let access = fcntl_getfl(&descriptor)? & OFlags::ACCMODE;
+        let metadata = descriptor.metadata()?;
+        ensure!(
+            (access == OFlags::WRONLY || access == OFlags::RDWR)
+                && metadata.file_type().is_char_device()
+                && major(metadata.rdev()) == 1
+                && minor(metadata.rdev()) == 3,
+            "Guest output descriptor is not a writable null device"
+        );
+        Ok(descriptor)
+    }
+
+    fn same_output(process: &Process, fd: i32, snapshot: &File) -> Result<()> {
+        // KCMP_FILE compares the open file descriptions, not pathnames or
+        // inode numbers. The pidfd is checked around this numeric PID lookup.
         process.running()?;
-        for fd in [1, 2] {
-            let info = fs::read_to_string(proc_path(process.pid, &format!("fdinfo/{fd}")))?;
-            let mut flags = info.lines().filter_map(|line| line.strip_prefix("flags:"));
-            let raw = flags
-                .next()
-                .context("missing Guest descriptor flags")?
-                .trim();
-            let flags_value = u32::from_str_radix(raw, 8)?;
-            ensure!(
-                flags.next().is_none()
-                    && flags_value & libc::O_ACCMODE as u32 == libc::O_RDONLY as u32,
-                "Guest output descriptor is writable"
-            );
-            let descriptor = fs::metadata(proc_path(process.pid, &format!("fd/{fd}")))?;
-            ensure!(
-                descriptor.file_type().is_char_device() && descriptor.rdev() == null.rdev(),
-                "Guest output descriptor is not the private null device"
-            );
+        let local = i32::try_from(std::process::id())?;
+        let remote = i32::try_from(process.pid)?;
+        // SAFETY: kcmp consumes only integer process and descriptor values.
+        // The local snapshot remains owned, and any remote change fails closed.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_kcmp,
+                local,
+                remote,
+                0_i32, // KCMP_FILE
+                snapshot.as_raw_fd() as libc::c_ulong,
+                fd as libc::c_ulong,
+            )
+        };
+        if result == -1 {
+            return Err(std::io::Error::last_os_error()).context("compare Guest output descriptor");
         }
+        ensure!(result == 0, "Guest output descriptor changed");
+        process.running()
+    }
+
+    fn closed_guest_output(process: &Process) -> Result<()> {
+        // This observes the current descriptors. Sandbox::live repeats the
+        // check while the supervisor keeps Guest log forwarding disabled.
+        process.running()?;
+        let stdout = output_snapshot(process, 1)?;
+        let stderr = output_snapshot(process, 2)?;
+        same_output(process, 1, &stdout)?;
+        same_output(process, 2, &stderr)?;
         process.running()
     }
 
@@ -1105,10 +1131,10 @@ mod linux {
         }
 
         /// Call after revoking the Guest session and requesting a clean exit.
-        pub fn shutdown(&mut self) -> Result<()> {
+        pub fn shutdown(&mut self, graceful: bool) -> Result<()> {
             ensure!(!self.closed, "sandbox already closed");
             self.closed = true;
-            self.finish(true)
+            self.finish(graceful)
         }
     }
 
@@ -1179,29 +1205,158 @@ mod linux {
             }
         }
 
-        #[test]
-        fn guest_descriptors_must_be_read_only_null_devices() -> Result<()> {
-            let null = File::open("/dev/null")?;
-            let mut closed = Command::new("/bin/sleep")
-                .arg("10")
-                .stdout(null.try_clone()?)
-                .stderr(null)
-                .spawn()?;
-            let closed_result = closed_guest_output(&Process::pin(closed.id())?);
-            closed.kill()?;
-            closed.wait()?;
-            closed_result?;
+        fn writable_null() -> Result<File> {
+            Ok(OpenOptions::new().write(true).open("/dev/null")?)
+        }
 
-            let mut writable = Command::new("/bin/sleep")
+        fn inspect_output(stdout: Stdio, stderr: Stdio) -> Result<()> {
+            let mut child = Command::new("/bin/sleep")
                 .arg("10")
-                .stdout(Stdio::piped())
-                .stderr(File::open("/dev/null")?)
+                .stdout(stdout)
+                .stderr(stderr)
                 .spawn()?;
-            let writable_result = closed_guest_output(&Process::pin(writable.id())?);
-            writable.kill()?;
-            writable.wait()?;
-            assert!(writable_result.is_err());
+            let result = Process::pin(child.id()).and_then(|process| closed_guest_output(&process));
+            child.kill()?;
+            child.wait()?;
+            result
+        }
+
+        #[test]
+        fn guest_descriptors_require_writable_kernel_null_devices() -> Result<()> {
+            let null = writable_null()?;
+            let read_write_null = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/null")?;
+            inspect_output(null.into(), read_write_null.into())?;
+
+            for bad_fd in [1, 2] {
+                let readonly = File::open("/dev/null")?;
+                let good = writable_null()?;
+                let result = if bad_fd == 1 {
+                    inspect_output(readonly.into(), good.into())
+                } else {
+                    inspect_output(good.into(), readonly.into())
+                };
+                assert!(result.is_err());
+
+                let other_device = OpenOptions::new().write(true).open("/dev/zero")?;
+                let good = writable_null()?;
+                let result = if bad_fd == 1 {
+                    inspect_output(other_device.into(), good.into())
+                } else {
+                    inspect_output(good.into(), other_device.into())
+                };
+                assert!(result.is_err());
+
+                let regular = tempfile::tempfile()?;
+                let good = writable_null()?;
+                let result = if bad_fd == 1 {
+                    inspect_output(regular.into(), good.into())
+                } else {
+                    inspect_output(good.into(), regular.into())
+                };
+                assert!(result.is_err());
+
+                let good = writable_null()?;
+                let result = if bad_fd == 1 {
+                    inspect_output(Stdio::piped(), good.into())
+                } else {
+                    inspect_output(good.into(), Stdio::piped())
+                };
+                assert!(result.is_err());
+
+                let (socket, _peer) = std::os::unix::net::UnixStream::pair()?;
+                let socket = Stdio::from(OwnedFd::from(socket));
+                let good = writable_null()?;
+                let result = if bad_fd == 1 {
+                    inspect_output(socket, good.into())
+                } else {
+                    inspect_output(good.into(), socket)
+                };
+                assert!(result.is_err());
+            }
             Ok(())
+        }
+
+        #[test]
+        fn replaced_guest_output_is_detected_even_for_a_new_null_description() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let marker = temp.path().join("replaced");
+            let mut child = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    r#"IFS= read -r _; exec 1>/dev/null; : > "$1"; IFS= read -r _"#,
+                    "sh",
+                ])
+                .arg(&marker)
+                .stdin(Stdio::piped())
+                .stdout(writable_null()?)
+                .stderr(writable_null()?)
+                .spawn()?;
+            let result = (|| -> Result<()> {
+                let process = Process::pin(child.id())?;
+                let original = output_snapshot(&process, 1)?;
+                same_output(&process, 1, &original)?;
+                writeln!(
+                    child.stdin.as_mut().context("missing child input")?,
+                    "replace"
+                )?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !marker.exists() {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "descriptor replacement timed out"
+                    );
+                    process.running()?;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(same_output(&process, 1, &original).is_err());
+                Ok(())
+            })();
+            child.kill()?;
+            child.wait()?;
+            result
+        }
+
+        #[test]
+        fn terminated_guest_cannot_supply_output_evidence() -> Result<()> {
+            let mut child = Command::new("/bin/sleep")
+                .arg("10")
+                .stdout(writable_null()?)
+                .stderr(writable_null()?)
+                .spawn()?;
+            let process = Process::pin(child.id())?;
+            child.kill()?;
+            child.wait()?;
+            assert!(closed_guest_output(&process).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn closed_output_descriptor_fails_closed() -> Result<()> {
+            let temp = tempfile::tempdir()?;
+            let marker = temp.path().join("closed");
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", r#"exec 1>&-; : > "$1"; exec /bin/sleep 10"#, "sh"])
+                .arg(&marker)
+                .stdout(writable_null()?)
+                .stderr(writable_null()?)
+                .spawn()?;
+            let result = (|| -> Result<()> {
+                let process = Process::pin(child.id())?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !marker.exists() {
+                    ensure!(Instant::now() < deadline, "descriptor close timed out");
+                    process.running()?;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(closed_guest_output(&process).is_err());
+                Ok(())
+            })();
+            child.kill()?;
+            child.wait()?;
+            result
         }
     }
 }

@@ -31,7 +31,7 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 启动器用 `runtime-admission` 授权只读模型视图。模型和引擎就绪后，`serve-session` 需要独立的挑战、当前运行时准入记录和精确的 Peer–Guest 通道绑定。服务无需客户端在线即可注册、取证、准入和就绪。Hyper 从真实请求中认证调用方，检查同一 Realm 内的精确 Actor 类型权限、路由和有效会话。会话对端另用 Ed25519 私钥证明持钥，每次续期均需新挑战。
 
-[审批与会话协议](serving-sessions.md) 使用 `actrium/asp-local-release/4` 和 `actrium/compute-deployment/2`。核对目标引用、Service ID、完整 Profile 摘要与序列号、依赖锁和资源池。命中本地归档时仍须验签和验证模型。浏览器调用须具备直接依赖、同 Realm 身份及有效会话。当前未开放受保护 Service 间的调用。
+[审批与会话协议](serving-sessions.md) 使用 `actrium/asp-local-release/5` 和 `actrium/compute-deployment/3`。核对目标引用、Service ID、完整 Profile 摘要与序列号、依赖锁和资源池。命中本地归档时仍须验签和验证模型。浏览器调用须具备直接依赖、同 Realm 身份及有效会话。当前未开放受保护 Service 间的调用。
 
 `default-v1` 对每次挑战产生一个决策。满足其他必要检查时，适用以下四种组合。[完整策略](loran-verifier.md#default-v1-admission)
 

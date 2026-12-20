@@ -147,16 +147,15 @@ fn install(spec: &Launch<'_>) -> Result<IpAddr> {
         &hyper,
         &root.join("tools"),
         &control.join("release"),
-        &control.join("service-client"),
+        spec.credential
+            .parent()
+            .context("missing credential directory")?,
     ] {
         trusted_dir(path)?;
     }
     private_dir(&root.join("actor-state"), uid, gid, 0o700)?;
     {
-        let secret = control
-            .join("service-client")
-            .join("identity.json")
-            .symlink_metadata()?;
+        let secret = spec.credential.symlink_metadata()?;
         ensure!(
             secret.is_file()
                 && secret.uid() == 0
@@ -249,7 +248,10 @@ fn command(spec: &Launch<'_>, unit: &str, addr: IpAddr, parent: Option<&str>) ->
         format!("BindReadOnlyPaths={exe} {managed} {root}/control/test.hosts:/etc/hosts"),
         format!("BindPaths={state} {ipc} {root}/actor-state"),
         format!("ReadWritePaths={state} {ipc} {root}/actor-state"),
-        format!("LoadCredential=realm-client.json:{root}/control/service-client/identity.json"),
+        format!(
+            "LoadCredential=realm-client.json:{}",
+            spec.credential.display()
+        ),
         format!("IPAddressAllow={addr}"),
         format!("StandardOutput=append:{run}/relay.log"),
         format!("StandardError=append:{run}/relay.log"),

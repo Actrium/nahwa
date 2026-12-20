@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 import prerelease as preview
+from disk_integrity import layout_digest
 from prerelease import init_entries
 from build import (
     GIB, IMAGE, MAX_CAPACITY, MIB, MIN_CAPACITY, QCOW, command_line, disk_capacity,
@@ -143,7 +144,7 @@ def standalone_header(path, capacity):
         and capacity % GIB == 0
         and int.from_bytes(header[24:32], "big") == capacity
         and header[32:36] == bytes(4)
-        and header[60:80] == bytes(20),
+        and header[60:96] == bytes(36),
         "expected a self-contained QCOW2 development disk",
     )
 
@@ -181,7 +182,7 @@ def verify_files(
     signature(key, release)
     desc = canonical(release)
     require(
-        desc["format"] == (preview.FORMAT if prerelease else "nahwa.uefi.dev/2")
+        desc["format"] == (preview.FORMAT if prerelease else "nahwa.uefi.dev/3")
         and desc.get("os_version") == preview.OS_VERSION
         and desc.get("runtime_version") == preview.RUNTIME_VERSION
         and all(desc.get(key) == value for key, value in RUNTIME_ABI.items())
@@ -208,7 +209,7 @@ def verify_files(
     require(digest(sums) == desc["checksums"], "untrusted checksum list")
     lines = sums.read_bytes().decode("ascii").splitlines(keepends=True)
     expected = {}
-    for name, line in zip(sorted(file_set), lines, strict=True):
+    for name, line in zip(sorted(file_set - {image}), lines, strict=True):
         checksum = line[:64]
         require(
             re.fullmatch(r"[0-9a-f]{64}", checksum) and line == f"{checksum}  {name}\n",
@@ -219,7 +220,14 @@ def verify_files(
                 digest(out / name) == checksum, f"artifact checksum mismatch: {name}"
             )
         expected[name] = checksum
+    require(desc.get("qcow2_sha256") == expected[qcow]
+            and re.fullmatch("[0-9a-f]{64}", desc.get("gpt_sha256", "")),
+            "missing or invalid signed disk commitments")
     standalone_header(out / qcow, capacity)
+    if not qcow_only:
+        require(layout_digest(out / image, capacity, desc["partitions"]) == desc["gpt_sha256"],
+                "original GPT differs from signed disk")
+        run("qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2", out / image, out / qcow)
     signature(key, out / "runtime/manifest.json")
     os_release = preview.OS_RELEASE if prerelease else OS_RELEASE
     inputs = canonical(out / "inputs.json")
@@ -243,7 +251,7 @@ def verify_files(
         and manifest["verity"] == desc["runtime"],
         "Runtime pairing mismatch",
     )
-    return desc, expected[image]
+    return desc
 
 
 def partitions(image, desc, work):
@@ -369,6 +377,14 @@ def check_verity(data, hashes, info):
         and re.fullmatch("[a-f0-9]{64}", info["salt"]),
         "invalid verity geometry",
     )
+    blocks = info["size"] // 4096
+    tree_bytes = 0
+    while blocks > 1:
+        blocks = (blocks + 127) // 128
+        tree_bytes += blocks * 4096
+    require(hashes.stat().st_size == info["offset"] + tree_bytes
+            and (data == hashes or data.stat().st_size == info["size"]),
+            "unexpected partition padding")
     cmd = ["veritysetup", "verify", data, hashes]
     run(*cmd, info["hash"], *verity_options(info))
     bad = ("1" if info["hash"][0] == "0" else "0") + info["hash"][1:]
@@ -384,7 +400,7 @@ def verify(
 ):
     os.environ["LC_ALL"] = "C"
     require(not os.path.lexists(work), "use a fresh verification directory")
-    desc, raw_digest = verify_files(
+    desc = verify_files(
         out, key,
         qcow_only=qcow_only,
         expected_release=expected_release,
@@ -396,7 +412,7 @@ def verify(
         staging = Path(tmp) / "verified"
         staging.mkdir(mode=0o700)
         _readback(
-            out, key, staging, desc, raw_digest, qcow_only, prerelease, needles
+            out, key, staging, desc, qcow_only, prerelease, needles
         )
         require(not os.path.lexists(work), "verification destination appeared")
         staging.rename(work)
@@ -405,17 +421,15 @@ def verify(
     )
 
 
-def _readback(out, key, work, desc, raw_digest, qcow_only, prerelease, needles):
+def _readback(out, key, work, desc, qcow_only, prerelease, needles):
     run("qemu-img", "check", "-q", "-f", "qcow2", out / desc["qcow2"])
     image = out / desc["image"]
     if qcow_only:
         image = work / desc["image"]
         run("qemu-img", "convert", "-f", "qcow2", "-O", "raw", out / desc["qcow2"], image)
-        require(
-            image.stat().st_size == desc["capacity"] and digest(image) == raw_digest,
-            "reconstructed RAW differs",
-        )
-    run("qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2", image, out / desc["qcow2"])
+        require(layout_digest(image, desc["capacity"], desc["partitions"]) == desc["gpt_sha256"],
+                "reconstructed GPT differs from signed disk")
+        run("qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2", image, out / desc["qcow2"])
     partitions(image, desc, work)
     check_boot(out, work, desc, needles=needles if prerelease else None)
     rt, tree, root = [work / label for label in LABELS[1:]]

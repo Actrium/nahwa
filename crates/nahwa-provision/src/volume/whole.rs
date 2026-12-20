@@ -223,6 +223,11 @@ mod linux {
         number: String,
     }
 
+    pub(in crate::volume) fn probe_authorized(volume: &Volume) -> Result<()> {
+        Device::find(volume)?.metadata(volume)?;
+        Ok(())
+    }
+
     impl Device {
         fn check_identity(&self, volume: &Volume) -> Result<()> {
             let nvme = self.sys.join("device/subsystem").canonicalize()?
@@ -379,11 +384,13 @@ mod linux {
         service: &str,
         binding: &[u8; 32],
         initialize: bool,
+        additional: Option<(&str, &[u8; 32])>,
     ) -> Result<()> {
         let namespace = scope_name(volume)?;
         let scope = Binding {
             service,
             identity: binding,
+            additional,
             marker: volume.marker(service, binding)?,
             initialize,
             external_lease: true,
@@ -436,6 +443,10 @@ mod linux {
         })();
         unmount(SOURCE, UnmountFlags::NOFOLLOW).map_err(|_| UnsafeCleanup)?;
         let (existing, lease) = checked?;
+        ensure!(
+            additional.is_none() || existing,
+            "cannot adopt an unbound disk scope"
+        );
         ensure!(
             recovery == dev.metadata(volume)? && (!recovery || existing),
             "unbound or changed disk needs offline recovery"
@@ -509,13 +520,34 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) use linux::probe_authorized;
+
+#[cfg(target_os = "linux")]
 pub(super) fn attach(
     volume: &Volume,
     service: &str,
     binding: &[u8; 32],
     initialize: bool,
 ) -> Result<()> {
-    linux::attach(volume, service, binding, initialize)
+    linux::attach(volume, service, binding, initialize, None)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn resume_pair(
+    volume: &Volume,
+    existing: (&str, &[u8; 32]),
+    target: (&str, &[u8; 32]),
+) -> Result<()> {
+    linux::attach(volume, existing.0, existing.1, false, Some(target))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn adopt(
+    volume: &Volume,
+    existing: (&str, &[u8; 32]),
+    target: (&str, &[u8; 32]),
+) -> Result<()> {
+    linux::attach(volume, existing.0, existing.1, true, Some(target))
 }
 
 #[cfg(test)]
@@ -655,6 +687,7 @@ mod tests {
         let scope = Binding {
             service: &service,
             identity: &id,
+            additional: None,
             marker: v.marker(&service, &id)?,
             initialize: true,
             external_lease: true,
@@ -694,6 +727,29 @@ mod tests {
             inspect_raw(root, &namespace, &resume, owner)?,
             (true, lease_id)
         );
+        let target = format!("nahwa-{}", Uuid::from_u128(22).simple());
+        let target_id = [23; 32];
+        let adopt = Binding {
+            additional: Some((&target, &target_id)),
+            initialize: true,
+            ..resume
+        };
+        let target_root = dir.join(&target);
+        fs::create_dir(&target_root)?;
+        fs::set_permissions(&target_root, fs::Permissions::from_mode(0o711))?;
+        save(&target_root.join(".enrollment"), &target_id)?;
+        save(&target_root.join(".prepared"), &target_id)?;
+        assert_eq!(
+            inspect_raw(root, &namespace, &adopt, owner)?,
+            (true, lease_id)
+        );
+        assert!(inspect_raw(root, &namespace, &resume, owner).is_err());
+        save(&target_root.join(".enrollment"), &[24; 32])?;
+        assert!(inspect_raw(root, &namespace, &adopt, owner).is_err());
+        fs::remove_file(target_root.join(".prepared"))?;
+        fs::remove_file(target_root.join(".enrollment"))?;
+        fs::remove_dir(target_root)?;
+        assert_eq!(fs::read(svc.join(".enrollment"))?, id);
         fs::set_permissions(&lease, fs::Permissions::from_mode(0o755))?;
         assert!(inspect_raw(root, &namespace, &resume, owner).is_err());
         fs::set_permissions(&lease, fs::Permissions::from_mode(0o700))?;

@@ -199,7 +199,7 @@ mod cli_tests {
                 operation: Operation::Evidence {
                     operation: Evidence::Audit { deployment_dir, .. },
                 },
-            } if deployment_dir == PathBuf::from("path with spaces")
+            } if deployment_dir == std::path::Path::new("path with spaces")
         ));
         for tail in [
             "unknown",

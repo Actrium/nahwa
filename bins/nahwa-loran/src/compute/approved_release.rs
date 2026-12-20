@@ -23,8 +23,8 @@ impl Authority {
         reference: &Reference,
         policy: &Policy,
     ) -> Result<Self> {
-        let authority = Self {
-            policy: BaselinePolicy::open(directory)?,
+        Ok(Self {
+            policy: BaselinePolicy::open(directory, deployment.service)?,
             expected: Expected {
                 reference_sha256: deployment.reference,
                 inventory_sha256: deployment.inventory,
@@ -39,13 +39,17 @@ impl Authority {
             },
             launch_digest: policy.measurements.launch,
             boot_digest: policy.boot_digest,
-        };
-        authority.checked()?;
-        Ok(authority)
+        })
     }
 
     fn checked(&self) -> Result<ApprovedReleaseBaseline> {
         let snapshot = self.policy.check(&self.expected, now_ms())?;
+        // This is the lifetime of a fresh status observation, not an expiry
+        // of the independently administered approval.
+        let deadline = now_ms()
+            .checked_add(15_000)
+            .filter(|deadline| *deadline < (1 << 53))
+            .ok_or_else(|| anyhow::anyhow!("baseline status deadline overflow"))?;
         Ok(ApprovedReleaseBaseline {
             version: snapshot.version,
             statement_sha256: snapshot.statement_sha256,
@@ -57,7 +61,7 @@ impl Authority {
             launch_digest: self.launch_digest,
             boot_digest: self.boot_digest,
             revision: snapshot.generation,
-            expires_ms: snapshot.expires_ms,
+            expires_ms: deadline,
         })
     }
 }

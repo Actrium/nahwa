@@ -11,6 +11,7 @@ fn seed() -> Enrollment {
     ]
     .join("\n");
     Enrollment {
+        registration_profile: None,
         service: Uuid::from_u128(1),
         provider: "pool.example".into(),
         port: 8443,
@@ -130,9 +131,20 @@ fn recovery_preserves_only_the_approved_identity() -> Result<()> {
     assert!(e.validate().is_err());
     // The authenticated input gate must reject this before inspecting host
     // state, including when the test runner happens to have elevated access.
-    for enter in [prepare, activate, prepare_limited, activate_limited] {
+    let volume = serde_json::from_value(serde_json::json!({
+        "filesystem_uuid": Uuid::from_u128(1),
+        "partition_uuid": Uuid::from_u128(2),
+        "minimum_bytes": 8192,
+        "free_bytes": 4096,
+    }))?;
+    for result in [
+        prepare(&e, &volume),
+        activate(&e, &volume),
+        prepare_limited(&e),
+        activate_limited(&e),
+    ] {
         assert_eq!(
-            enter(&e).unwrap_err().to_string(),
+            result.unwrap_err().to_string(),
             "invalid enrollment material"
         );
     }

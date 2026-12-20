@@ -139,7 +139,7 @@ class PrereleaseTests(unittest.TestCase):
                 units = dest / "etc/systemd/system"
                 self.assertEqual(
                     {p.name for p in units.iterdir()},
-                    {"actrium-check.service", "actrium-h20.service", "actrium-gpu-nodes.service", preview.PROVISION_UNIT},
+                    {"actrium-check.service", "actrium-h20.service", "actrium-gpu-nodes.service", preview.PROVISION_UNIT, "actrium-storage-authorize.service", "actrium-storage-authorize.timer"},
                 )
                 self.assertEqual(list((dest / "etc/actrium").iterdir()), [])
                 self.assertFalse((dest / "etc/systemd/network/20-uplink.network").exists())
@@ -376,7 +376,7 @@ class PrereleaseTests(unittest.TestCase):
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(name)
         params = (source, out, None, "pin", ())
-        with patch("export.verify") as verify:
+        with patch("export.verify") as verify, patch("export.check_original"):
             with self.assertRaisesRegex(ValueError, "inventory"):
                 export(*params)
             (source / "unlisted").unlink()

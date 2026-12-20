@@ -111,6 +111,181 @@ fn scoped_cursor_never_restarts_or_rebinds_an_operation() {
 }
 
 #[test]
+fn readiness_retry_uses_the_current_operation_after_agent_reconnect() {
+    let (service, _, ticket) = fixture();
+    let request = Request {
+        action: Action::ReadReady,
+        service: Some(service),
+        operation_id: Some(ticket.operation_id),
+        revision: Some(ticket.revision),
+    };
+    let cursor = |retired| Cursor {
+        ticket: ticket.clone(),
+        retired,
+    };
+    assert_eq!(ready_ticket(Some(cursor(false)), &request).unwrap(), ticket);
+    assert!(ready_ticket(Some(cursor(true)), &request).is_err());
+    assert!(ready_ticket(None, &request).is_err());
+    let next_request = Request {
+        revision: Some(ticket.revision + 1),
+        ..request
+    };
+    assert!(ready_ticket(Some(cursor(false)), &next_request).is_err());
+}
+
+#[test]
+fn reconnect_keeps_reading_the_original_operation_when_agent_stages_a_replacement() -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let (service, mut deployment, ticket) = fixture();
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir(root.join("control"))?;
+    fs::set_permissions(root.join("control"), fs::Permissions::from_mode(0o700))?;
+    files::snapshot(&root, &ticket, &serde_json::to_vec(&deployment)?)?;
+    files::record(&root, &ticket, false)?;
+
+    let agent = root.join("agent/state/services").join(service.to_string());
+    fs::create_dir_all(&agent)?;
+    deployment["workload_revision"] = json!(ticket.revision + 1);
+    let new_operation = Uuid::from_u128(78);
+    deployment["operation_id"] = json!(new_operation);
+    let path = agent.join("deployment.json");
+    fs::write(&path, serde_json::to_vec(&deployment)?)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+
+    let ready = |operation_id, revision| Request {
+        action: Action::ReadReady,
+        service: Some(service),
+        operation_id: Some(operation_id),
+        revision: Some(revision),
+    };
+    let current = ready(ticket.operation_id, ticket.revision);
+    let staged = ready(new_operation, ticket.revision + 1);
+    assert_eq!(ready_ticket(files::current(&root)?, &current)?, ticket);
+    assert!(ready_ticket(files::current(&root)?, &staged).is_err());
+    Ok(())
+}
+
+#[test]
+fn stopped_before_ready_requires_exact_gpu_release_on_every_retry() -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let (_, deployment, ticket) = fixture();
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir(root.join("control"))?;
+    fs::set_permissions(root.join("control"), fs::Permissions::from_mode(0o700))?;
+    files::snapshot(&root, &ticket, &serde_json::to_vec(&deployment)?)?;
+    files::record(&root, &ticket, false)?;
+    files::confirm_gpu_release(&root, &ticket)?;
+
+    let invocation = "09".repeat(16);
+    files::save_gpu_attempt(&root, &ticket, &invocation)?;
+    files::record(&root, &ticket, true)?;
+    assert!(files::ready(&root, &ticket).is_err());
+    for _ in 0..2 {
+        assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+    }
+    files::save_release(&root, &ticket, &"0a".repeat(16))?;
+    assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+    files::save_release(&root, &ticket, &invocation)?;
+    files::confirm_gpu_release(&root, &ticket)?;
+    Ok(())
+}
+
+#[test]
+fn staged_credential_must_match_the_deployment_scope() {
+    use actr_protocol::realm_membership::RealmClientKeyFile;
+    use ed25519_dalek::SigningKey;
+
+    let (_, deployment, ticket) = fixture();
+    let raw = serde_json::to_vec(&deployment).unwrap();
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let valid = RealmClientKeyFile::new(
+        &ticket.realm,
+        "test.example",
+        deployment["issuer"].as_str().unwrap(),
+        &key,
+    );
+    assert!(
+        files::check_credential_scope(&serde_json::to_vec(&valid).unwrap(), &ticket, &raw).is_ok()
+    );
+    for (realm, provider, issuer) in [
+        (
+            "other@test.example",
+            "test.example",
+            "https://test.example/issuer",
+        ),
+        (
+            "demo@test.example",
+            "other.example",
+            "https://test.example/issuer",
+        ),
+        (
+            "demo@test.example",
+            "test.example",
+            "https://test.example/other",
+        ),
+    ] {
+        let invalid = RealmClientKeyFile::new(realm, provider, issuer, &key);
+        assert!(
+            files::check_credential_scope(&serde_json::to_vec(&invalid).unwrap(), &ticket, &raw)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn credential_handoff_keeps_one_private_copy_per_operation() -> Result<()> {
+    use actr_protocol::realm_membership::RealmClientKeyFile;
+    use ed25519_dalek::SigningKey;
+
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let (service, deployment, ticket) = fixture();
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let agent = root.join("agent/state/services").join(service.to_string());
+    fs::create_dir_all(&agent)?;
+    fs::create_dir(root.join("control"))?;
+    fs::set_permissions(root.join("control"), fs::Permissions::from_mode(0o700))?;
+    let raw = serde_json::to_vec(&deployment)?;
+    let source = agent.join("realm-client.json");
+    let write_private = |path: &Path, bytes: &[u8]| -> Result<()> {
+        fs::write(path, bytes)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    };
+    write_private(&agent.join("deployment.json"), &raw)?;
+    let credential = |seed| {
+        serde_json::to_vec(&RealmClientKeyFile::new(
+            &ticket.realm,
+            "test.example",
+            "https://test.example/issuer",
+            &SigningKey::from_bytes(&[seed; 32]),
+        ))
+    };
+    let original = credential(4)?;
+    write_private(&source, &original)?;
+    let snapshot = files::snapshot(&root, &ticket, &raw)?.with_file_name("realm-client.json");
+    files::snapshot_credential(&root, &ticket, &raw, 0)?;
+    files::snapshot_credential(&root, &ticket, &raw, 0)?;
+    assert_eq!(snapshot.metadata()?.mode() & 0o777, 0o600);
+    write_private(&source, &credential(5)?)?;
+    assert!(files::snapshot_credential(&root, &ticket, &raw, 0).is_err());
+    assert!(fs::read(&snapshot)? == original);
+    files::remove_credential(&root, &ticket)?;
+    files::remove_credential(&root, &ticket)?;
+    assert!(!snapshot.try_exists()?);
+    assert!(source.is_file());
+    Ok(())
+}
+
+#[test]
 fn status_requires_matching_invocation_mainpid_and_managed_actor() {
     let (service, _, t) = fixture();
     let mut notice = Ready {

@@ -37,6 +37,15 @@ impl ReleaseTrust {
         Self::parse(&read_manifest(&root, 0, true)?)
     }
 
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn operator(&self) -> &str {
+        &self.operator
+    }
+
+    pub(super) fn tools(&self) -> &BTreeMap<String, String> {
+        &self.tools
+    }
+
     /// Match a provisioning request against the policy embedded in the image.
     pub(super) fn authorize(&self, operator: &str, tools: &BTreeMap<String, String>) -> Result<()> {
         ensure!(
@@ -46,7 +55,7 @@ impl ReleaseTrust {
         Ok(())
     }
 
-    fn parse(raw: &[u8]) -> Result<Self> {
+    pub(super) fn parse(raw: &[u8]) -> Result<Self> {
         ensure!(
             !raw.is_empty() && raw.len() <= MAX_BYTES,
             "invalid provisioning trust manifest size"
@@ -128,6 +137,15 @@ fn check_directory(file: &File, device: u64, owner: u32, readonly: bool) -> Resu
 }
 
 fn read_manifest(root: &File, owner: u32, readonly: bool) -> Result<Vec<u8>> {
+    read_protected(root, owner, readonly, MANIFEST_NAME)
+}
+
+pub(super) fn read_protected(
+    root: &File,
+    owner: u32,
+    readonly: bool,
+    name: &str,
+) -> Result<Vec<u8>> {
     let device = root.metadata()?.dev();
     check_directory(root, device, owner, readonly)?;
     let directory_flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
@@ -137,7 +155,7 @@ fn read_manifest(root: &File, owner: u32, readonly: bool) -> Result<Vec<u8>> {
     check_directory(&actrium, device, owner, readonly)?;
     let mut file = File::from(openat(
         &actrium,
-        MANIFEST_NAME,
+        name,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
     )?);

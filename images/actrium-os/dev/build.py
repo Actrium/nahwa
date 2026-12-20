@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 
 import prerelease as preview
+from disk_integrity import layout_digest
 from stage import (
     BASE,
     EPOCH,
@@ -492,7 +493,7 @@ def build(args):
     )
     partitions = disk(tools, work, out, image, qcow)
     files = sorted(path for path in out.rglob("*") if path.is_file())
-    sums = {str(p.relative_to(out)): digest(p) for p in files}
+    sums = {str(p.relative_to(out)): digest(p) for p in files if p != out / image}
     save(
         out / "SHA256SUMS",
         "".join(f"{value}  {name}\n" for name, value in sums.items()),
@@ -500,7 +501,7 @@ def build(args):
     document(
         out / "release.json",
         {
-            "format": preview.FORMAT if args.prerelease else "nahwa.uefi.dev/2",
+            "format": preview.FORMAT if args.prerelease else "nahwa.uefi.dev/3",
             "os_version": preview.OS_VERSION,
             "runtime_version": preview.RUNTIME_VERSION,
             **RUNTIME_ABI,
@@ -509,6 +510,8 @@ def build(args):
             "profile": "oci_gpu" if args.prerelease else "oci_h20",
             "image": image,
             "qcow2": qcow,
+            "qcow2_sha256": sums[qcow],
+            "gpt_sha256": layout_digest(out / image, (out / image).stat().st_size, partitions),
             "capacity": disk_capacity([part["length"] for part in partitions]),
             "admission": "none",
             "boot_reference": boot_reference(out / "boot"),
@@ -527,7 +530,6 @@ def build(args):
         preview.inspect([out / "release.json", *metadata], args.needles)
     sign(args.keys, out / "release.json")
     print(f"Disk: {out / image}")
-    print(f"RAW SHA256: {sums[image]}")
     print(f"QCOW2 SHA256: {sums[qcow]}")
 
 

@@ -153,7 +153,6 @@ pub fn deployment(document: &Path, key: &Path, release: &Path, out: &Path) -> Re
             && !r.service_id.is_nil()
             && d.service == r.service_id
             && d.package_ref == r.package_ref
-            && d.expires_ms <= r.expires_ms
             && d.release == r.digest()?
             && d.profile == hash_bytes(&profile)
             && p.sequence == d.profile_sequence

@@ -147,7 +147,7 @@ async fn main() -> Result<()> {
             };
             let listener = UnixListener::bind(&socket)?;
             fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
-            let router = management_router(Arc::new(Store::open(&state)?), policy);
+            let router = management_router(Arc::new(Store::open_existing(&state)?), policy);
             axum::serve(listener, router)
                 .with_graceful_shutdown(async {
                     if let Ok(mut stop) =

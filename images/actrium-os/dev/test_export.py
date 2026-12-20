@@ -43,6 +43,44 @@ class ExportTests(unittest.TestCase):
                 verify.assert_not_called()
                 self.assertFalse(self.out.exists())
 
+    def test_reject_replaced_snapshot_after_readback(self):
+        for name in ("inputs.json", preview.QCOW):
+            def replace(source, *args, **kwargs):
+                file = source / name
+                file.rename(source / "old")
+                file.write_text("replacement")
+            with self.subTest(name=name), patch("export.verify", side_effect=replace):
+                with self.assertRaisesRegex(ValueError, "verified snapshot changed"):
+                    self.publish()
+                self.assertFalse(self.out.exists())
+
+    def test_reject_changed_bytes_during_pack(self):
+        pack = export.pack
+        for name in ("runtime/manifest.json", preview.QCOW):
+            def changed(source, assets):
+                (source / name).write_text("replacement")
+                pack(source, assets)
+            with self.subTest(name=name), patch("export.verify"), patch("export.pack", changed):
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    self.publish()
+                self.assertFalse(self.out.exists())
+
+    def test_compact_build_checks_original_before_publication(self):
+        raw = self.source / preview.IMAGE
+        raw.write_bytes(b"original")
+        with patch("export.verify") as readback, patch("export.check_original") as compare:
+            def reject(source, verified, original):
+                self.assertEqual(raw, original)
+                self.assertNotEqual(source, self.source)
+                self.assertFalse(self.out.exists())
+                original.write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "original RAW changed"):
+                export.export(self.source, self.out, None, "ab" * 32, (), qualify=reject)
+            readback.assert_called_once()
+            self.assertTrue(readback.call_args.kwargs["qcow_only"])
+            compare.assert_called_once()
+            self.assertFalse(self.out.exists())
+
     def test_cannot_embed_output_in_source(self):
         self.out = self.source / "assets"
         with patch("export.verify") as verify, self.assertRaises(ValueError):

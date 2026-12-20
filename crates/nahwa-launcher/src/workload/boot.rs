@@ -8,7 +8,89 @@ use std::{
     fs::{self, File},
     io::Write,
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
+    process::{Command, Stdio},
+    sync::Mutex,
+    thread,
 };
+
+const AUTHORITY_CACHE: Duration = Duration::from_secs(5);
+const AUTHORITY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Cache only a recent successful observation from the authority. Failed
+/// checks erase the cached observation before returning an error.
+#[derive(Default)]
+struct CurrentAuthority(Mutex<Option<Instant>>);
+
+impl CurrentAuthority {
+    fn check(&self, force: bool, verify: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut last = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authority cache poisoned"))?;
+        if !force && last.is_some_and(|at| at.elapsed() < AUTHORITY_CACHE) {
+            return Ok(());
+        }
+        *last = None;
+        let start = Instant::now();
+        verify()?;
+        ensure!(
+            start.elapsed() < AUTHORITY_CACHE,
+            "authority check timed out"
+        );
+        *last = Some(start);
+        Ok(())
+    }
+}
+
+fn verify_current(service: Uuid, deployment_sha256: &[u8; 32]) -> Result<()> {
+    run_current(
+        Path::new("/usr/local/libexec/nahwa-provision"),
+        service,
+        deployment_sha256,
+        AUTHORITY_TIMEOUT,
+    )
+}
+
+fn run_current(
+    program: &Path,
+    service: Uuid,
+    deployment_sha256: &[u8; 32],
+    timeout: Duration,
+) -> Result<()> {
+    let start = Instant::now();
+    let mut child = Command::new(program)
+        .args([
+            "verify-current",
+            &service.to_string(),
+            &hex::encode(deployment_sha256),
+        ])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("current authorization unavailable")?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                ensure!(start.elapsed() < timeout, "current authorization timed out");
+                ensure!(status.success(), "current authorization refused");
+                return Ok(());
+            }
+            Ok(None) if start.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Err(error) = result {
+                    return Err(error.into());
+                }
+                anyhow::bail!("current authorization timed out");
+            }
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +138,8 @@ pub(super) struct Boot {
     pub asp: asp_protocol::Deployment,
     profile: Vec<u8>,
     approval: SignedRelease,
+    signed_files: [[u8; 32]; 4],
+    authority: CurrentAuthority,
 }
 fn read(path: &Path, limit: u64, secret: bool) -> Result<Vec<u8>> {
     let md = path.symlink_metadata()?;
@@ -79,6 +163,30 @@ fn decode<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_value(signed_json::parse(&read(
         path, 65536, false,
     )?)?)?)
+}
+
+fn signed_files(root: &Path) -> Result<[[u8; 32]; 4]> {
+    let release = root.join("control/release");
+    Ok([
+        hash_bytes(&read(&release.join("approval.json"), 65536, false)?),
+        hash_bytes(&read(&release.join("deployment.json"), 65536, false)?),
+        hash_bytes(&read(&release.join("deployment.sig"), 64, false)?),
+        hash_bytes(&read(&release.join("profile.json"), 512 * 1024, false)?),
+    ])
+}
+
+fn check_current(root: &Path, service: Uuid, expected: &[[u8; 32]; 4]) -> Result<()> {
+    ensure!(
+        root == Path::new("/data").join(format!("nahwa-{}", service.simple()))
+            && signed_files(root)? == *expected,
+        "local authorization changed"
+    );
+    verify_current(service, &expected[1])?;
+    ensure!(
+        signed_files(root)? == *expected,
+        "local authorization changed"
+    );
+    Ok(())
 }
 fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
     fs::create_dir(path)?;
@@ -141,7 +249,6 @@ fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Resu
             && deployment.model == hex_bytes(&r.model_sha256)?
             && deployment.hardware_profile == hex_bytes(&r.hardware_profile_sha256)?
             && r.public_only
-            && deployment.expires_ms <= r.expires_ms
             && r.policy == POLICY_VERSION,
         "unapproved assignment"
     );
@@ -181,13 +288,16 @@ fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Resu
 /// Presence is only a transfer hint. Every launch authenticates the full archive.
 pub(crate) fn cache_status(root: &Path, service: Uuid, raw: &[u8]) -> Result<bool> {
     let asp = serde_json::from_value(signed_json::parse(raw)?)?;
+    let files = signed_files(root)?;
     let a = authorize(root, service, &asp)?;
+    check_current(root, service, &files)?;
     package::incoming::present(root, a.deployment.archive, a.approval.release.size)
 }
 
 impl Boot {
     pub(super) fn prepare(root: &Path, snapshot: &Path) -> Result<Self> {
         let (service, operation, revision, asp) = control::assignment(root, snapshot)?;
+        let files = signed_files(root)?;
         let Approved {
             accounts,
             deployment,
@@ -195,6 +305,8 @@ impl Boot {
             approval,
             profile,
         } = authorize(root, service, &asp)?;
+        let authority = CurrentAuthority::default();
+        authority.check(true, || check_current(root, service, &files))?;
         let control = root.join("control");
         let key = SigningKey::from_bytes(
             read(&control.join("launcher.key"), 32, true)?
@@ -206,7 +318,7 @@ impl Boot {
             "different local authority"
         );
         let verifier = VerifyingKey::from_bytes(&deployment.verifier)?;
-        let client = Client::new(service, deployment.realm.clone(), key, verifier)?;
+        let client = Client::from_profile(&deployment, &profile, key)?;
         let raw = read(&control.join("workload.json"), 65536, false)?;
         let spec: crate::spec::Workload = serde_json::from_value(signed_json::parse(&raw)?)?;
         spec.validate()?;
@@ -258,18 +370,40 @@ impl Boot {
             verifier,
             asp,
             approval,
+            signed_files: files,
+            authority,
         })
     }
     pub(super) fn check(&self) -> Result<()> {
+        self.check_with_freshness(false)
+    }
+
+    pub(super) fn check_fresh(&self) -> Result<()> {
+        self.check_with_freshness(true)
+    }
+
+    fn check_with_freshness(&self, force: bool) -> Result<()> {
         let (service, operation, revision, _) = control::assignment(&self.root, &self.snapshot)?;
         ensure!(
             service == self.deployment.service
                 && operation == self.operation
                 && revision == self.revision
-                && now_ms() < self.deployment.expires_ms,
+                && signed_files(&self.root)? == self.signed_files,
             "operation superseded"
         );
-        Ok(())
+        self.authority.check(force, || {
+            check_current(&self.root, service, &self.signed_files)
+        })
+    }
+
+    /// Keep checking while long-running operations are awaiting their peers.
+    pub(super) async fn authority_revoked(&self) {
+        loop {
+            if self.check().is_err() {
+                return;
+            }
+            sleep(Duration::from_secs(1)).await;
+        }
     }
     pub(super) fn assignment(&self) -> Result<Assignment> {
         let d = &self.deployment;
@@ -292,18 +426,14 @@ impl Boot {
         let d = &self.deployment;
         let r = &self.approval.release;
         let current = || {
-            ensure!(
-                !cancelled.load(Ordering::Acquire) && now_ms() < d.expires_ms,
-                "verification cancelled or expired"
-            );
-            Ok(())
+            ensure!(!cancelled.load(Ordering::Acquire), "verification cancelled");
+            self.check()
         };
         eprintln!("Checking signed archive, model and runtime");
         if !package::incoming::present(&self.root, d.archive, r.size)? {
             let uid = control::agent_uid(&self.root).await?;
             package::incoming::import(&self.root, self.operation, uid, d.archive, r.size, || {
-                current()?;
-                self.check()
+                current()
             })?;
         }
         let mut package = Package::open(
@@ -367,11 +497,20 @@ impl Boot {
 
     pub(super) async fn start_relay(&self, pkg: &Package, guest_log: bool) -> Result<Arc<Relay>> {
         let a = &self.accounts;
+        let staged = self.snapshot.with_file_name("realm-client.json");
+        let credential = match staged.symlink_metadata() {
+            Ok(_) => staged,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.root.join("control/service-client/identity.json")
+            }
+            Err(e) => return Err(e.into()),
+        };
         Ok(Arc::new(
             Relay::start(relay::Launch {
                 spec: &self.spec,
                 root: &self.root,
                 run: &self.run,
+                credential: &credential,
                 unit: &self.unit,
                 uid: a.hyper_uid,
                 gid: a.hyper_gid,
@@ -443,5 +582,120 @@ impl Boot {
             },
             digest,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn current_authority_caches_only_fresh_successes_and_forced_checks() -> Result<()> {
+        let authority = CurrentAuthority::default();
+        let calls = AtomicUsize::new(0);
+        let success = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        authority.check(false, success)?;
+        authority.check(false, success)?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        assert!(authority.check(true, || anyhow::bail!("revoked")).is_err());
+        assert!(authority.check(false, || anyhow::bail!("offline")).is_err());
+        authority.check(false, success)?;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        *authority.0.lock().unwrap() = Instant::now().checked_sub(AUTHORITY_CACHE);
+        authority.check(false, success)?;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_authority_checks_share_one_observation() {
+        let authority = Arc::new(CurrentAuthority::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let (authority, calls, barrier) =
+                    (authority.clone(), calls.clone(), barrier.clone());
+                thread::spawn(move || {
+                    barrier.wait();
+                    authority
+                        .check(false, || {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            thread::sleep(Duration::from_millis(10));
+                            Ok(())
+                        })
+                        .unwrap();
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn authority_process_refusal_and_timeout_fail_closed() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let program = temp.path().join("authority");
+        let service = Uuid::from_u128(7);
+        let deployment_sha256 = [3; 32];
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\ntest \"$1\" = verify-current && test \"$2\" = {service} && test \"$3\" = {}\n",
+                hex::encode(deployment_sha256)
+            ),
+        )?;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
+        run_current(
+            &program,
+            service,
+            &deployment_sha256,
+            Duration::from_secs(1),
+        )?;
+        std::fs::write(&program, "#!/bin/sh\nexit 1\n")?;
+        assert!(
+            run_current(
+                &program,
+                service,
+                &deployment_sha256,
+                Duration::from_secs(1)
+            )
+            .is_err()
+        );
+        std::fs::write(&program, "#!/bin/sh\nexec /bin/sleep 5\n")?;
+        let start = Instant::now();
+        assert!(
+            run_current(
+                &program,
+                service,
+                &deployment_sha256,
+                Duration::from_millis(40)
+            )
+            .is_err()
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            run_current(
+                &temp.path().join("missing"),
+                service,
+                &deployment_sha256,
+                Duration::from_secs(1)
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }

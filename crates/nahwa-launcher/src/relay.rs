@@ -30,6 +30,7 @@ pub struct Launch<'a> {
     pub spec: &'a Workload,
     pub root: &'a Path,
     pub run: &'a Path,
+    pub credential: &'a Path,
     pub unit: &'a str,
     pub uid: u32,
     pub gid: u32,

@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 const MAX_DEPLOYMENT: u64 = 4 * 1024 * 1024;
 const MAX_CONTROL: u64 = 8192;
+const CREDENTIAL_NAME: &str = "realm-client.json";
 
 fn trusted_dir(path: &Path, private: bool) -> Result<()> {
     let md = path.symlink_metadata()?;
@@ -88,7 +89,12 @@ pub(super) fn singleton(root: &Path) -> Result<File> {
     Ok(guard)
 }
 
-fn read_file(file: File, owner: u32, private: bool, limit: u64) -> Result<Vec<u8>> {
+fn read_file(
+    file: File,
+    owner: u32,
+    private: bool,
+    size: std::ops::RangeInclusive<u64>,
+) -> Result<Vec<u8>> {
     let md = file.metadata()?;
     let forbidden = if private { 0o077 } else { 0o022 };
     ensure!(
@@ -96,11 +102,11 @@ fn read_file(file: File, owner: u32, private: bool, limit: u64) -> Result<Vec<u8
             && md.nlink() == 1
             && md.uid() == owner
             && md.mode() & forbidden == 0
-            && (1..=limit).contains(&md.len()),
+            && size.contains(&md.len()),
         "invalid VM control input"
     );
     let mut bytes = Vec::new();
-    (&file).take(limit + 1).read_to_end(&mut bytes)?;
+    (&file).take(size.end() + 1).read_to_end(&mut bytes)?;
     let after = file.metadata()?;
     ensure!(
         bytes.len() as u64 == md.len()
@@ -117,7 +123,7 @@ fn read_root(path: &Path, private: bool, limit: u64) -> Result<Vec<u8>> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
-    read_file(f, 0, private, limit)
+    read_file(f, 0, private, 1..=limit)
 }
 
 pub(super) fn service_id(root: &Path) -> Result<Uuid> {
@@ -131,7 +137,7 @@ pub(super) fn service_id(root: &Path) -> Result<Uuid> {
     Ok(service)
 }
 
-pub(super) fn agent_deployment(root: &Path, service: Uuid, uid: u32) -> Result<Vec<u8>> {
+fn agent_service_dir(root: &Path, service: Uuid, uid: u32) -> Result<(File, OFlags)> {
     // The dynamic user's state may change under us. Pin each ancestor and
     // never follow a symlink or a device supplied as deployment.json.
     let mut dir = File::open(root.join("agent"))?;
@@ -149,8 +155,81 @@ pub(super) fn agent_deployment(root: &Path, service: Uuid, uid: u32) -> Result<V
             "untrusted Agent state"
         );
     }
+    Ok((dir, flags))
+}
+
+pub(super) fn agent_deployment(root: &Path, service: Uuid, uid: u32) -> Result<Vec<u8>> {
+    let (dir, flags) = agent_service_dir(root, service, uid)?;
     let file = File::from(openat(&dir, "deployment.json", flags, Mode::empty())?);
-    read_file(file, uid, true, MAX_DEPLOYMENT)
+    read_file(file, uid, true, 1..=MAX_DEPLOYMENT)
+}
+
+pub(super) fn snapshot_credential(
+    root: &Path,
+    ticket: &Ticket,
+    raw: &[u8],
+    uid: u32,
+) -> Result<()> {
+    let (dir, flags) = agent_service_dir(root, ticket.service, uid)?;
+    let target = snapshot_path(root, ticket).with_file_name(CREDENTIAL_NAME);
+    let parent = target.parent().context("missing credential directory")?;
+    trusted_dir(parent, true)?;
+    let credential = match openat(&dir, CREDENTIAL_NAME, flags, Mode::empty()) {
+        Err(rustix::io::Errno::NOENT) => Vec::new(),
+        Err(error) => return Err(error.into()),
+        Ok(file) => read_file(File::from(file), uid, true, 0..=MAX_CONTROL)?,
+    };
+    if credential.is_empty() {
+        ensure!(
+            !target.try_exists()?,
+            "Agent removed the staged Service credential"
+        );
+        return Ok(());
+    }
+    check_credential_scope(&credential, ticket, raw)?;
+    ensure!(
+        agent_deployment(root, ticket.service, uid)? == raw,
+        "Agent deployment changed during credential staging"
+    );
+    if !target.try_exists()? {
+        let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+        pending.write_all(&credential)?;
+        pending.as_file().sync_all()?;
+        pending.persist_noclobber(&target)?;
+        File::open(parent)?.sync_all()?;
+    }
+    ensure!(
+        read_root(&target, true, MAX_CONTROL)? == credential,
+        "Agent changed the staged Service credential"
+    );
+    Ok(())
+}
+
+pub(super) fn check_credential_scope(bytes: &[u8], ticket: &Ticket, raw: &[u8]) -> Result<()> {
+    let source = std::str::from_utf8(bytes).context("invalid Service credential encoding")?;
+    let (key, _) = actr_protocol::realm_membership::RealmClientKeyFile::parse(source)
+        .map_err(|_| anyhow::anyhow!("invalid Service credential"))?;
+    let deployment = actr_protocol::signed_json::parse(raw)?;
+    let realm = actr_protocol::uri::parse_realm_name(&ticket.realm)?;
+    ensure!(
+        key.realm == ticket.realm
+            && key.provider_id == realm.domain()
+            && deployment["issuer"].as_str() == Some(key.issuer.as_str()),
+        "Service credential differs from the deployment scope"
+    );
+    Ok(())
+}
+
+pub(super) fn remove_credential(root: &Path, ticket: &Ticket) -> Result<()> {
+    let path = snapshot_path(root, ticket).with_file_name(CREDENTIAL_NAME);
+    let parent = path.parent().context("missing credential directory")?;
+    trusted_dir(parent, true)?;
+    match fs::remove_file(&path) {
+        Ok(()) => File::open(parent)?.sync_all()?,
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
 }
 
 pub(super) fn asp_origin(root: &Path) -> Result<String> {
@@ -348,6 +427,52 @@ pub(super) fn ready(root: &Path, t: &Ticket) -> Result<Ready> {
 
 fn release_marker(root: &Path, t: &Ticket) -> PathBuf {
     snapshot_path(root, t).with_file_name("released.json")
+}
+
+pub(super) fn save_gpu_attempt(root: &Path, t: &Ticket, invocation: &str) -> Result<()> {
+    let path = snapshot_path(root, t).with_file_name("gpu-attempt.json");
+    require_current(root, t)?;
+    ensure!(
+        !invocation.is_empty() && !path.try_exists()?,
+        "unexpected GPU attempt"
+    );
+    save(&path, &(t, invocation))
+}
+
+pub(super) fn gpu_invocation(root: &Path, t: &Ticket) -> Result<Option<String>> {
+    let path = snapshot_path(root, t).with_file_name("gpu-attempt.json");
+    trusted_dir(path.parent().context("missing operation directory")?, true)?;
+    match path.symlink_metadata() {
+        Ok(_) => {
+            let (saved, invocation): (Ticket, String) =
+                serde_json::from_slice(&read_root(&path, true, MAX_CONTROL)?)?;
+            ensure!(
+                saved == *t && !invocation.is_empty(),
+                "unrelated GPU attempt"
+            );
+            Ok(Some(invocation))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => match marker(root, t).symlink_metadata() {
+            Ok(_) => {
+                let notice = ready(root, t)?;
+                ensure!(
+                    notice.ticket == *t && !notice.invocation.is_empty(),
+                    "unrelated ready record"
+                );
+                Ok(Some(notice.invocation))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        },
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn confirm_gpu_release(root: &Path, t: &Ticket) -> Result<()> {
+    if let Some(invocation) = gpu_invocation(root, t)? {
+        require_release(root, t, &invocation)?;
+    }
+    Ok(())
 }
 
 pub(super) fn save_release(root: &Path, t: &Ticket, invocation: &str) -> Result<()> {

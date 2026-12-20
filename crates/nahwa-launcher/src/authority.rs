@@ -1,15 +1,17 @@
-//! Launcher side of the signed compute channel over the local Test tunnel.
-//! The tunnel supplies confidentiality. Both directions independently verify
-//! exact signed wire bytes, including the operation and a fresh request nonce.
+//! Launcher side of the signed compute channel over authenticated HTTPS.
+//! Both directions verify exact signed bytes and a fresh request nonce.
 
 use actr_protocol::{
+    app_profile::AppProfile,
+    signed_json,
     uri::parse_realm_name,
     verifier::{
         compute::{
+            execution::Deployment,
             proofs::{Possession, VerifiedChallenge},
             transport::{MAX_WIRE_BYTES, Request, Response, Scope},
         },
-        now_ms,
+        hash_bytes, now_ms,
     },
 };
 use anyhow::{Result, anyhow, ensure};
@@ -33,8 +35,7 @@ pub struct Client {
     key: Arc<SigningKey>,
     verifier: VerifyingKey,
     http: reqwest::Client,
-    #[cfg(test)]
-    port: u16,
+    base: String,
 }
 
 /// Recorded by the trusted launcher after the original lease has been revoked.
@@ -53,11 +54,72 @@ struct SlotReply {
 }
 
 impl Client {
-    pub fn new(
+    /// Select the verifier from the Profile committed by the checked deployment.
+    pub fn from_profile(approved: &Deployment, raw: &[u8], key: SigningKey) -> Result<Self> {
+        ensure!(
+            hash_bytes(raw) == approved.profile,
+            "Verifier Profile commitment mismatch"
+        );
+        let profile: AppProfile = serde_json::from_value(signed_json::parse(raw)?)?;
+        profile
+            .validate_fields(&approved.realm)
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            profile.app.name == approved.realm && profile.sequence == approved.profile_sequence,
+            "unrelated Verifier Profile"
+        );
+        let verifier = profile
+            .verifier
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing Realm Verifier"))?;
+        verifier.validate().map_err(anyhow::Error::msg)?;
+        let pin = verifier.key().map_err(anyhow::Error::msg)?;
+        ensure!(
+            pin.as_bytes() == &approved.verifier,
+            "unapproved Verifier key"
+        );
+        let url = reqwest::Url::parse(&verifier.url)?;
+        let realm = parse_realm_name(&approved.realm)?;
+        ensure!(
+            url.scheme() == "https"
+                && url.host_str() == Some(realm.domain())
+                && url.port_or_known_default() == Some(443),
+            "Verifier must use the Realm HTTPS origin"
+        );
+        Self::create(
+            approved.service,
+            approved.realm.clone(),
+            key,
+            pin,
+            verifier.endpoint("/compute"),
+            true,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(
         service: Uuid,
         realm: String,
         key: SigningKey,
         verifier: VerifyingKey,
+    ) -> Result<Self> {
+        Self::create(
+            service,
+            realm,
+            key,
+            verifier,
+            "http://127.0.0.1:0/verifier/v1/compute".into(),
+            false,
+        )
+    }
+
+    fn create(
+        service: Uuid,
+        realm: String,
+        key: SigningKey,
+        verifier: VerifyingKey,
+        base: String,
+        https_only: bool,
     ) -> Result<Self> {
         let audience = parse_realm_name(&realm)?.domain().to_owned();
         ensure!(
@@ -70,6 +132,7 @@ impl Client {
             "invalid Test verifier scope or key"
         );
         let http = reqwest::Client::builder()
+            .https_only(https_only)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -88,8 +151,7 @@ impl Client {
             key: Arc::new(key),
             verifier,
             http,
-            #[cfg(test)]
-            port: 18445,
+            base,
         })
     }
 
@@ -146,13 +208,9 @@ impl Client {
             let body = request
                 .encode(&self.key.sign(&request.sign_input()).to_bytes())
                 .map_err(anyhow::Error::msg)?;
-            #[cfg(not(test))]
-            let port = 18445;
-            #[cfg(test)]
-            let port = self.port;
             let mut response = self
                 .http
-                .post(format!("http://127.0.0.1:{port}/verifier/v1/compute/{op}"))
+                .post(format!("{}/{op}", self.base))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body)
                 .send()
@@ -340,7 +398,10 @@ mod tests {
     ) -> (Client, JoinHandle<()>) {
         let mut client = client("example@example.invalid").unwrap();
         let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        client.port = socket.local_addr().unwrap().port();
+        client.base = format!(
+            "http://{}/verifier/v1/compute",
+            socket.local_addr().unwrap()
+        );
         let key = client.public_key();
         let scope = client.scope.clone();
         let server = tokio::spawn(async move {
@@ -443,7 +504,10 @@ mod tests {
 
         let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let mut c = c;
-        c.port = socket.local_addr().unwrap().port();
+        c.base = format!(
+            "http://{}/verifier/v1/compute",
+            socket.local_addr().unwrap()
+        );
         let error = c
             .exchange("current", json!({}), Duration::from_millis(150))
             .await

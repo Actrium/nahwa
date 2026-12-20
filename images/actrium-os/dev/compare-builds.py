@@ -5,14 +5,14 @@ import argparse
 import json
 from pathlib import Path
 
-from build import IMAGE, QCOW
+from build import QCOW
 from stage import digest, require
 from verify import canonical, verify_files
 
 
 def identify(build, key):
     release = build / "release"
-    desc, _ = verify_files(release, key)
+    desc = verify_files(release, key)
     inputs = canonical(release / "inputs.json")
     inventory = {name: value for name, value in inputs.items() if name != "seed"}
     # Payloads and roots come from signed manifests. The standalone unsigned
@@ -46,11 +46,7 @@ def identify(build, key):
         "seed": inputs["seed"],
         "measured_uki": digest(release / "boot/BOOTX64.EFI"),
         "qcow2": digest(release / QCOW),
-        "raw": next(
-            line[:64]
-            for line in (release / "SHA256SUMS").read_text().splitlines()
-            if line.endswith("  " + IMAGE)
-        ),
+        "layout": (desc["capacity"], desc["gpt_sha256"], desc["partitions"]),
     }
 
 
@@ -64,12 +60,12 @@ def compare(first, second):
     for name, value in first["payloads"].items():
         require(second["payloads"][name] == value, f"payload differs: {name}")
     return {
-        "format": "nahwa.build-comparison/1",
+        "format": "nahwa.build-comparison/2",
         "unsigned_payloads_equal": True,
         "payloads": first["payloads"],
         **{
             name + "_equal": first[name] == second[name]
-            for name in ("seed", "measured_uki", "raw", "qcow2")
+            for name in ("seed", "measured_uki", "layout", "qcow2")
         },
         "production_qualified": False,
     }

@@ -319,7 +319,8 @@ def guest_assets():
     assets = {PROBE: (role_probe(), 0o755)}
     for script in ("actrium-check", "actrium-h20", "actrium-nodes", "gpu-health"):
         assets[f"usr/local/libexec/{script}"] = ((guest / script).read_text(), 0o755)
-    for name in ("actrium-check.service", "actrium-h20.service", "actrium-gpu-nodes.service", preview.PROVISION_UNIT):
+    for name in ("actrium-check.service", "actrium-h20.service", "actrium-gpu-nodes.service", preview.PROVISION_UNIT,
+                 "actrium-storage-authorize.service", "actrium-storage-authorize.timer"):
         assets[f"etc/systemd/system/{name}"] = ((guest / name).read_text(), 0o644)
     for name in preview.TEMPLATES:
         assets[f"usr/lib/actrium/{name}"] = ((guest / name).read_text(), 0o644)

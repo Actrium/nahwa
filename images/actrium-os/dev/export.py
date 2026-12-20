@@ -3,10 +3,12 @@
 
 import argparse
 import gzip
+import hashlib
 import os
 import re
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
@@ -104,7 +106,33 @@ def pack(source, output):
             sums.write(f"{digest(output / name)}  {name}\n")
 
 
-def export(release, output, key, pin, needles):
+def identity(path):
+    md = path.lstat()
+    require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1, "unexpected publication input")
+    return md.st_dev, md.st_ino, md.st_size, md.st_ctime_ns
+
+
+def check_original(raw, source):
+    """Compare the original to the independently verified compact disk."""
+    before = identity(raw)
+    require(before[2] == canonical(source / "release.json")["capacity"], "wrong original RAW size")
+    subprocess.run(["qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2",
+                    raw, source / preview.QCOW], check=True)
+    require(identity(raw) == before, "original RAW changed during comparison")
+
+
+def check_packed(assets, expected):
+    """Bind both the QCOW2 and every archive member to the verified snapshot."""
+    require(digest(assets / preview.QCOW) == expected[preview.QCOW], "changed delivery QCOW2")
+    with tarfile.open(assets / ARCHIVE, "r:gz") as archive:
+        for name, entry in zip(sorted(METADATA), archive, strict=True):
+            require(entry.isfile() and entry.name == name, "invalid verification archive member")
+            with archive.extractfile(entry) as data:
+                require(hashlib.file_digest(data, "sha256").hexdigest() == expected[name],
+                        "changed verification archive member")
+
+
+def export(release, output, key, pin, needles, *, readback_dir=None, qualify=None):
     require(not os.path.lexists(output), "expected fresh publication directory")
     require(not release.is_symlink() and release.is_dir(), "invalid source")
     require(not output.resolve().is_relative_to(release.resolve()),
@@ -127,15 +155,30 @@ def export(release, output, key, pin, needles):
             target = source / name
             target.parent.mkdir(exist_ok=True, parents=True)
             snapshot(release / name, target)
+        verified = readback_dir if readback_dir is not None else work / "verified"
+        stamps = {name: identity(source / name) for name in files}
+        expected = {name: digest(source / name) for name in files}
         verify(
-            source, key, work / "verified", qcow_only=True,
+            source, key, verified, qcow_only=True,
             expected_release=pin, prerelease=True, needles=needles,
         )
+        result = None
+        raw = release / preview.IMAGE
+        if qualify is not None or os.path.lexists(raw):
+            original = identity(raw)
+            check_original(raw, source)
+            if qualify is not None:
+                result = qualify(source, verified, raw)
+            require(identity(raw) == original, "original RAW changed during qualification")
+        require(all(identity(source / name) == stamp for name, stamp in stamps.items()),
+                "verified snapshot changed")
         assets = work / "assets"
         assets.mkdir(mode=0o700)
         pack(source, assets)
+        check_packed(assets, expected)
         require(not os.path.lexists(output), "publication directory appeared")
         assets.rename(output)
+        return result
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 """Exercise offline provisioning with ephemeral keys and fabricated inputs."""
 
 import base64
+import hashlib
 import json
 import os
 import secrets
@@ -387,6 +388,236 @@ class MediaTests(unittest.TestCase):
         permit["expires_ms"] -= 1
         with self.assertRaises(ValueError):
             media.seed_policy(seed, permit, self.now)
+
+
+class GrantV2Tests(unittest.TestCase):
+    """Exercise signed grants and their delivery using independent keys and inputs."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        cls.operator = root / "operator.pem"
+        cls.other = root / "other.pem"
+        key(cls.operator)
+        key(cls.other)
+        cls.private = cls.operator.read_bytes()
+        cls.public = media.public(cls.private, private=True)
+        cls.other_public = media.public(cls.other.read_bytes(), private=True)
+        cert = subprocess.check_output([
+            "openssl", "req", "-x509", "-new", "-key", cls.operator,
+            "-subj", "/CN=synthetic-pool", "-days", "1",
+        ]).decode()
+        cls.now = 1_700_000_000_000
+        cls.profile = media.canonical(dict(
+            format="actrium.pool-profile/1", provider="pool.invalid", port=18443,
+            ca_pem=cert, agent_ca_pem=cert, cpu_millis=500, memory_bytes=1 << 27,
+            network=dict(mac="auto", dns="10.0.0.2", ntp="10.0.0.3"),
+        ))
+        cls.pool = str(uuid.uuid4())
+        cls.service = str(uuid.uuid4())
+        cls.scope = str(uuid.uuid4())
+        cls.archive = "ab" * 32
+        cls.storage = dict(
+            format="actrium.storage-grant/2", generation=1, issued_ms=cls.now,
+            pool=cls.pool, service=cls.service, service_scope=cls.scope,
+            agent_sha256="12" * 32, rootfs="34" * 32,
+            profile_sha256=hashlib.sha256(cls.profile).hexdigest(), storage_bytes=1 << 24,
+            volume=dict(filesystem_uuid=str(uuid.uuid4()), partition_uuid=str(uuid.uuid4()),
+                        minimum_bytes=1 << 28, free_bytes=1 << 24),
+        )
+        cls.deployment = dict(
+            pool=cls.pool, service=cls.service, generation=1,
+            archive=list(bytes.fromhex(cls.archive)),
+        )
+
+    def issue(self, obj):
+        return media.issue_authorization(media.canonical(obj), self.private, self.now)
+
+    def sign_envelope(self, obj):
+        body = media.canonical(obj).removesuffix(b"\n")
+        return media.canonical(dict(
+            format=obj["format"], payload=base64.b64encode(body).decode("ascii"),
+            signature=media.proof(body, self.private).hex(),
+        )).removesuffix(b"\n")
+
+    def bundle(self, *, storage_changes=None, workload_changes=None, deployment_changes=None):
+        storage = self.issue(dict(self.storage, **(storage_changes or {})))
+        deployment = media.canonical(dict(self.deployment, **(deployment_changes or {})))
+        workload = dict(
+            format="actrium.workload-grant/2", generation=2, issued_ms=self.now,
+            service=self.service, storage_bytes=1 << 24, archive_sha256=self.archive,
+            storage_grant_sha256=hashlib.sha256(storage).hexdigest(),
+            deployment_sha256=hashlib.sha256(deployment).hexdigest(),
+        )
+        workload.update(workload_changes or {})
+        return storage, self.issue(workload), deployment
+
+    def deliver(self, storage, workload, deployment, *, pool=None, sequence=3, now=None):
+        return media.authorization_delivery(
+            sequence, self.pool if pool is None else pool, storage, workload, deployment,
+            self.public, self.now if now is None else now,
+        )
+
+    def test_v2_signature_verification_has_no_fixed_expiry(self):
+        # This verifies signatures and shape only. Live status is checked separately.
+        storage, workload, deployment = self.bundle()
+        future = self.now + 100 * 366 * 24 * 60 * 60 * 1000
+        for expected, raw, version in (
+            (self.storage, storage, "actrium.storage-grant/2"),
+            (None, workload, "actrium.workload-grant/2"),
+        ):
+            with self.subTest(version=version):
+                grant = media.verify_authorization(raw, self.public, future)
+                self.assertEqual(grant["format"], version)
+                self.assertNotIn("expires_ms", grant)
+                if expected is not None:
+                    self.assertEqual(grant, expected)
+                with self.assertRaises(ValueError):
+                    media.verify_authorization(raw, self.public, self.now - 1)
+        result = json.loads(self.deliver(storage, workload, deployment, now=future))
+        self.assertEqual(result["sequence"], 3)
+        for field, value in (("storage", storage), ("workload", workload),
+                             ("deployment", deployment)):
+            self.assertEqual(base64.b64decode(result[field], validate=True), value)
+        only_storage = json.loads(self.deliver(storage, None, None, now=future))
+        self.assertIsNone(only_storage["workload"])
+        self.assertIsNone(only_storage["deployment"])
+
+    def test_legacy_or_expiring_grant_shapes_and_invalid_generations_are_rejected(self):
+        storage, workload, _ = self.bundle()
+        grants = (self.storage, media.verify_authorization(workload, self.public, self.now))
+        for grant in grants:
+            for changes in (
+                {"format": grant["format"].replace("/2", "/1")},
+                {"expires_ms": self.now + 60_000}, {"generation": 0},
+                {"generation": -1}, {"generation": 1 << 53}, {"generation": True},
+                {"generation": 1.5}, {"issued_ms": 0}, {"issued_ms": self.now + 1},
+            ):
+                with self.subTest(version=grant["format"], changes=changes):
+                    with self.assertRaises(ValueError):
+                        self.issue(dict(grant, **changes))
+            self.assertEqual(media.verify_authorization(
+                self.issue(dict(grant, generation=(1 << 53) - 1)), self.public, self.now
+            )["generation"], (1 << 53) - 1)
+        self.assertEqual(media.verify_authorization(storage, self.public, self.now), self.storage)
+
+    def test_verifier_rejects_signed_legacy_or_expiring_grants(self):
+        _, workload, _ = self.bundle()
+        grants = (self.storage, media.verify_authorization(workload, self.public, self.now))
+        for grant in grants:
+            for changes in (
+                {"format": grant["format"].replace("/2", "/1")},
+                {"expires_ms": self.now + 60_000},
+                {"generation": 0},
+                {"generation": 1 << 53},
+                {"issued_ms": self.now + 1},
+            ):
+                with self.subTest(version=grant["format"], changes=changes):
+                    signed = self.sign_envelope(dict(grant, **changes))
+                    with self.assertRaises(ValueError):
+                        media.verify_authorization(signed, self.public, self.now)
+
+    def test_envelope_and_signed_payload_cannot_be_substituted(self):
+        storage, _, _ = self.bundle()
+        envelope = json.loads(storage)
+        decoded = json.loads(base64.b64decode(envelope["payload"]))
+        decoded["rootfs"] = "56" * 32
+        changed_payload = dict(envelope, payload=base64.b64encode(
+            media.canonical(decoded).removesuffix(b"\n")).decode())
+        changed_signature = dict(envelope, signature=("0" if envelope["signature"][0] != "0" else "1")
+                                 + envelope["signature"][1:])
+        changed_version = dict(envelope, format="actrium.storage-grant/1")
+        for invalid in (changed_payload, changed_signature, changed_version,
+                        dict(envelope, extra="unexpected")):
+            with self.subTest(invalid=set(invalid)), self.assertRaises(ValueError):
+                media.verify_authorization(media.canonical(invalid).removesuffix(b"\n"),
+                                           self.public, self.now)
+        with self.assertRaises(ValueError):
+            media.verify_authorization(storage, self.other_public, self.now)
+        with self.assertRaises(ValueError):
+            media.verify_authorization(storage + b"\n", self.public, self.now)
+
+    def test_delivery_rejects_cross_pool_service_archive_and_storage_bindings(self):
+        different_service = str(uuid.uuid4())
+        different_pool = str(uuid.uuid4())
+        different_hash = "cd" * 32
+        cases = (
+            ("storage service", {"storage_changes": {"service": different_service}}),
+            ("workload service", {"workload_changes": {"service": different_service}}),
+            ("storage digest", {"workload_changes": {"storage_grant_sha256": different_hash}}),
+            ("deployment digest", {"workload_changes": {"deployment_sha256": different_hash}}),
+            ("archive", {"workload_changes": {"archive_sha256": different_hash}}),
+            ("storage limit", {"workload_changes": {"storage_bytes": self.storage["storage_bytes"] + 1}}),
+            ("deployment pool", {"deployment_changes": {"pool": different_pool}}),
+            ("deployment service", {"deployment_changes": {"service": different_service}}),
+            ("deployment archive", {"deployment_changes": {"archive": list(bytes.fromhex(different_hash))}}),
+        )
+        for name, args in cases:
+            with self.subTest(binding=name), self.assertRaises(ValueError):
+                self.deliver(*self.bundle(**args))
+        storage, workload, deployment = self.bundle()
+        for args in ((storage, workload, None), (storage, None, deployment)):
+            with self.subTest(pair=args[1] is None), self.assertRaises(ValueError):
+                self.deliver(*args)
+        with self.assertRaises(ValueError):
+            self.deliver(storage, workload, deployment, pool=different_pool)
+        with self.assertRaises(ValueError):
+            self.deliver(storage, workload, deployment + b" ")
+
+    def test_delivery_requires_current_generation_and_no_expiry_on_deployment(self):
+        for changes in ({"generation": 0}, {"generation": 1 << 53}, {"generation": True},
+                        {"generation": -1}, {"expires_ms": self.now + 60_000}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.deliver(*self.bundle(deployment_changes=changes))
+        self.deliver(*self.bundle(deployment_changes={"generation": (1 << 53) - 1}))
+
+    def test_delivery_sequence_fits_the_receiver_cursor(self):
+        storage, workload, deployment = self.bundle()
+        self.deliver(storage, workload, deployment, sequence=(1 << 63) - 1)
+        for sequence in (0, -1, True, 1 << 63):
+            with self.subTest(sequence=sequence), self.assertRaises(ValueError):
+                self.deliver(storage, workload, deployment, sequence=sequence)
+
+    def test_pool_registration_retains_its_short_signed_window(self):
+        rootfs = self.storage["rootfs"]
+        invitation = "56" * 32
+        expiry = self.now + 600_000
+        changed_profile = json.loads(self.profile)
+        changed_profile["provider"] = "other.invalid"
+        changed_profile = media.canonical(changed_profile)
+        for inline in (False, True):
+            raw = media.issue_registration(self.profile, self.private, rootfs, invitation,
+                                           1, expiry, self.now, inline=inline)
+            for when in (self.now, expiry - 1):
+                media.verify_registration(raw, self.profile, self.public, rootfs, when)
+            for when in (self.now - 1, expiry, expiry + 1):
+                with self.subTest(inline=inline, when=when), self.assertRaises(ValueError):
+                    media.verify_registration(raw, self.profile, self.public, rootfs, when)
+            for wrong_key, wrong_root in ((self.other_public, rootfs), (self.public, "78" * 32)):
+                with self.assertRaises(ValueError):
+                    media.verify_registration(raw, self.profile, wrong_key, wrong_root, self.now)
+            with self.assertRaises(ValueError):
+                media.verify_registration(raw, changed_profile, self.public, rootfs, self.now)
+            envelope = json.loads(raw)
+            envelope["signature"] = (
+                ("0" if envelope["signature"][0] != "0" else "1")
+                + envelope["signature"][1:]
+            )
+            with self.assertRaises(ValueError):
+                media.verify_registration(media.canonical(envelope).removesuffix(b"\n"),
+                                          self.profile, self.public, rootfs, self.now)
+        for generation, expires in ((0, expiry), (1, self.now), (1, expiry + 1)):
+            with self.subTest(generation=generation, expires=expires), self.assertRaises(ValueError):
+                media.issue_registration(self.profile, self.private, rootfs, invitation,
+                                         generation, expires, self.now)
+        excessive = dict(format=media.POOL_REGISTRATION, rootfs=rootfs,
+                         invitation=invitation, generation=1, issued_ms=self.now,
+                         expires_ms=expiry + 1, profile=hashlib.sha256(self.profile).hexdigest())
+        with self.assertRaises(ValueError):
+            media.verify_registration(self.sign_envelope(excessive), self.profile,
+                                      self.public, rootfs, self.now)
 
 
 if __name__ == "__main__":

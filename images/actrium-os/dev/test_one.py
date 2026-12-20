@@ -89,8 +89,12 @@ release_sha256 = "{'a' * 64}"
         def run(*args, **kwargs):
             calls.append(str(args))
 
-        with patch.dict(command.__globals__, {"run": run, "boot": fail,
-                                             "readback": lambda *a, **kw: calls.append("readback")}):
+        def snapshot(source, output, key, pin, needles, *, readback_dir, qualify):
+            calls.append("readback")
+            qualify(source, readback_dir, source / "original.raw")
+            calls.append("published")
+
+        with patch.dict(command.__globals__, {"run": run, "boot": fail, "export": snapshot}):
             with self.assertRaisesRegex(RuntimeError, "boot rejected"):
                 command(config, self.root, "1" * 64)
         self.assertEqual(calls[0], "readback")

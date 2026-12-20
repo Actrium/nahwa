@@ -165,7 +165,7 @@ fn requires_fresh_operator_authorization_after_retirement() {
         launcher: vk(2),
         verifier: vk(3),
         peer: vk(4),
-        expires_ms: 5000,
+        generation: 1,
     };
     let lease = Lease {
         owner: Owner {
@@ -192,6 +192,14 @@ fn requires_fresh_operator_authorization_after_retirement() {
     assert!(validate_permit(&permit, &old, [12; 32], 6, 1001).is_err());
     assert!(validate_permit(&permit, &old, [12; 32], 5, 3000).is_err());
     assert!(validate_permit(&permit, &old, [13; 32], 5, 1001).is_err());
+    let mut later = value.clone();
+    later["issued_ms"] = json!(6000);
+    later["expires_ms"] = json!(6500);
+    let raw = (jcs(&later) + "\n").into_bytes();
+    let later =
+        signed::<Activation>(&key.verifying_key(), &raw, &key.sign(&raw).to_bytes()).unwrap();
+    validate_permit(&later, &old, [12; 32], 5, 6001).unwrap();
+    assert!(validate_permit(&later, &old, [12; 32], 5, 6500).is_err());
     for flag in ["revoked", "released", "drained"] {
         let mut v = value.clone();
         v[flag] = json!(false);

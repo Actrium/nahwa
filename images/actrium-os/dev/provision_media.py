@@ -8,6 +8,7 @@ trusted release public key. The invitation and all keys stay out of argv and log
 
 import argparse
 import base64
+import hashlib
 import ipaddress
 import json
 import os
@@ -231,6 +232,151 @@ def volume_policy(volume):
     require(volume["filesystem_uuid"] != device_uuid)
 
 
+def network_policy(net):
+    fields(net, "mac dns ntp")
+    mac = net["mac"]
+    if mac != "auto":
+        require(isinstance(mac, str) and re.fullmatch("[0-9a-f]{2}(?::[0-9a-f]{2}){5}", mac)
+                and not int(mac[:2], 16) & 1 and int(mac.replace(":", ""), 16) != 0)
+    for name in ("dns", "ntp"):
+        require(isinstance(net[name], str))
+        ip = ipaddress.IPv4Address(net[name])
+        require(str(ip) == net[name] and 1 <= ip.packed[0] < 224
+                and not ip.is_loopback and not ip.is_link_local)
+
+
+POOL_REGISTRATION = "actrium.pool-registration/1"
+STORAGE_GRANT = "actrium.storage-grant/2"
+WORKLOAD_GRANT = "actrium.workload-grant/2"
+
+
+def pool_profile(raw):
+    obj = parse(raw, 16384)
+    fields(obj, "format provider port ca_pem agent_ca_pem network cpu_millis memory_bytes")
+    require(raw == canonical(obj) and obj["format"] == "actrium.pool-profile/1")
+    dns(obj["provider"])
+    require(type(obj["port"]) is int and obj["port"] in (8443, 18443))
+    for field in ("cpu_millis", "memory_bytes"):
+        number(obj[field], (1 << 63) - 1)
+    network_policy(obj["network"])
+    for field in ("ca_pem", "agent_ca_pem"):
+        pem = obj[field]
+        require(isinstance(pem, str) and len(pem) <= 16384 and re.fullmatch(
+            r"-----BEGIN CERTIFICATE-----\r?\n(?:[a-zA-Z0-9+/=]{1,128}\r?\n)+"
+            r"-----END CERTIFICATE-----(?:\r?\n)?", pem))
+        der = openssl("x509", "-outform", "DER", data=pem.encode("ascii"))
+        require(base64.b64encode(der).decode("ascii") == "".join(pem.splitlines()[1:-1]))
+
+
+def verify_registration(raw, profile, operator, rootfs, now):
+    pool_profile(profile)
+    envelope = parse(raw + b"\n", USER_DATA_LIMIT + 1)
+    fields(envelope, "format payload signature", "profile")
+    if "profile" in envelope:
+        require(envelope["profile"] == base64.b64encode(profile).decode("ascii"))
+    require(raw == canonical(envelope).removesuffix(b"\n") and envelope["format"] == POOL_REGISTRATION)
+    body = base64.b64decode(envelope["payload"], validate=True)
+    require(base64.b64encode(body).decode("ascii") == envelope["payload"]
+            and isinstance(envelope["signature"], str)
+            and re.fullmatch("[a-f0-9]{128}", envelope["signature"]))
+    proof(body, operator, bytes.fromhex(envelope["signature"]))
+    req = parse(body + b"\n", 4097)
+    fields(req, "format expires_ms generation invitation issued_ms profile rootfs")
+    for field in ("expires_ms", "generation", "issued_ms"):
+        number(req[field])
+    pin(rootfs)
+    pin(req["invitation"])
+    require(body == canonical(req).removesuffix(b"\n")
+            and req["format"] == POOL_REGISTRATION and req["rootfs"] == rootfs
+            and req["profile"] == hashlib.sha256(profile).hexdigest()
+            and req["issued_ms"] <= now < req["expires_ms"]
+            and req["expires_ms"] - req["issued_ms"] <= 600000)
+
+
+def issue_registration(profile, key, rootfs, invitation, generation, expires, now, *, inline=False):
+    body = canonical(dict(format=POOL_REGISTRATION, rootfs=rootfs, invitation=invitation,
+                          generation=generation, issued_ms=now, expires_ms=expires,
+                          profile=hashlib.sha256(profile).hexdigest())).removesuffix(b"\n")
+    envelope = dict(format=POOL_REGISTRATION, payload=base64.b64encode(body).decode("ascii"),
+                    signature=proof(body, key).hex())
+    if inline:
+        envelope["profile"] = base64.b64encode(profile).decode("ascii")
+    raw = canonical(envelope).removesuffix(b"\n")
+    verify_registration(raw, profile, public(key, private=True), rootfs, now)
+    return raw
+
+
+def authorization_policy(obj, now):
+    if obj.get("format") == STORAGE_GRANT:
+        fields(obj, "agent_sha256 format generation issued_ms pool profile_sha256 rootfs service service_scope storage_bytes volume")
+        for name in ("service_scope", "service"):
+            if name in obj:
+                identity(obj[name])
+        identity(obj["pool"])
+        pin(obj["agent_sha256"])
+        pin(obj["rootfs"])
+        pin(obj["profile_sha256"])
+        volume_policy(obj["volume"])
+        number(obj["storage_bytes"], obj["volume"]["minimum_bytes"])
+    else:
+        fields(obj, "archive_sha256 deployment_sha256 format generation issued_ms service storage_bytes storage_grant_sha256")
+        require(obj["format"] == WORKLOAD_GRANT)
+        for name in ("archive_sha256", "deployment_sha256", "storage_grant_sha256"):
+            pin(obj[name])
+        identity(obj["service"])
+        number(obj["storage_bytes"])
+    for name in ("issued_ms", "generation"):
+        number(obj[name])
+    require(obj["issued_ms"] <= now and obj["generation"] < 1 << 53)
+
+
+def verify_authorization(raw, operator, now):
+    envelope = parse(raw + b"\n", 16385)
+    fields(envelope, "format payload signature")
+    require(envelope["format"] in (STORAGE_GRANT, WORKLOAD_GRANT)
+            and re.fullmatch("[a-f0-9]{128}", envelope["signature"]))
+    body = base64.b64decode(envelope["payload"], validate=True)
+    require(base64.b64encode(body).decode("ascii") == envelope["payload"])
+    proof(body, operator, bytes.fromhex(envelope["signature"]))
+    obj = parse(body + b"\n", 8192)
+    require(obj["format"] == envelope["format"])
+    authorization_policy(obj, now)
+    return obj
+
+
+def issue_authorization(request, key, now):
+    obj = parse(request, 8192)
+    authorization_policy(obj, now)
+    body = request.removesuffix(b"\n")
+    raw = canonical(dict(format=obj["format"], payload=base64.b64encode(body).decode("ascii"),
+                         signature=proof(body, key).hex())).removesuffix(b"\n")
+    verify_authorization(raw, public(key, private=True), now)
+    return raw
+
+
+def authorization_delivery(sequence, pool, storage, workload, deployment, operator, now):
+    number(sequence, (1 << 63) - 1)
+    identity(pool)
+    storage_grant = verify_authorization(storage, operator, now)
+    require(storage_grant["format"] == STORAGE_GRANT and storage_grant["pool"] == pool)
+    require((workload is None) == (deployment is None))
+    if workload is not None:
+        workload_grant = verify_authorization(workload, operator, now)
+        require(workload_grant["format"] == WORKLOAD_GRANT
+                and workload_grant["storage_grant_sha256"] == hashlib.sha256(storage).hexdigest()
+                and workload_grant["deployment_sha256"] == hashlib.sha256(deployment).hexdigest()
+                and storage_grant.get("service", workload_grant["service"]) == workload_grant["service"]
+                and workload_grant["storage_bytes"] <= storage_grant["storage_bytes"])
+        target = json.loads(deployment)
+        require(target["pool"] == pool and target["service"] == workload_grant["service"]
+                and type(target["generation"]) is int and 0 < target["generation"] < 1 << 53
+                and "expires_ms" not in target
+                and bytes(target["archive"]).hex() == workload_grant["archive_sha256"])
+    encode = lambda data: None if data is None else base64.b64encode(data).decode("ascii")
+    return canonical(dict(sequence=sequence, storage=encode(storage),
+                          workload=encode(workload), deployment=encode(deployment)))
+
+
 def seed_policy(obj, permit, now):
     fields(obj, "format rootfs issued_ms expires_ms generation mode enrollment network", "volume")
     for name in ("generation", "issued_ms", "expires_ms"):
@@ -247,17 +393,7 @@ def seed_policy(obj, permit, now):
     if obj["mode"] == "prepare":
         require(net is None)
     else:
-        fields(net, "mac dns ntp")
-        mac = net["mac"]
-        # Only the boot program can resolve "auto" to a unique trusted NIC.
-        if mac != "auto":
-            require(isinstance(mac, str) and re.fullmatch("[0-9a-f]{2}(?::[0-9a-f]{2}){5}", mac)
-                    and not int(mac[:2], 16) & 1 and int(mac.replace(":", ""), 16) != 0)
-        for name in ("dns", "ntp"):
-            require(isinstance(net[name], str))
-            ip = ipaddress.IPv4Address(net[name])
-            require(str(ip) == net[name] and 1 <= ip.packed[0] < 224
-                    and not ip.is_loopback and not ip.is_link_local)
+        network_policy(net)
     enrollment(obj["enrollment"], permit)
 
 
@@ -382,6 +518,33 @@ class Parser(argparse.ArgumentParser):
 def main():
     parser = Parser(description=__doc__, allow_abbrev=False)
     subs = parser.add_subparsers(dest="command", required=True)
+    issue_pool = subs.add_parser("issue-registration", allow_abbrev=False)
+    verify_pool = subs.add_parser("verify-registration", allow_abbrev=False)
+    for sub, options in (
+        (issue_pool, ("profile", "operator-key", "invitation-file", "output")),
+        (verify_pool, ("profile", "operator-public", "media")),
+    ):
+        for option in options:
+            sub.add_argument("--" + option, type=Path, required=True)
+        sub.add_argument("--rootfs", required=True)
+    issue_pool.add_argument("--inline", action="store_true")
+    issue_pool.add_argument("--generation", required=True, type=int)
+    issue_pool.add_argument("--expires-ms", required=True, type=int)
+    issue_grant = subs.add_parser("issue-grant", allow_abbrev=False)
+    verify_grant = subs.add_parser("verify-grant", allow_abbrev=False)
+    for sub, options in (
+        (issue_grant, ("request", "operator-key", "output")),
+        (verify_grant, ("grant", "operator-public")),
+    ):
+        for option in options:
+            sub.add_argument("--" + option, type=Path, required=True)
+    bundle_grants = subs.add_parser("bundle-grants", allow_abbrev=False)
+    for option in ("storage", "operator-public", "output"):
+        bundle_grants.add_argument("--" + option, type=Path, required=True)
+    for option in ("workload", "deployment"):
+        bundle_grants.add_argument("--" + option, type=Path)
+    bundle_grants.add_argument("--pool", required=True)
+    bundle_grants.add_argument("--sequence", required=True, type=int)
     issue_args = ("delegation", "seed", "release-public", "operator-key", "output")
     for cmd, args in {
         "delegate": ("request", "release-key", "output"),
@@ -399,7 +562,31 @@ def main():
             sub.add_argument("--service")
     args = parser.parse_args()
     now = time.time_ns() // 1_000_000
-    if args.command == "delegate":
+    if args.command == "issue-registration":
+        raw = issue_registration(read(args.profile, 16384), read(args.operator_key, 16384),
+                                 args.rootfs, read(args.invitation_file, 65).decode("ascii").rstrip("\n"),
+                                 args.generation, args.expires_ms, now, inline=args.inline)
+        publish(args.output, raw)
+        print("Pool registration issued.")
+    elif args.command == "verify-registration":
+        verify_registration(read(args.media, 6144), read(args.profile, 16384),
+                            public(read(args.operator_public, 16384)), args.rootfs, now)
+        print("Pool registration verified.")
+    elif args.command == "issue-grant":
+        publish(args.output, issue_authorization(read(args.request, 8192), read(args.operator_key, 16384), now))
+        print("Authorization issued.")
+    elif args.command == "verify-grant":
+        verify_authorization(read(args.grant, 16384), public(read(args.operator_public, 16384)), now)
+        print("Authorization signature and scope verified.")
+    elif args.command == "bundle-grants":
+        storage = read(args.storage, 16384)
+        workload = read(args.workload, 16384) if args.workload else None
+        deployment = read(args.deployment, 65536) if args.deployment else None
+        operator = public(read(args.operator_public, 16384))
+        publish(args.output, authorization_delivery(args.sequence, args.pool, storage, workload,
+                                                   deployment, operator, now))
+        print("Pool authorization delivery prepared.")
+    elif args.command == "delegate":
         publish(args.output, delegate(read(args.request, 4096), args.release_key, now))
         print("Delegation signed.")
     else:

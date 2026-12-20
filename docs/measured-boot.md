@@ -61,27 +61,44 @@ separate from the operator deployment directory. It contains the approved
 `attestation.json` and `attestation.sig`, exact `provision-trust.json`, and
 the approved full `inventory.json`. Obtain the manifest bytes from the
 independently verified image readback. Approve the full inventory separately,
-including the deployment-specific CDI digest. Keep the minimum generation in external
-trusted state and advance it across restarts and storage recovery. Rebuilding
-or rolling back a guest cannot reset that floor.
-When revoking an approval, advance the durable floor past the revoked
-generation before restoring verifier service from a backup.
+including the deployment-specific CDI digest.
+
+The administrator must also provision the independent, root-owned file
+`/var/lib/nahwa-verifier/authority/<service-uuid>/baseline.json`. Its JSON
+object contains the current `generation`, the lowercase SHA-256 `sha256` of
+the exact `approval.json` bytes including the trailing LF, and an independent
+`state`. The verifier reads this file on every approval check. A missing,
+unprotected, mismatched or revoked record denies approval. It never creates
+or advances the record from deployment input.
+
+The authority administrator must atomically maintain a strictly increasing
+generation, approved digest and state in rollback-protected storage independent
+of the Guest and deployment directory. Reject same-generation digest changes.
+Revoke an active record by changing its state to `revoked` while retaining its
+generation and digest. An active replacement or reactivation requires a higher
+generation. The original approval file need not be changed to revoke it. If authority
+storage itself can be restored to an older snapshot, enforce the latest floor
+from an independent trusted source before resuming service. A regular file on a
+rollbackable disk cannot provide that guarantee alone. Keep the command-line
+minimum generation at or above that trusted floor. Any temporary mismatch during
+an update denies approval.
 
 In the corresponding Loran `[services.verifier.runtime_assurance]`
 configuration, set `baseline_status_port = 29445`. Keep the compute status
 endpoint on loopback and outside the public reverse proxy. Discovery obtains
-a fresh signed status for the current runtime grant on each query. An
-expired, replaced or revoked approval suppresses the next result. A client
+a fresh signed status for the current runtime grant on each query. A
+replaced, unavailable or revoked approval suppresses the next result. A client
 that already received a signed result may display it until its next query or
-the result's short expiry.
+the result's short expiry. Each successful authority check supplies a separate
+15-second status deadline. It does not impose an expiry on the static approval.
 
 Use canonical JSON with a trailing LF for `approval.json`. The administrator
 approves these values from independent inputs.
 
 | Fields | Approved values |
 | --- | --- |
-| `format`, `state` | `nahwa.os-baseline-approval/1` and `active` or `revoked` |
-| `generation`, `issued_ms`, `expires_ms` | An increasing approval generation and the applicable Unix millisecond window |
+| `format`, `state` | `nahwa.os-baseline-approval/2` and `active` or `revoked` |
+| `generation`, `issued_ms` | An increasing approval generation and the issuance time in Unix milliseconds |
 | `os_version`, `os_release_sha256`, `attestation_sha256` | The approved release version, release manifest digest, and exact signed attestation byte digest |
 | `reference_sha256`, `inventory_sha256` | SHA-256 commitments of the canonical boot reference and full runtime inventory |
 | `release_key_sha256` | SHA-256 of the 32 raw Ed25519 public-key bytes. `release.pub` stores those bytes as lowercase hex followed by LF. |
@@ -97,3 +114,16 @@ events. A local hash mutation or QEMU boot cannot establish native firmware
 coverage. NVIDIA modules in this preview rely on the verified root and a
 kernel accepting unsigned modules. Qualify driver loading and device access
 on the canary before enabling any deployment.
+
+### Independent version witness
+
+Provision the Service UUID directory in both
+`/var/lib/nahwa-verifier/authority` and `/var/lib/nahwa-verifier/floors`.
+The administrator must place these directories on distinct persistent devices
+in independent recovery domains. Bind both read-only into the ASP and Verifier
+with root ownership, search permission on parent directories and readable
+records. The publication tool locks the witness and advances it first.
+A mismatch, missing record, shared device or interrupted update denies access.
+After an interrupted rotation, rerun the same approved update. Never initialize
+from a Guest or an ASP database. A simultaneous rollback of both devices is
+outside the trust model and requires independent recovery evidence.

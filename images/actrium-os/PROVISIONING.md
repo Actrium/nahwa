@@ -356,17 +356,33 @@ and the deployment controls before enabling any workload.
 
 Reserve a unique nonzero Service UUID before signing first-boot media.
 Use it for `enrollment.service`, the local release’s `service_id`, ASP placement
-and the deployment’s `service`. Reject mismatched assignments. The externally
-provisioned, root-owned `control/service-client/identity.json` must contain the
-matching managed Service credential. Protect it from Agent and Guest writes.
-The launcher passes this secret to Hyper via systemd credentials.
+and the deployment’s `service`. Reject mismatched assignments. When ASP Agent
+supplies a managed Service credential, the broker validates its Realm, provider
+and issuer and stages a private copy for that exact operation. The launcher
+passes the copy to Hyper via systemd credentials. A deployment without an
+Agent-issued credential can use the externally provisioned, root-owned
+`control/service-client/identity.json`. The broker removes its operation copy
+after the workload stops.
+
+The broker serializes changes for the pinned Service. A repeated start of the
+same running operation returns its existing readiness. A readiness retry after
+the Agent reconnects uses the broker's current operation, even when the Agent
+has staged another deployment. A failed launch still requires a new operation.
+Before attempting a GPU acquisition, the launcher records its invocation.
+If the attempt was recorded, stopping and starting a replacement both require
+release confirmation for that invocation, even if the old unit exited before
+reporting readiness. Failed confirmation leaves the workload blocked until the
+release is confirmed or reconciled through the authorized recovery procedure.
+
+Follow the [independent authorization procedure](../../docs/authorization-admin.md)
+for startup, recovery, rotation and revocation.
 
 The [Service approval path](../../docs/serving-sessions.md) requires a matching
 SDK and verified image measurements. Sign each Service approval under
-`actrium/asp-local-release/4`. Bind the exact contract bytes, Service identity,
+`actrium/asp-local-release/5`. Bind the exact contract bytes, Service identity,
 package reference and approved pool. Sign the complete Profile commitment,
 sequence, reference and measured host assignment under
-`actrium/compute-deployment/2`. The Realm can select multiple Services.
+`actrium/compute-deployment/3`. The Realm can select multiple Services.
 The worker never runs the Front. Only the signed direct Front dependency
 can authorize a browser serving session. Machine registration is insufficient.
 

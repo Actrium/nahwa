@@ -8,9 +8,13 @@ mod bootstrap_net;
 #[cfg(any(test, target_os = "linux"))]
 mod enrollment;
 #[cfg(any(test, target_os = "linux"))]
+mod grants;
+#[cfg(any(test, target_os = "linux"))]
 mod metadata;
 #[cfg(any(test, target_os = "linux"))]
 mod network;
+#[cfg(any(test, target_os = "linux"))]
+mod registration;
 #[cfg(any(test, target_os = "linux"))]
 mod release_trust;
 #[cfg(any(test, target_os = "linux"))]
@@ -24,12 +28,77 @@ fn main() -> std::process::ExitCode {
     let Some(cmd) = args.next() else {
         return std::process::ExitCode::FAILURE;
     };
+    if (cmd == "verify-broker" || cmd == "verify-current") && rustix::process::geteuid().is_root() {
+        let service = args
+            .next()
+            .and_then(|v| v.into_string().ok())
+            .and_then(|v| uuid::Uuid::parse_str(&v).ok());
+        let expected = if cmd == "verify-current" {
+            let Some(pin) = args.next().and_then(|v| v.into_string().ok()) else {
+                return std::process::ExitCode::FAILURE;
+            };
+            Some(pin)
+        } else {
+            None
+        };
+        if let Some(service) = service
+            && args.next().is_none()
+            && grants::verify_broker(service, expected.as_deref()).is_ok()
+        {
+            return std::process::ExitCode::SUCCESS;
+        }
+        eprintln!("ACTRIUM_WORKLOAD_GRANT_REJECTED");
+        return std::process::ExitCode::FAILURE;
+    }
     if args.next().is_some() {
         return std::process::ExitCode::FAILURE;
     }
     if cmd == "--version" || cmd == "version" {
         println!("nahwa-provision {}", env!("CARGO_PKG_VERSION"));
         return std::process::ExitCode::SUCCESS;
+    }
+    if cmd == "pool-identity" && rustix::process::geteuid().is_root() {
+        return match enrollment::registered_pool() {
+            Ok((pool, agent)) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "pool": pool,
+                        "agent_sha256": hex::encode(agent),
+                    })
+                );
+                std::process::ExitCode::SUCCESS
+            }
+            Err(_) => {
+                eprintln!("ACTRIUM_POOL_IDENTITY_UNAVAILABLE");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if cmd == "activate-storage" && rustix::process::geteuid().is_root() {
+        return match grants::verify_delivery(true) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => {
+                eprintln!("ACTRIUM_STORAGE_ACTIVATION_REJECTED");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if (cmd == "verify-storage" || cmd == "verify-grants" || cmd == "verify-delivery")
+        && rustix::process::geteuid().is_root()
+    {
+        let result = if cmd == "verify-delivery" {
+            grants::verify_delivery(false)
+        } else {
+            grants::verify_local(cmd == "verify-storage")
+        };
+        return match result {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => {
+                eprintln!("ACTRIUM_GRANTS_REJECTED");
+                std::process::ExitCode::FAILURE
+            }
+        };
     }
     if cmd != "boot" || !rustix::process::geteuid().is_root() {
         return std::process::ExitCode::FAILURE;

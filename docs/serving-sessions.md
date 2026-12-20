@@ -9,9 +9,9 @@ The signed application selection keeps the existing Realm Profile format. The sm
 Reserve a unique nonzero Service UUID before provisioning the host. Bind the same value to first-boot `enrollment.service`, the operator-signed release’s `service_id`, ASP placement, and the signed deployment’s `service`. The broker reads its fixed identity from `control/service.id`. Reject a UUID collision or any mismatch. A new operation gets a fresh operation ID and launch instance while keeping the approved Service UUID.
 
 1. Approve one Service. Set `package_ref` to its exact selection key. Include the publisher key and ID, type, version and digest in `package.service`. Omit `package.front`. Bind the target Service ID, pool, resources and hardware policy. The ASP audience is the domain of the trusted ASP endpoint.
-2. Sign the canonical approval under `actrium/asp-local-release/4`. Bind the exact signed manifest, archive, size, OCI image, model index and RPC file digest. Keep the full archive on the worker when using local delivery.
+2. Sign the canonical approval under `actrium/asp-local-release/5`. Bind the exact signed manifest, archive, size, OCI image, model index and RPC file digest. Keep the full archive on the worker when using local delivery.
 3. Submit the approval, raw manifest, detached manifest signature and any signed `manifest.lock.toml` through the restricted ASP management channel. The Front is distributed separately. Publish an active invite-only Realm and verify its current signed Profile with the trusted Realm authority.
-4. Sign the deployment under `actrium/compute-deployment/2`. Include the same `package_ref`, exact Profile digest and sequence, service and pool IDs, launch inventory, model and boot references. The launcher checks the operator commitment. Hyper and Loran independently verify the Realm before granting service. Run `nahwa-loran compute` with `--asp-audience` set from trusted local configuration.
+4. Sign the deployment under `actrium/compute-deployment/3`. Include the same `package_ref`, exact Profile digest and sequence, service and pool IDs, launch inventory, model and boot references. The launcher checks the operator commitment. Hyper and Loran independently verify the Realm before granting service. Run `nahwa-loran compute` with `--asp-audience` set from trusted local configuration.
 5. Provision only the approved Ed25519 public key as `Deployment.peer`. Its private key stays with the party proving possession for a serving session. Realm membership keys and this session signing key are independent. Never place a peer signing key or a caller's Realm credential on the launcher.
 
 A runtime admission can succeed without a direct client. A browser session requires the exact signed Front, an authorized direct dependency, the same Realm, an authenticated caller, a current channel grant and proof of possession. Guests cannot open unapproved outbound connections. A protected Service acting as a client of another Service still requires independent identity and channel binding. This path is currently denied.
@@ -89,9 +89,9 @@ and workload configuration for this closed OCI path.
 
 Guest log output requires both the publisher-signed `host:oci.guest-log`
 capability and the operator-signed local release's `guest_log` grant.
-Without this authorization, stdout and stderr are non-writable. The
-launcher checks the live descriptors before reporting that log capture is
-closed. Authorized capture uses a bounded local sink and remains a separate
+Without this authorization stdout and stderr discard writes to the Linux
+null device (character device 1:3). The launcher checks both descriptors
+at admission and on subsequent liveness checks. No logging pipe is created. Authorized capture uses a bounded local sink and remains a separate
 egress capability.
 
 The managed Hyper verifies the Realm Profile and reports its state in the

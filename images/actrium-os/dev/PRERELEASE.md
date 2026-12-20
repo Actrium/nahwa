@@ -144,9 +144,10 @@ After a successful build, `output` contains only the following files.
 
 The builder retains the full candidate under `work/candidate/release`.
 Record its `release.json` SHA-256, the external public key fingerprint, transport checksums, exact source revision and the scope
-of actual tests through an authenticated release channel. The metadata
-archive has an internal checksum list that includes the omitted sparse
-RAW disk. The signed release manifest commits to that list.
+of actual tests through an authenticated release channel. The signed release manifest binds the QCOW2 checksum, virtual
+capacity, GPT digest and exact partition extents and digests. The internal
+checksum list covers the delivered payloads. The verifier reconstructs
+the sparse RAW locally and checks all remaining space for zero fill.
 
 The export is an internal candidate. The disk includes driver and GPL
 components. The verification archive also contains executables, including

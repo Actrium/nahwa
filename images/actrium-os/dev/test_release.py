@@ -253,7 +253,7 @@ class SignedFileSetTests(unittest.TestCase):
             })
             start += length
         self.release = {
-            "format": "nahwa.uefi.dev/2",
+            "format": "nahwa.uefi.dev/3",
             "os_version": preview.OS_VERSION,
             "runtime_version": preview.RUNTIME_VERSION,
             **RUNTIME_ABI,
@@ -287,12 +287,14 @@ class SignedFileSetTests(unittest.TestCase):
             image = preview.IMAGE
             files = (FILES - {IMAGE, QCOW, "dev.pub"}) | {image, preview.QCOW, preview.PUBLIC}
         items = {
-            name: ("99" * 32 if name == image else digest(self.out / name))
-            for name in files
+            name: digest(self.out / name)
+            for name in files - {image}
         }
         sums = self.out / "SHA256SUMS"
         sums.write_text("".join(f"{items[name]}  {name}\n" for name in sorted(items)))
         self.release["checksums"] = digest(sums)
+        self.release["gpt_sha256"] = "ab" * 32
+        self.release["qcow2_sha256"] = items[self.release["qcow2"]]
         document(self.out / "release.json", self.release)
         sign(self.keys, self.out / "release.json")
 
@@ -322,7 +324,7 @@ class SignedFileSetTests(unittest.TestCase):
 
     def test_pinned_release_and_tamper(self):
         pin = digest(self.out / "release.json")
-        self.assertEqual(self.verify(pin)[1], "99" * 32)
+        self.assertEqual(self.verify(pin)["qcow2_sha256"], digest(self.out / QCOW))
         with self.assertRaisesRegex(ValueError, "digest"):
             self.verify("ff" * 32)
         with self.assertRaisesRegex(ValueError, "missing"):
@@ -416,6 +418,6 @@ class SignedFileSetTests(unittest.TestCase):
             check()
         self.manifest["format"] = preview.RUNTIME
         self.issue(prerelease=True)
-        self.assertEqual(check()[1], "99" * 32)
+        self.assertEqual(check()["qcow2_sha256"], digest(self.out / preview.QCOW))
         with self.assertRaisesRegex(ValueError, "missing"):
             self.verify()

@@ -49,21 +49,23 @@ pub(super) const TOOLS: [(&str, &str); 11] = [
 pub(super) struct Enrollment {
     #[serde(deserialize_with = "service_id")]
     pub service: Uuid,
+    #[serde(skip)]
+    pub(super) registration_profile: Option<[u8; 32]>,
     pub operator: String,
     pub invitation: Option<String>,
-    provider: String,
-    port: u16,
-    ca_pem: String,
-    agent_ca_pem: Option<String>,
+    pub(super) provider: String,
+    pub(super) port: u16,
+    pub(super) ca_pem: String,
+    pub(super) agent_ca_pem: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    package_origin: Option<String>,
+    pub(super) package_origin: Option<String>,
     #[serde(default, deserialize_with = "present")]
-    package_ca_pem: Option<String>,
-    cpu_millis: u64,
-    memory_bytes: u64,
+    pub(super) package_ca_pem: Option<String>,
+    pub(super) cpu_millis: u64,
+    pub(super) memory_bytes: u64,
     pub(super) storage_bytes: u64,
     #[serde(deserialize_with = "tool_pins")]
-    tools: BTreeMap<String, String>,
+    pub(super) tools: BTreeMap<String, String>,
 }
 
 fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -183,6 +185,15 @@ impl Enrollment {
     }
 
     pub(super) fn binding(&self) -> Result<[u8; 32]> {
+        if let Some(profile) = self.registration_profile {
+            let bytes = serde_json::to_vec(&(
+                "nahwa.pool-enrollment/1",
+                hex::encode(profile),
+                &self.provider,
+                self.port,
+            ))?;
+            return Ok(Sha256::digest(bytes).into());
+        }
         let binding = serde_json::to_vec(&(
             "nahwa.enrollment/1",
             self.service,
@@ -196,7 +207,12 @@ impl Enrollment {
     pub(super) fn validate(&self) -> Result<()> {
         let domain = &self.provider;
         ensure!(
-            !self.service.is_nil()
+            ((!self.service.is_nil() && self.registration_profile.is_none())
+                || (self.service.is_nil()
+                    && self.registration_profile.is_some()
+                    && self.storage_bytes == 0
+                    && self.package_origin.is_none()
+                    && self.invitation.is_some()))
                 && pin(&self.operator)
                 && self.invitation.as_deref().is_none_or(pin)
                 && certificate(&self.ca_pem)
@@ -346,7 +362,10 @@ fn authority(e: &Enrollment) -> Result<()> {
 
 fn lock(e: &Enrollment) -> Result<File> {
     authority(e)?;
-    ensure!(e.storage_bytes > 0, "workload storage not authorized");
+    ensure!(
+        e.registration_profile.is_none() && e.storage_bytes > 0,
+        "workload storage not authorized"
+    );
     let volume = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
@@ -403,12 +422,54 @@ pub(super) fn activate_limited(e: &Enrollment) -> Result<()> {
     agent::start(e, Path::new(LIMITED))
 }
 
-pub(super) fn prepare(e: &Enrollment) -> Result<()> {
-    let _volume = lock(e)?;
-    install::materialize(e, true)
+#[cfg(target_os = "linux")]
+pub(super) fn read_pool_delivery(max_bytes: u64) -> Result<Vec<u8>> {
+    read_delivery(Path::new(LIMITED), max_bytes)
 }
 
-pub(super) fn activate(e: &Enrollment) -> Result<()> {
+#[cfg(target_os = "linux")]
+pub(super) fn read_delivery(root: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let root = root.join("agent/state");
+    let owner = install::identity("asp-agent")?;
+    install::directory(&root, owner, 0o700, false)?;
+    install::read(
+        &root.join("pool-authorization.json"),
+        owner,
+        0o600,
+        max_bytes,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn registered_pool() -> Result<(Uuid, [u8; 32])> {
+    let root = Path::new(LIMITED);
+    ensure!(
+        fs::read("/run/actrium/provision.state")? == b"registered-storage-offline\n",
+        "pool registration required"
+    );
+    checked(
+        "/usr/bin/systemctl",
+        &["is-active", "--quiet", "actr-asp-agent.service"],
+        &[],
+    )?;
+    pool_identity(root)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn pool_identity(root: &Path) -> Result<(Uuid, [u8; 32])> {
+    let owner = install::identity("asp-agent")?;
+    let pool = agent::credentials(root, owner, false)?.context("missing current pool identity")?;
+    let key = install::read(&root.join("agent/state/agent-key.pem"), owner, 0o600, 8192)?;
+    let public = agent::agent_public_key(&key)?;
+    Ok((pool, Sha256::digest(public).into()))
+}
+
+pub(super) fn prepare(e: &Enrollment, volume: &crate::volume::Volume) -> Result<()> {
+    let _volume = lock(e)?;
+    install::materialize(e, true, volume.whole())
+}
+
+pub(super) fn activate(e: &Enrollment, volume: &crate::volume::Volume) -> Result<()> {
     let _volume = lock(e)?;
     ensure!(
         Path::new("/dev/tdx_guest")
@@ -420,6 +481,141 @@ pub(super) fn activate(e: &Enrollment) -> Result<()> {
     for unit in ["actrium-check.service", "actrium-h20.service"] {
         checked("/usr/bin/systemctl", &["is-active", "--quiet", unit], &[])?;
     }
-    install::materialize(e, false)?;
+    install::materialize(e, false, volume.whole())?;
     agent::start(e, &e.root())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn resume_storage(
+    storage: &crate::grants::Storage,
+    pool: Uuid,
+    agent: [u8; 32],
+    grant: &[u8],
+    generation: u64,
+) -> Result<()> {
+    use crate::{boot, registration::storage_enrollment};
+    let scope = storage.service_scope.context("missing original scope")?;
+    let service = storage.service.context("missing Service")?;
+    let e = storage_enrollment(service, storage.storage_bytes)?;
+    let original = storage_enrollment(scope, storage.storage_bytes)?;
+    authority(&e)?;
+    crate::volume::resume_pair(
+        &storage.volume,
+        (&format!("nahwa-{}", scope.simple()), &original.binding()?),
+        (&format!("nahwa-{}", service.simple()), &e.binding()?),
+    )?;
+    {
+        let _lock = lock(&e)?;
+        let root = e.root();
+        install::directory(&root, (0, 0), 0o711, false)?;
+        for (dir, mode) in [("control", 0o700), ("agent", 0o711)] {
+            install::directory(&root.join(dir), (0, 0), mode, false)?;
+        }
+        install::directory(
+            &root.join("agent/state"),
+            install::identity("asp-agent")?,
+            0o700,
+            false,
+        )?;
+        install::exact(&root.join(".prepared"), &e.binding()?, 0o600, 0, false)?;
+        install::exact(
+            &root.join("control/agent-ca.pem"),
+            e.agent_ca_pem.as_ref().context("missing CA")?.as_bytes(),
+            0o600,
+            0,
+            false,
+        )?;
+        ensure!(
+            pool_identity(&root)? == (pool, agent),
+            "Agent identity changed"
+        );
+        boot::freshness(
+            &root.join("control"),
+            generation,
+            &Sha256::digest(grant).into(),
+        )?;
+        install::refresh_tools(&e)?;
+        install::materialize(&e, false, true)?;
+        boot::store(&root.join("control"), "storage-grant.json", grant, 0o600)?;
+    }
+    crate::grants::current(storage, grant, None)?;
+    activate(&e, &storage.volume)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn promote_storage(
+    storage: &crate::grants::Storage,
+    pool: Uuid,
+    spki: &[u8; 32],
+    signed_grant: &[u8],
+) -> Result<()> {
+    let scope = storage
+        .service_scope
+        .context("missing signed volume scope")?;
+    let service = storage.service.context("missing signed Service slot")?;
+    let quota = storage.storage_bytes;
+    let volume = &storage.volume;
+    let e = crate::registration::storage_enrollment(service, quota)?;
+    authority(&e)?;
+    for unit in ["actrium-check.service", "actrium-h20.service"] {
+        checked("/usr/bin/systemctl", &["is-active", "--quiet", unit], &[])?;
+    }
+    let enrollment_lock = File::open(LIMITED)?;
+    enrollment_lock.try_lock().context("pool enrollment busy")?;
+    let volume_enrollment = crate::registration::storage_enrollment(scope, quota)?;
+    let volume_scope = format!("nahwa-{}", scope.simple());
+    // Preserve the disk binding while giving the new Service its own root.
+    let target_scope = format!("nahwa-{}", service.simple());
+    crate::volume::adopt(
+        volume,
+        (&volume_scope, &volume_enrollment.binding()?),
+        (&target_scope, &e.binding()?),
+    )?;
+    let _volume = lock(&e)?;
+    install::prepare_promotion(&e, volume.whole())?;
+
+    // The marker is written before the full Agent can advertise resources.
+    // It also prohibits the Broker from using the legacy deployment entry.
+    let root = e.root();
+    install::exact(
+        &root.join("control/storage-grant.json"),
+        signed_grant,
+        0o600,
+        0,
+        true,
+    )?;
+    crate::grants::current(storage, signed_grant, None)?;
+    agent::promote(&e, pool, spki)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn read_active_profile() -> Result<Vec<u8>> {
+    let run = volatile_root()?;
+    install::read(
+        &run.join("registration-profile.json"),
+        (0, 0),
+        0o644,
+        16 * 1024,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn read_active_storage(root: &Path) -> Result<Vec<u8>> {
+    install::read(
+        &root.join("control/storage-grant.json"),
+        (0, 0),
+        0o600,
+        16 * 1024,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn read_deployment(root: &Path) -> Result<Vec<u8>> {
+    install::read(
+        &root.join("control/release/deployment.json"),
+        (0, 0),
+        0o600,
+        64 * 1024,
+    )
 }

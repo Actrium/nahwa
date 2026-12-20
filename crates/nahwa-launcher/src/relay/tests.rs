@@ -274,6 +274,7 @@ fn authenticated_detached_metadata() -> Result<()> {
         spec: &spec,
         root: Path::new("/data/test"),
         run: Path::new("/data/test/run-1"),
+        credential: Path::new("/data/test/control/test-operation/realm-client.json"),
         unit: "nahwa-test",
         uid: 1001,
         gid: 1001,

@@ -120,8 +120,29 @@ pub(super) fn read(path: &Path, owner: Owner, mode: u32, max: u64) -> Result<Vec
 
 fn publish(
     path: &Path,
+    input: impl Read,
+    mode: u32,
+    group: u32,
+    digest: Option<&str>,
+) -> Result<()> {
+    publish_with_owner(path, input, mode, None, group, digest)
+}
+
+fn publish_owned(
+    path: &Path,
+    input: impl Read,
+    mode: u32,
+    owner: Owner,
+    digest: Option<&str>,
+) -> Result<()> {
+    publish_with_owner(path, input, mode, Some(owner.0), owner.1, digest)
+}
+
+fn publish_with_owner(
+    path: &Path,
     mut input: impl Read,
     mode: u32,
+    uid: Option<u32>,
     group: u32,
     digest: Option<&str>,
 ) -> Result<()> {
@@ -149,7 +170,9 @@ fn publish(
         file.rewind()?;
         check_digest(file, pin)?;
     }
-    fchown(&*file, None, Some(Gid::from_raw(group)))?;
+    let current_uid = file.metadata()?.uid();
+    let desired_uid = uid.filter(|uid| *uid != current_uid).map(Uid::from_raw);
+    fchown(&*file, desired_uid, Some(Gid::from_raw(group)))?;
     file.set_permissions(fs::Permissions::from_mode(mode))?;
     file.sync_all()?;
     #[cfg(target_os = "linux")]
@@ -163,6 +186,25 @@ fn publish(
     #[cfg(not(target_os = "linux"))]
     tmp.persist_noclobber(path)?;
     dir.sync_all()?;
+    Ok(())
+}
+
+// The caller supplies the owner from the verified OS account database, never
+// from an enrollment or workload input. Existing files must match exactly.
+pub(super) fn exact_owned(
+    path: &Path,
+    data: &[u8],
+    mode: u32,
+    owner: Owner,
+    create: bool,
+) -> Result<()> {
+    if create && !exists(path)? {
+        publish_owned(path, data, mode, owner, None)?;
+    }
+    ensure!(
+        read(path, owner, mode, data.len() as u64)? == data,
+        "installed data differs from authorized enrollment"
+    );
     Ok(())
 }
 
@@ -201,6 +243,23 @@ pub(super) fn identity(name: &str) -> Result<Owner> {
         "invalid system identity"
     );
     Ok((uid, gid))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn refresh_tools(e: &Enrollment) -> Result<()> {
+    let root = e.root();
+    let base = root.join("tools");
+    let backup = root.join(format!("tools-before-{}", crate::boot::root_hash()?));
+    if !exists(&backup)? {
+        directory(&base, ROOT, 0o755, false)?;
+        fs::rename(&base, &backup)?;
+        File::open(&root)?.sync_all()?;
+    }
+    directory(&backup, ROOT, 0o755, false)?;
+    directory(&base, ROOT, 0o755, true)?;
+    tools(e, identity("asp-agent")?, identity("asp-launcher")?, true)?;
+    let cdi = read(&backup.join("cdi.json"), ROOT, 0o600, 65536)?;
+    exact(&base.join("cdi.json"), &cdi, 0o600, 0, true)
 }
 
 fn tools(e: &Enrollment, agent: Owner, unpack: Owner, create: bool) -> Result<()> {
@@ -321,7 +380,43 @@ fn unbound(root: &Path, owner: Owner) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn materialize(e: &Enrollment, initialize: bool) -> Result<()> {
+fn check_initial_leases(leases: &Path, verified_external_leases: bool) -> Result<()> {
+    ensure!(
+        exists(leases)? == verified_external_leases,
+        "first enrollment lease directory differs from the approved volume layout"
+    );
+    Ok(())
+}
+
+pub(super) fn materialize(
+    e: &Enrollment,
+    initialize: bool,
+    verified_external_leases: bool,
+) -> Result<()> {
+    materialize_inner(e, initialize, verified_external_leases, false)
+}
+
+// This creates only the fixed Service root after the caller has authorized
+// the actual volume. It does not move credentials, start the Agent, or seal
+// an enrollment. Promotion must validate the complete identity first.
+pub(super) fn prepare_promotion(e: &Enrollment, verified_external_leases: bool) -> Result<()> {
+    e.validate()?;
+    ensure!(
+        e.invitation.is_none()
+            && e.registration_profile.is_none()
+            && !e.service.is_nil()
+            && e.storage_bytes > 0,
+        "invalid promotion enrollment"
+    );
+    materialize_inner(e, true, verified_external_leases, true)
+}
+
+fn materialize_inner(
+    e: &Enrollment,
+    initialize: bool,
+    verified_external_leases: bool,
+    promotion: bool,
+) -> Result<()> {
     let root = e.root();
     let agent = identity("asp-agent")?;
     let hyper = identity("asp-service")?;
@@ -346,16 +441,21 @@ pub(super) fn materialize(e: &Enrollment, initialize: bool) -> Result<()> {
 
     let leases = Path::new("/data/nahwa-device-leases");
     let fresh = unbound(&root, ROOT)?;
-    ensure!(
-        !fresh || (initialize && e.invitation.is_some() && !exists(leases)?),
-        "missing first enrollment"
-    );
+    if fresh {
+        ensure!(
+            initialize && (e.invitation.is_some() || promotion),
+            "missing first enrollment"
+        );
+        check_initial_leases(leases, verified_external_leases)?;
+    }
     directory(&root, ROOT, 0o711, fresh)?;
     let identity = e.binding()?;
     exact(&root.join(".enrollment"), &identity, 0o600, 0, fresh)?;
     let seal = root.join(".prepared");
-    let create = initialize && e.invitation.is_some() && !exists(&seal)?;
-    directory(leases, ROOT, 0o700, create)?;
+    let create = initialize && (e.invitation.is_some() || promotion) && !exists(&seal)?;
+    // The signed whole-device mount already pinned the host lease inode.
+    // Keep it intact, including durable generations and quarantine state.
+    directory(leases, ROOT, 0o700, create && !verified_external_leases)?;
     for d in [
         "control",
         "control/release",
@@ -392,11 +492,21 @@ pub(super) fn materialize(e: &Enrollment, initialize: bool) -> Result<()> {
         create,
     )?;
     tools(e, agent, unpack, create)?;
-    agent_files(e, &root, agent, create)?;
-    exact(&seal, &identity, 0o600, 0, create)
+    agent_files(e, &root, agent, create, !promotion || !create)?;
+    if promotion && create {
+        Ok(())
+    } else {
+        exact(&seal, &identity, 0o600, 0, create)
+    }
 }
 
-fn agent_files(e: &Enrollment, root: &Path, agent: Owner, create: bool) -> Result<()> {
+fn agent_files(
+    e: &Enrollment,
+    root: &Path,
+    agent: Owner,
+    create: bool,
+    verify_credentials: bool,
+) -> Result<()> {
     directory(&root.join("agent/state"), agent, 0o700, create)?;
     for (name, bytes) in [
         ("agent/provider", e.provider.as_bytes().to_vec()),
@@ -431,7 +541,9 @@ fn agent_files(e: &Enrollment, root: &Path, agent: Owner, create: bool) -> Resul
             ensure!(!exists(&path)?, "unapproved package source");
         }
     }
-    agent::credentials(root, agent, e.invitation.is_some())?;
+    if verify_credentials {
+        agent::credentials(root, agent, e.invitation.is_some())?;
+    }
     Ok(())
 }
 
@@ -472,7 +584,7 @@ pub(super) fn limited(e: &Enrollment, initialize: bool) -> Result<File> {
             "unexpected deployment state"
         );
     }
-    agent_files(e, root, agent, create)?;
+    agent_files(e, root, agent, create, true)?;
     exact(&seal, &identity, 0o600, 0, create)?;
     Ok(lock)
 }
@@ -480,6 +592,62 @@ pub(super) fn limited(e: &Enrollment, initialize: bool) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn promotion_rejects_registration_invitations_and_zero_storage_before_io() -> Result<()> {
+        let tools: BTreeMap<String, String> = TOOLS
+            .iter()
+            .enumerate()
+            .map(|(index, (name, _))| (name.to_string(), format!("{:064x}", index + 1)))
+            .collect();
+        let mut enrollment: Enrollment = serde_json::from_value(serde_json::json!({
+            "service": Uuid::from_u128(1).to_string(),
+            "operator": hex::encode(
+                ed25519_dalek::SigningKey::from_bytes(&[7; 32])
+                    .verifying_key()
+                    .to_bytes()
+            ),
+            "invitation": "ab".repeat(32),
+            "provider": "pool.example",
+            "port": 8443,
+            "ca_pem": "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n",
+            "agent_ca_pem": null,
+            "cpu_millis": 1,
+            "memory_bytes": 1,
+            "storage_bytes": 1,
+            "tools": tools
+        }))?;
+        assert_eq!(
+            prepare_promotion(&enrollment, false)
+                .unwrap_err()
+                .to_string(),
+            "invalid promotion enrollment"
+        );
+        enrollment.invitation = None;
+        enrollment.storage_bytes = 0;
+        assert_eq!(
+            prepare_promotion(&enrollment, false)
+                .unwrap_err()
+                .to_string(),
+            "invalid promotion enrollment"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn first_enrollment_preserves_only_the_authorized_external_lease_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let leases = temp.path().join("leases");
+        check_initial_leases(&leases, false)?;
+        assert!(check_initial_leases(&leases, true).is_err());
+        fs::create_dir(&leases)?;
+        let previous = leases.join("generation");
+        fs::write(&previous, b"preserve generation")?;
+        check_initial_leases(&leases, true)?;
+        assert!(check_initial_leases(&leases, false).is_err());
+        assert_eq!(fs::read(&previous)?, b"preserve generation");
+        Ok(())
+    }
 
     #[test]
     fn only_the_empty_directory_before_binding_can_resume() -> Result<()> {
@@ -544,6 +712,23 @@ mod tests {
         assert_eq!(fs::read(&target)?, bytes);
         assert_eq!(target.metadata()?.nlink(), 1);
         assert_eq!(dir.read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn owned_identity_file_does_not_replace_or_repair_existing_content() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let md = dir.metadata()?;
+        let owner = (md.uid(), md.gid());
+        let path = dir.join("agent-key.pem");
+        exact_owned(&path, b"credential", 0o600, owner, true)?;
+        exact_owned(&path, b"credential", 0o600, owner, true)?;
+        assert!(exact_owned(&path, b"replacement", 0o600, owner, true).is_err());
+        assert_eq!(read(&path, owner, 0o600, 64)?, b"credential");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640))?;
+        assert!(exact_owned(&path, b"credential", 0o600, owner, true).is_err());
+        assert_eq!(path.metadata()?.mode() & 0o777, 0o640);
         Ok(())
     }
 

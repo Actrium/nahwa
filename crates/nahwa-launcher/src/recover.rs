@@ -144,6 +144,7 @@ pub async fn maintenance(root: &Path, lease: &Lease) -> Result<impl Send + use<>
 pub async fn reconcile(root: &Path, lease_file: &Path) -> Result<()> {
     let service = control::offline_service(root).await?;
     let lease: Lease = serde_json::from_value(signed_json::parse(&private(lease_file, 16384)?)?)?;
+    let _broker = control::maintenance_lock(root, &lease.owner).await?;
     let approved = approved(root, service, &lease)?;
     let ctrl = root.join("control");
     let secret = SigningKey::from_bytes(
@@ -156,12 +157,8 @@ pub async fn reconcile(root: &Path, lease_file: &Path) -> Result<()> {
         "wrong principal"
     );
     let assignment = assignment(&approved, &lease)?;
-    let client = Client::new(
-        service,
-        approved.realm.clone(),
-        secret,
-        assignment.authority,
-    )?;
+    let profile = private(&ctrl.join("release/profile.json"), 512 * 1024)?;
+    let client = Client::from_profile(&approved, &profile, secret)?;
     let (revoked, _) = client.observe(&assignment, Some(lease), "revoke").await?;
     let worker = root.to_owned();
     tokio::task::spawn_blocking(move || revoked.recover(|| drained(&worker, &lease))).await??;
@@ -180,5 +177,5 @@ pub async fn reconcile(root: &Path, lease_file: &Path) -> Result<()> {
             },
         )
         .await?;
-    Ok(())
+    control::recovered_release(root, &lease.owner)
 }

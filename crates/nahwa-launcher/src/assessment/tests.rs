@@ -57,7 +57,7 @@ impl Fixture {
             launcher: vk(1),
             verifier: vk(2),
             peer: vk(3),
-            expires_ms: now + 800_000,
+            generation: 1,
         };
         let client =
             Client::new(d.service, d.realm.clone(), key(1), key(2).verifying_key()).unwrap();
@@ -375,6 +375,34 @@ fn receipt_and_guest_ticket_must_agree_on_all_authorization_fields() {
                 input
                     .verify_receipt(&grant, &f.ctx, &pointer, f.now)
                     .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn admission_and_session_keep_independent_short_lifetimes() {
+    for (endpoint, ttl) in [(None, 600_000), (Some([33; 32]), 120_000)] {
+        let f = Fixture::new(endpoint);
+        let proof = f.proof();
+        for (extra, accepted) in [(0, true), (1, false)] {
+            let mut grant = f.grant();
+            grant.claims.not_after_ms = f.now + ttl + extra;
+            grant.current.deadline_ms = grant.claims.not_after_ms;
+            grant.signature = hex::encode(
+                key(2)
+                    .sign(&grant.claims.signing_input(&f.ctx).unwrap())
+                    .to_bytes(),
+            );
+            let mut claims = grant.ticket["claims"].clone();
+            claims["expires"] = json!(grant.claims.not_after_ms);
+            claims["cpu_collateral_expires"] = json!(grant.claims.not_after_ms);
+            grant.ticket = signed(claims);
+            assert_eq!(
+                f.input()
+                    .verify_grant(&grant, &f.issued, &proof, DIGEST, f.now)
+                    .is_ok(),
+                accepted
             );
         }
     }

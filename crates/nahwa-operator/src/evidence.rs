@@ -234,7 +234,7 @@ impl Record {
             expires_at_ms: c.expires_ms,
         };
         ensure!(
-            ctx.fields().map_err(anyhow::Error::msg)? == *x && c.expires_ms <= d.expires_ms,
+            ctx.fields().map_err(anyhow::Error::msg)? == *x,
             "inconsistent historical context"
         );
         Ok(ctx)
@@ -260,7 +260,6 @@ impl Record {
             claims.id == ctx.challenge_id
                 && claims.revocation_generation == ctx.lease_generation
                 && claims.issued_at_ms <= now_ms()
-                && claims.not_after_ms <= d.expires_ms
                 && g.current.deadline_ms == claims.not_after_ms,
             "inconsistent historical result"
         );
@@ -559,7 +558,7 @@ mod tests {
             launcher: vk(1),
             verifier: vk(2),
             peer: vk(3),
-            expires_ms: 500000,
+            generation: 1,
         }
     }
     fn sign(v: &Value) -> String {
@@ -580,6 +579,8 @@ mod tests {
             guest_sign: vk(4),
             guest_dh: [13; 32],
             sandbox: "syd-oci/1".into(),
+            closed_network_syd_policy: None,
+            guest_log_capture: None,
         };
         let registration = Registration {
             principal: hex::encode([14; 32]),
@@ -722,5 +723,28 @@ mod tests {
         }
         assert!(input([0; 0].as_slice()).is_err());
         assert!(input(io::repeat(1)).is_err());
+    }
+
+    #[test]
+    fn historical_admissions_keep_their_independent_lifetime_limits() {
+        let d = deployment();
+        for (parent, ttl) in [(None, 600_000), (Some(1), 120_000)] {
+            for (extra, accepted) in [(0, true), (1, false)] {
+                let mut row = fixture(&d, 2, parent, None);
+                let ctx = row.transcript(&d).unwrap();
+                let expiry = row.grant.claims.issued_at_ms + ttl + extra;
+                row.grant.claims.not_after_ms = expiry;
+                row.grant.current.deadline_ms = expiry;
+                row.grant.signature = hex::encode(
+                    key(2)
+                        .sign(&row.grant.claims.signing_input(&ctx).unwrap())
+                        .to_bytes(),
+                );
+                row.grant.ticket["claims"]["expires"] = json!(expiry);
+                row.grant.ticket["claims"]["cpu_collateral_expires"] = json!(expiry);
+                row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
+                assert_eq!(row.verify(&d, true).is_ok(), accepted);
+            }
+        }
     }
 }

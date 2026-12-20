@@ -189,7 +189,6 @@ impl Inputs<'_> {
                 && c.id == ctx.challenge_id
                 && c.evidence_digest == digest
                 && now < ctx.expires_at_ms
-                && c.not_after_ms <= d.expires_ms
                 && (a.admission.is_none() || a.admission != a.previous),
             "mismatched public result or stale challenge"
         );

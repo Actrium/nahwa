@@ -15,7 +15,7 @@ use std::{
 const RUN: &str = "/run/actrium";
 const GATE: &str = "/run/actrium/network-authorized";
 
-fn now() -> Result<u64> {
+pub(super) fn now() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)?
         .as_millis()
@@ -70,7 +70,7 @@ pub(super) fn config() -> Result<Option<Vec<u8>>> {
     Ok(selected)
 }
 
-fn root_hash() -> Result<String> {
+pub(super) fn root_hash() -> Result<String> {
     let cmdline = fs::read_to_string("/proc/cmdline")?;
     let mut pins = cmdline
         .split_ascii_whitespace()
@@ -83,7 +83,7 @@ fn root_hash() -> Result<String> {
     Ok(root.into())
 }
 
-fn store(dir: &Path, name: &str, data: &[u8], mode: u32) -> Result<()> {
+pub(super) fn store(dir: &Path, name: &str, data: &[u8], mode: u32) -> Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     f.write_all(data)?;
     f.as_file()
@@ -94,7 +94,7 @@ fn store(dir: &Path, name: &str, data: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
-fn freshness(dir: &Path, generation: u64, digest: &[u8; 32]) -> Result<()> {
+pub(super) fn freshness(dir: &Path, generation: u64, digest: &[u8; 32]) -> Result<()> {
     // This watermark detects local accidents. ASP independently consumes the
     // invitation and Loran enforces its own generation after a disk restore.
     let name = "provision-watermark";
@@ -139,12 +139,43 @@ fn freshness(dir: &Path, generation: u64, digest: &[u8; 32]) -> Result<()> {
 
 fn provision(phase: &mut &'static str) -> Result<&'static str> {
     *phase = "media";
-    let Some(bytes) = crate::bootstrap::select(
+    let Some(input) = crate::bootstrap::select(
         &crate::bootstrap::ConfigDriveProvider,
         &crate::bootstrap::MetadataProvider,
     )?
     else {
         return Ok("unenrolled");
+    };
+    let bytes = match input {
+        crate::bootstrap::Input::Registration(bytes) => {
+            *phase = "registration-authority";
+            let reg = crate::registration::verify(&bytes, &root_hash()?, now()?)?;
+            *phase = "registration-identity";
+            enrollment::prepare_limited(&reg.enrollment)?;
+            freshness(
+                Path::new("/run/actrium/registration/control"),
+                reg.generation,
+                &reg.digest,
+            )?;
+            *phase = "network";
+            reg.network.connect()?;
+            reg.check_window(now()?)?;
+            store(
+                Path::new(RUN),
+                "registration-profile.json",
+                &reg.profile,
+                0o644,
+            )?;
+            *phase = "registration";
+            enrollment::activate_limited(&reg.enrollment)?;
+            return Ok("registered-storage-offline");
+        }
+        crate::bootstrap::Input::Recovery(bytes) => {
+            *phase = "resume-storage";
+            crate::grants::resume(&bytes)?;
+            return Ok("registered");
+        }
+        crate::bootstrap::Input::Seed(bytes) => bytes,
     };
     *phase = "authority";
     let key = seed::anchor(&fs::read_to_string("/etc/actrium/runtime.pub")?)?;
@@ -162,26 +193,26 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
             volume::resume(v, &scope, &binding)
         };
         match result {
-            Ok(()) => true,
+            Ok(()) => Some(v),
             Err(error) => {
                 if volume::cleanup_failed(&error) || (v.whole() && volume::unsafe_whole_mount(v)?) {
                     return Err(error.context("unresolved workload volume mount"));
                 }
-                false
+                None
             }
         }
     } else {
-        false
+        None
     };
-    let root = if available {
+    let root = if available.is_some() {
         Path::new("/data").join(scope)
     } else {
         "/run/actrium/registration".into()
     };
     let second = root.join(".prepared").try_exists()?;
     *phase = "inventory";
-    if available {
-        enrollment::prepare(e)?;
+    if let Some(volume) = available {
+        enrollment::prepare(e, volume)?;
     } else {
         enrollment::prepare_limited(e)?;
     }
@@ -189,7 +220,7 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
     freshness(&root.join("control"), s.generation, &frame)?;
     s.valid_at(now()?)?;
     if s.mode == seed::Mode::Prepare {
-        return Ok(if !available {
+        return Ok(if available.is_none() {
             "prepared-storage-offline"
         } else if second {
             "resumed"
@@ -198,7 +229,7 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
         });
     }
     *phase = "hardware";
-    if available {
+    if available.is_some() {
         ensure!(
             Path::new("/dev/tdx_guest")
                 .symlink_metadata()?
@@ -217,15 +248,16 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
     *phase = "clock";
     s.valid_at(now()?)?;
     *phase = "enrollment";
-    if !available {
+    if let Some(volume) = available {
+        enrollment::activate(e, volume)?;
+        Ok("registered")
+    } else {
         enrollment::activate_limited(e)?;
-        return Ok("registered-storage-offline");
+        Ok("registered-storage-offline")
     }
-    enrollment::activate(e)?;
-    Ok("registered")
 }
 
-fn report(state: &str, network: &str) -> Result<()> {
+pub(super) fn report(state: &str, network: &str) -> Result<()> {
     store(
         Path::new(RUN),
         "provision.state",
@@ -289,6 +321,16 @@ pub fn execute() -> ExitCode {
                 "off"
             };
             if report(state, network).is_ok() {
+                if state == "registered-storage-offline"
+                    && Path::new("/run/actrium/registration-profile.json").exists()
+                    && !Command::new("/usr/bin/systemctl")
+                        .args(["start", "actrium-storage-authorize.timer"])
+                        .env_clear()
+                        .status()
+                        .is_ok_and(|status| status.success())
+                {
+                    return ExitCode::FAILURE;
+                }
                 return ExitCode::SUCCESS;
             }
         }

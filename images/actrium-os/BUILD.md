@@ -193,8 +193,13 @@ The assembler retains a small set of format-specific operations.
 * **Independent readback.** [verify.py](dev/verify.py) validates the
   release signature and checksums, extracts the fallback UKI directly
   from the ESP, checks its PE measurement and embedded sections, verifies
-  both block trees and reconstructs the filesystems. A compact release
-  also has to reproduce the signed RAW digest.
+  both block trees and reconstructs the filesystems. The signed release
+  binds the QCOW2 SHA-256, virtual size, GPT metadata and four complete
+  partition digests. The verifier checks the protective MBR, both GPT
+  headers and entry arrays, exact extents and zero-filled gaps. It skips
+  sparse holes and reads every allocated extent in unused space. When
+  the original RAW is present, the verifier compares it directly with
+  the authenticated QCOW2. No whole-disk RAW hash is required.
 * **Transport and faults.** The QCOW2 converter, publication checks and
   isolated QEMU fault cases exercise the delivered bytes. Native image
   assembly alone cannot establish a reproducible transport, absence of
@@ -207,8 +212,10 @@ Authenticate the expected release digest and Ed25519 public key through a
 separate trusted channel. A public key included in a download cannot establish
 trust by itself.
 
-[Export](dev/export.py) uses a private snapshot of the named files and
-repeats the compact readback. It excludes RAW, logs, QEMU variable
+[Export](dev/export.py) verifies a private snapshot of the named files.
+It reconstructs the disk once from that QCOW2, checks the provision
+operator against the extracted root, and checks the final QCOW2 and
+each verification archive member against the snapshot before publication. It excludes RAW, logs, QEMU variable
 stores, evidence, private marker lists, credentials, development
 fixtures and build caches. The three [local candidate files](dev/PRERELEASE.md#release-assets)
 remain on the builder.

@@ -301,6 +301,7 @@ fn pin(path: &Path, owner: (u32, u32), device: u64, expected: &[u8; 32]) -> Resu
 struct Binding<'a> {
     service: &'a str,
     identity: &'a [u8; 32],
+    additional: Option<(&'a str, &'a [u8; 32])>,
     marker: [u8; 32],
     initialize: bool,
     // The caller has verified an existing host lease directory and its bind
@@ -342,10 +343,16 @@ fn bound(path: &Path, binding: &Binding<'_>, owner: (u32, u32)) -> Result<bool> 
             ensure!(md.is_dir() && mode == 0o700, "untrusted lease directory");
             leases = true;
         } else {
-            ensure!(
-                name == binding.service && md.is_dir(),
-                "unexpected data volume content"
-            );
+            ensure!(md.is_dir(), "unexpected data volume content");
+            let identity = if name == binding.service {
+                binding.identity
+            } else {
+                binding
+                    .additional
+                    .filter(|(service, _)| name == *service)
+                    .map(|(_, identity)| identity)
+                    .context("unexpected data volume content")?
+            };
             // Power can fail after mkdir(0700) or chmod(0711), before the
             // atomic enrollment pin. Neither a lease nor any service file
             // can exist at this point. Recheck the volume seal below.
@@ -355,12 +362,12 @@ fn bound(path: &Path, binding: &Binding<'_>, owner: (u32, u32)) -> Result<bool> 
                 continue;
             }
             ensure!(mode == 0o711, "unexpected service directory permissions");
-            pin(&p.join(".enrollment"), owner, root.dev(), binding.identity)?;
+            pin(&p.join(".enrollment"), owner, root.dev(), identity)?;
             let prepared = p.join(".prepared");
             if !binding.initialize
                 || !matches!(prepared.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
             {
-                pin(&prepared, owner, root.dev(), binding.identity)?;
+                pin(&prepared, owner, root.dev(), identity)?;
             }
             enrolled = true;
         }
@@ -382,12 +389,43 @@ fn bound(path: &Path, binding: &Binding<'_>, owner: (u32, u32)) -> Result<bool> 
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn probe_authorized(volume: &Volume) -> Result<()> {
+    if volume.whole() {
+        whole::probe_authorized(volume)
+    } else {
+        linux::probe_authorized(volume)
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn mount(volume: &Volume, service: &str, binding: &[u8; 32]) -> Result<()> {
     if volume.whole() {
         whole::attach(volume, service, binding, true)
     } else {
         linux::attach(volume, service, binding, true)
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) use whole::resume_pair;
+
+#[cfg(target_os = "linux")]
+pub(super) fn adopt(
+    volume: &Volume,
+    existing: (&str, &[u8; 32]),
+    target: (&str, &[u8; 32]),
+) -> Result<()> {
+    if existing == target {
+        return mount(volume, existing.0, existing.1);
+    }
+    ensure!(
+        volume.whole(),
+        "a new Service slot requires an existing whole-disk scope"
+    );
+    // Validate the new slot using the same name and binding rules as an
+    // ordinary mount. The old scope still supplies the actual disk marker.
+    volume.marker(target.0, target.1)?;
+    whole::adopt(volume, existing, target)
 }
 
 #[cfg(target_os = "linux")]
@@ -434,6 +472,11 @@ pub(super) fn cleanup_failed(error: &anyhow::Error) -> bool {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    pub(super) fn probe_authorized(volume: &Volume) -> Result<()> {
+        Partition::find(volume)?.metadata(volume)?;
+        Ok(())
+    }
+
     use super::*;
     use rustix::{
         fs::{AtFlags, Mode, OFlags, fstatvfs, linkat, major, minor, openat},
@@ -636,6 +679,7 @@ mod linux {
         let scope = Binding {
             service,
             identity: binding,
+            additional: None,
             marker: volume.marker(service, binding)?,
             initialize,
             external_lease: false,
@@ -848,6 +892,7 @@ mod tests {
         let scope = Binding {
             service: &service,
             identity: &identity,
+            additional: None,
             marker: tag,
             initialize: false,
             external_lease: false,
@@ -895,6 +940,7 @@ mod tests {
         let scope = Binding {
             service: &service,
             identity: &[1; 32],
+            additional: None,
             marker: spec().marker(&service, &[1; 32])?,
             initialize: true,
             external_lease: false,
@@ -968,6 +1014,7 @@ mod tests {
         let scope = Binding {
             service: &service,
             identity: &[1; 32],
+            additional: None,
             marker: tag,
             initialize: true,
             external_lease: false,

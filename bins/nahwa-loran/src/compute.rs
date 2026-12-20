@@ -265,7 +265,7 @@ pub(super) async fn serve(
         .await?;
     let asp_path = authority_dir.join("state/asp/asp.sqlite3");
     ensure!(asp_path.symlink_metadata()?.is_file(), "missing ASP state");
-    let asp = Arc::new(Store::open(&asp_path)?);
+    let asp = Arc::new(Store::open_existing(&asp_path)?);
     let settings = Settings {
         asp_audience: asp_audience.to_owned(),
         operator,

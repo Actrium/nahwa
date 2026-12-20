@@ -13,7 +13,6 @@ use std::{
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 
 /// Values obtained from the authenticated deployment and independently
@@ -30,7 +29,6 @@ pub(super) struct Expected {
 /// Current, locally approved release facts for the verifier's signed commitment.
 pub(super) struct Snapshot {
     pub generation: u64,
-    pub expires_ms: u64,
     pub version: String,
     pub statement_sha256: [u8; 32],
     pub debug_enabled: Option<bool>,
@@ -42,14 +40,18 @@ pub(super) struct Snapshot {
 /// Root-owned policy files must remain protected by the verifier host.
 pub(super) struct BaselinePolicy {
     directory: PathBuf,
+    authority_directory: PathBuf,
+    floor_directory: Option<PathBuf>,
     owner: u32,
-    seen: Mutex<Option<Seen>>,
 }
 
-struct Seen {
+/// Administrator-managed state, maintained independently of the deployment.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityRecord {
     generation: u64,
-    digest: [u8; 32],
-    disputed: bool,
+    sha256: String,
+    state: ApprovalState,
 }
 
 #[derive(Deserialize)]
@@ -59,7 +61,6 @@ struct Approval {
     state: ApprovalState,
     generation: u64,
     issued_ms: u64,
-    expires_ms: u64,
     os_version: String,
     os_release_sha256: String,
     attestation_sha256: String,
@@ -258,42 +259,48 @@ fn read(root: &Path, name: &str, owner: u32, limit: u64) -> Result<Vec<u8>> {
 impl BaselinePolicy {
     /// Open a directory configured by the verifier administrator. Release
     /// public-key enrollment happens independently of attestation download.
-    pub(super) fn open(path: &Path) -> Result<Self> {
-        Self::open_owned(path, 0)
+    pub(super) fn open(path: &Path, service: uuid::Uuid) -> Result<Self> {
+        ensure!(!service.is_nil(), "invalid authority service");
+        let authority = Path::new("/var/lib/nahwa-verifier/authority").join(service.to_string());
+        let mut policy = Self::open_owned(path, &authority, 0)?;
+        policy.floor_directory =
+            Some(Path::new("/var/lib/nahwa-verifier/floors").join(service.to_string()));
+        Ok(policy)
     }
 
-    fn open_owned(path: &Path, owner: u32) -> Result<Self> {
-        directory(path, owner)?;
+    fn open_owned(path: &Path, authority: &Path, owner: u32) -> Result<Self> {
+        ensure!(
+            path.is_absolute()
+                && authority.is_absolute()
+                && path.components().all(|part| matches!(
+                    part,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                ))
+                && authority.components().all(|part| matches!(
+                    part,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                ))
+                && !authority.starts_with(path)
+                && !path.starts_with(authority),
+            "invalid or overlapping authority paths"
+        );
         Ok(Self {
             directory: path.to_owned(),
+            authority_directory: authority.to_owned(),
+            floor_directory: None,
             owner,
-            seen: Mutex::new(None),
         })
     }
 
-    fn observe(&self, generation: u64, digest: [u8; 32]) -> Result<()> {
-        let mut seen = self
-            .seen
-            .lock()
-            .map_err(|_| anyhow::anyhow!("authority state unavailable"))?;
-        if let Some(previous) = seen.as_mut() {
+    fn check_floor(&self, authority: &[u8]) -> Result<()> {
+        if let Some(floor) = &self.floor_directory {
+            directory(floor, self.owner)?;
             ensure!(
-                generation >= previous.generation,
-                "approval generation rolled back"
+                floor.metadata()?.dev() != self.authority_directory.metadata()?.dev()
+                    && read(floor, "baseline.json", self.owner, 8192)? == authority,
+                "baseline rollback or incomplete update"
             );
-            if generation == previous.generation {
-                if previous.digest != digest {
-                    previous.disputed = true;
-                }
-                ensure!(!previous.disputed, "approval generation changed");
-                return Ok(());
-            }
         }
-        *seen = Some(Seen {
-            generation,
-            digest,
-            disputed: false,
-        });
         Ok(())
     }
 
@@ -301,6 +308,7 @@ impl BaselinePolicy {
     /// Caller also checks the TDX Quote, CCEL and live lease on every use.
     pub(super) fn check(&self, expected: &Expected, now_ms: u64) -> Result<Snapshot> {
         directory(&self.directory, self.owner)?;
+        directory(&self.authority_directory, self.owner)?;
         ensure!(
             expected.minimum_generation > 0
                 && expected.reference_sha256 != [0; 32]
@@ -309,24 +317,34 @@ impl BaselinePolicy {
                 && expected.boot_pins.iter().all(|pin| *pin != [0; 48]),
             "missing independent approval"
         );
+        let authority_raw = read(&self.authority_directory, "baseline.json", self.owner, 8192)?;
+        self.check_floor(&authority_raw)?;
+        let authority: AuthorityRecord =
+            serde_json::from_slice(&authority_raw).context("invalid baseline authority state")?;
         let approval_raw = read(&self.directory, "approval.json", self.owner, 8192)?;
         let approval: Approval = canonical(&approval_raw)?;
         ensure!(
-            approval.format == "nahwa.os-baseline-approval/1"
+            approval.format == "nahwa.os-baseline-approval/2"
                 && approval.generation >= expected.minimum_generation
                 && approval.generation > 0
                 && approval.issued_ms > 0
                 && approval.issued_ms <= now_ms
-                && approval.expires_ms > approval.issued_ms
                 && version(&approval.os_version),
             "invalid local release approval"
         );
-        self.observe(approval.generation, hash_bytes(&approval_raw))?;
         ensure!(
-            matches!(approval.state, ApprovalState::Active),
+            authority.generation == approval.generation
+                && digest::<32>(&authority.sha256)? == hash_bytes(&approval_raw),
+            "baseline approval differs from authority state"
+        );
+        ensure!(
+            matches!(authority.state, ApprovalState::Active),
             "OS release revoked"
         );
-        ensure!(now_ms < approval.expires_ms, "OS release approval expired");
+        ensure!(
+            matches!(approval.state, ApprovalState::Active),
+            "OS release approval is not active"
+        );
         ensure!(
             digest::<32>(&approval.reference_sha256)? == expected.reference_sha256
                 && digest::<32>(&approval.inventory_sha256)? == expected.inventory_sha256,
@@ -420,13 +438,16 @@ impl BaselinePolicy {
 
         ensure!(
             read(&self.directory, "approval.json", self.owner, 8192)? == approval_raw
-                && read(&self.directory, "release.pub", self.owner, 65)? == key_raw,
+                && read(&self.directory, "release.pub", self.owner, 65)? == key_raw
+                && read(&self.authority_directory, "baseline.json", self.owner, 8192)?
+                    == authority_raw,
             "release approval changed during verification"
         );
         directory(&self.directory, self.owner)?;
+        directory(&self.authority_directory, self.owner)?;
+        self.check_floor(&authority_raw)?;
         Ok(Snapshot {
             generation: approval.generation,
-            expires_ms: approval.expires_ms,
             version: approval.os_version,
             statement_sha256: hash_bytes(&statement),
             debug_enabled: att.debug_enabled,
@@ -555,6 +576,11 @@ mod tests {
             let root = parent.join(format!("nahwa-baseline-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&root)?;
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+            for name in ["release", "authority"] {
+                let directory = root.join(name);
+                fs::create_dir(&directory)?;
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+            }
             let signer = SigningKey::from_bytes(&[23; 32]);
             let operator = SigningKey::from_bytes(&[24; 32]);
             let tools = [
@@ -609,8 +635,8 @@ mod tests {
             });
             let reference = [17; 32];
             let approval = json!({
-                "format":"nahwa.os-baseline-approval/1", "state":"active", "generation":1,
-                "issued_ms":10, "expires_ms":1000, "os_version":"1.2.3-rc.1",
+                "format":"nahwa.os-baseline-approval/2", "state":"active", "generation":1,
+                "issued_ms":10, "os_version":"1.2.3-rc.1",
                 "os_release_sha256":pin("release"),
                 "attestation_sha256":hex::encode(hash_bytes(&encoded(&attestation))),
                 "reference_sha256":hex::encode(reference),
@@ -633,6 +659,7 @@ mod tests {
                 attestation,
             };
             fixture.write("approval.json", &encoded(&fixture.approval))?;
+            fixture.write_authority()?;
             fixture.write(
                 "release.pub",
                 format!(
@@ -648,8 +675,20 @@ mod tests {
         }
 
         fn write(&self, name: &str, raw: &[u8]) -> Result<()> {
-            let path = self.root.join(name);
+            let path = self.root.join("release").join(name);
             fs::write(&path, raw)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            Ok(())
+        }
+
+        fn write_authority(&self) -> Result<()> {
+            let path = self.root.join("authority/baseline.json");
+            let record = json!({
+                "generation": self.approval["generation"],
+                "sha256": hex::encode(hash_bytes(&encoded(&self.approval))),
+                "state": self.approval["state"],
+            });
+            fs::write(&path, encoded(&record))?;
             fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
             Ok(())
         }
@@ -668,7 +707,11 @@ mod tests {
         }
 
         fn policy(&self) -> Result<BaselinePolicy> {
-            BaselinePolicy::open_owned(&self.root, self.root.metadata()?.uid())
+            BaselinePolicy::open_owned(
+                &self.root.join("release"),
+                &self.root.join("authority"),
+                self.root.metadata()?.uid(),
+            )
         }
 
         fn check(&self) -> Result<Snapshot> {
@@ -681,7 +724,6 @@ mod tests {
         let f = Fixture::new()?;
         let snapshot = f.check()?;
         assert_eq!(snapshot.generation, 1);
-        assert_eq!(snapshot.expires_ms, 1000);
         assert_eq!(snapshot.version, "1.2.3-rc.1");
         assert_eq!(snapshot.manifest, encoded(&f.manifest));
         assert_eq!(snapshot.inventory, jcs(&f.inventory).into_bytes());
@@ -770,30 +812,39 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
+            // The authority approved these bytes, so malformed release
+            // evidence must still be rejected by the independent checks.
+            f.write_authority()?;
             assert!(f.check().is_err(), "change {change}");
         }
         Ok(())
     }
 
     #[test]
-    fn rejects_expiry_revocation_and_generation_rollback() -> Result<()> {
+    fn rejects_revocation_and_older_approval_after_restart() -> Result<()> {
         let mut f = Fixture::new()?;
         let policy = f.policy()?;
         let first = policy.check(&f.expected, 100)?;
-        assert!(policy.check(&f.expected, 1000).is_err());
+        // The static approval has no expiration time.
+        assert_eq!(policy.check(&f.expected, 1_000_000)?.generation, 1);
         f.expected.minimum_generation = 2;
         assert!(policy.check(&f.expected, 100).is_err());
         f.expected.minimum_generation = 1;
+        let original = encoded(&f.approval);
         f.approval["generation"] = json!(2);
         f.approval["state"] = json!("revoked");
         f.write("approval.json", &encoded(&f.approval))?;
+        f.write_authority()?;
         assert!(policy.check(&f.expected, 100).is_err());
-        f.approval["generation"] = json!(1);
+        // Restoring the old deployment cannot change the independent state,
+        // including after the verifier itself is recreated.
+        f.write("approval.json", &original)?;
+        assert!(policy.check(&f.expected, 100).is_err());
+        assert!(f.policy()?.check(&f.expected, 100).is_err());
+        f.approval["generation"] = json!(3);
         f.approval["state"] = json!("active");
         f.write("approval.json", &encoded(&f.approval))?;
-        assert!(policy.check(&f.expected, 100).is_err());
-        f.approval["generation"] = json!(3);
-        f.write("approval.json", &encoded(&f.approval))?;
+        f.write_authority()?;
         let replacement = policy.check(&f.expected, 100)?;
         assert!(replacement.generation > first.generation);
         // An independent durable floor rejects a restored old approval after restart.
@@ -803,18 +854,38 @@ mod tests {
     }
 
     #[test]
+    fn independent_authority_revokes_without_replacing_the_approval() -> Result<()> {
+        let f = Fixture::new()?;
+        let policy = f.policy()?;
+        assert!(policy.check(&f.expected, 100).is_ok());
+        let approval = fs::read(f.root.join("release/approval.json"))?;
+        let record = json!({
+            "generation": 1,
+            "sha256": hex::encode(hash_bytes(&approval)),
+            "state": "revoked"
+        });
+        fs::write(f.root.join("authority/baseline.json"), encoded(&record))?;
+        let error = policy.check(&f.expected, 100).err().unwrap();
+        assert!(error.to_string().contains("revoked"));
+        assert!(f.policy()?.check(&f.expected, 100).is_err());
+        assert_eq!(fs::read(f.root.join("release/approval.json"))?, approval);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_equal_generation_equivocation_and_unprotected_files() -> Result<()> {
         let mut f = Fixture::new()?;
         let policy = f.policy()?;
         policy.check(&f.expected, 100)?;
-        f.approval["expires_ms"] = json!(900);
+        f.approval["issued_ms"] = json!(11);
         f.write("approval.json", &encoded(&f.approval))?;
         assert!(policy.check(&f.expected, 100).is_err());
-        f.approval["expires_ms"] = json!(1000);
+        assert!(f.policy()?.check(&f.expected, 100).is_err());
+        f.approval["issued_ms"] = json!(10);
         f.write("approval.json", &encoded(&f.approval))?;
-        assert!(policy.check(&f.expected, 100).is_err());
+        assert!(policy.check(&f.expected, 100).is_ok());
 
-        let file = f.root.join("attestation.sig");
+        let file = f.root.join("release/attestation.sig");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o622))?;
         assert!(f.check().is_err());
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
@@ -822,6 +893,83 @@ mod tests {
         fs::rename(&file, &backup)?;
         std::os::unix::fs::symlink(&backup, &file)?;
         assert!(f.check().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn authority_must_exist_be_protected_and_match_every_field() -> Result<()> {
+        let f = Fixture::new()?;
+        let policy = f.policy()?;
+        let authority = f.root.join("authority/baseline.json");
+        let approved = fs::read(&authority)?;
+        for invalid in [
+            json!({"generation": 0, "state": "active", "sha256": "00".repeat(32)}),
+            json!({"generation": 2, "state": "active", "sha256": hex::encode(hash_bytes(&encoded(&f.approval)))}),
+            json!({"generation": 1, "state": "revoked", "sha256": hex::encode(hash_bytes(&encoded(&f.approval)))}),
+            json!({"generation": 1, "state": "active", "sha256": "FF".repeat(32)}),
+            json!({"generation": 1, "state": "active", "sha256": hex::encode(hash_bytes(&encoded(&f.approval))), "extra": true}),
+        ] {
+            fs::write(&authority, encoded(&invalid))?;
+            assert!(policy.check(&f.expected, 100).is_err());
+        }
+        fs::write(&authority, &approved)?;
+        assert!(policy.check(&f.expected, 100).is_ok());
+        fs::set_permissions(&authority, fs::Permissions::from_mode(0o622))?;
+        assert!(policy.check(&f.expected, 100).is_err());
+        fs::set_permissions(&authority, fs::Permissions::from_mode(0o600))?;
+        let hardlink = f.root.join("other-authority.json");
+        fs::hard_link(&authority, &hardlink)?;
+        assert!(policy.check(&f.expected, 100).is_err());
+        fs::remove_file(&hardlink)?;
+        let backup = f.root.join("authority-backup.json");
+        fs::rename(&authority, &backup)?;
+        std::os::unix::fs::symlink(&backup, &authority)?;
+        assert!(policy.check(&f.expected, 100).is_err());
+        fs::remove_file(&authority)?;
+        assert!(policy.check(&f.expected, 100).is_err());
+        assert!(
+            !authority.exists(),
+            "consumer must never create authority state"
+        );
+        fs::remove_dir(f.root.join("authority"))?;
+        // A missing authority cannot prevent construction of the verifier.
+        // It still denies each attempt to use the baseline.
+        assert!(f.policy()?.check(&f.expected, 100).is_err());
+        assert!(!f.root.join("authority").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn approval_and_authority_must_use_separate_directories() -> Result<()> {
+        let f = Fixture::new()?;
+        let release = f.root.join("release");
+        assert!(BaselinePolicy::open_owned(&release, &release, f.root.metadata()?.uid()).is_err());
+        assert!(BaselinePolicy::open(&release, uuid::Uuid::nil()).is_err());
+        let service = uuid::Uuid::from_u128(123);
+        let policy = BaselinePolicy::open(&release, service)?;
+        assert_eq!(
+            policy.authority_directory,
+            Path::new("/var/lib/nahwa-verifier/authority").join(service.to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approval_issuance_must_not_be_in_the_future_or_use_the_old_format() -> Result<()> {
+        let mut f = Fixture::new()?;
+        assert!(f.check().is_ok());
+        for (field, value) in [
+            ("issued_ms", json!(101)),
+            ("format", json!("nahwa.os-baseline-approval/1")),
+            ("expires_ms", json!(1000)),
+        ] {
+            let original = f.approval.clone();
+            f.approval[field] = value;
+            f.write("approval.json", &encoded(&f.approval))?;
+            f.write_authority()?;
+            assert!(f.check().is_err());
+            f.approval = original;
+        }
         Ok(())
     }
 }
