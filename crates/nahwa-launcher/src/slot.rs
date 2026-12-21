@@ -49,11 +49,10 @@ where
 {
     ensure!(drained && !poisoned, "accelerator cleanup not confirmed");
     local().await?;
-    let result = remote().await;
-    if result.is_err() {
-        checkpoint();
-    }
-    result
+    // Attempt to record the local cleanup before requesting remote release.
+    // A stored candidate covers either reply outcome but grants no restart.
+    checkpoint();
+    remote().await
 }
 
 // Called only in a blocking worker, while the per-device flock is held.
@@ -338,8 +337,8 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn only_unacknowledged_release_after_local_success_is_checkpointed() {
-        use std::cell::Cell;
+    async fn release_checkpoints_only_after_local_success_and_before_remote() {
+        use std::cell::{Cell, RefCell};
         let local_called = Cell::new(false);
         let remote_called = Cell::new(false);
         let checkpointed = Cell::new(false);
@@ -378,32 +377,52 @@ mod tests {
         assert!(!remote_called.get());
         assert!(!checkpointed.get());
 
+        let order = RefCell::new(Vec::new());
         let result = finish_release(
             true,
             false,
-            || async { Ok(()) },
             || async {
+                order.borrow_mut().push("local");
+                Ok(())
+            },
+            || async {
+                order.borrow_mut().push("remote");
                 remote_called.set(true);
                 Err::<(), _>(anyhow!("remote acknowledgement lost"))
             },
-            || checkpointed.set(true),
+            || {
+                order.borrow_mut().push("checkpoint");
+                checkpointed.set(true)
+            },
         )
         .await;
         assert!(result.is_err());
         assert!(remote_called.get());
         assert!(checkpointed.get());
+        assert_eq!(*order.borrow(), ["local", "checkpoint", "remote"]);
 
         checkpointed.set(false);
+        order.borrow_mut().clear();
         finish_release(
             true,
             false,
-            || async { Ok(()) },
-            || async { Ok(()) },
-            || checkpointed.set(true),
+            || async {
+                order.borrow_mut().push("local");
+                Ok(())
+            },
+            || async {
+                order.borrow_mut().push("remote");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("checkpoint");
+                checkpointed.set(true)
+            },
         )
         .await
         .unwrap();
-        assert!(!checkpointed.get());
+        assert!(checkpointed.get());
+        assert_eq!(*order.borrow(), ["local", "checkpoint", "remote"]);
     }
 
     #[test]

@@ -611,8 +611,8 @@ pub(crate) fn release_notice(root: &Path, deployment: &Path) -> Result<()> {
 }
 
 /// Checkpoint an observed Guest exit only after integrity-checked drain and
-/// local slot release, if the remote release acknowledgement is unavailable.
-/// This candidate is not sufficient to authorize an automatic restart.
+/// local slot release, before requesting the remote release. This candidate
+/// is not sufficient to authorize an automatic restart.
 pub(crate) fn stage_recovery(root: &Path, deployment: &Path, lease: Lease) -> Result<()> {
     let ticket = operation_ticket(root, deployment)?;
     let record = RecoveryRecord {

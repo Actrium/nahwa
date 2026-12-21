@@ -185,6 +185,12 @@ struct Delivery {
 }
 
 #[cfg(target_os = "linux")]
+struct ApprovedWorkload {
+    grant: Vec<u8>,
+    deployment: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
 impl Delivery {
     fn parse(raw: &[u8]) -> Result<Self> {
         let delivery: Self = serde_json::from_slice(raw)?;
@@ -204,20 +210,15 @@ impl Delivery {
         pool: Uuid,
         now: u64,
         key: &VerifyingKey,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<ApprovedWorkload>> {
         let (Some(workload), Some(deployment)) = (&self.workload, &self.deployment) else {
             return Ok(None);
         };
-        let workload = verify_workload(
-            storage,
-            signed_storage,
-            &STANDARD.decode(workload)?,
-            now,
-            key,
-        )?;
+        let grant = STANDARD.decode(workload)?;
+        let workload = verify_workload(storage, signed_storage, &grant, now, key)?;
         let deployment = STANDARD.decode(deployment)?;
         verify_deployment(&workload, &deployment, pool, now)?;
-        Ok(Some(deployment))
+        Ok(Some(ApprovedWorkload { grant, deployment }))
     }
 }
 
@@ -307,15 +308,20 @@ pub(super) fn verify_delivery(activate: bool) -> Result<()> {
     let now = boot::now()?;
     let storage_bytes = STANDARD.decode(&delivery.storage)?;
     let storage = verify_storage(&storage_bytes, &boot::root_hash()?, pool, &agent, now, &key)?;
-    current(&storage, &storage_bytes, None)?;
+    let workload = if activate {
+        None
+    } else {
+        delivery.workload(&storage, &storage_bytes, pool, now, &key)?
+    };
+    current(
+        &storage,
+        &storage_bytes,
+        workload.as_ref().map(|workload| workload.grant.as_slice()),
+    )?;
     crate::volume::probe_authorized(&storage.volume)?;
     if activate {
         enrollment::promote_storage(&storage, pool, &agent, &storage_bytes)?;
     } else {
-        delivery.workload(&storage, &storage_bytes, pool, now, &key)?;
-        if let Some(encoded) = delivery.workload {
-            current(&storage, &storage_bytes, Some(&STANDARD.decode(encoded)?))?;
-        }
         println!("ACTRIUM_POOL_AUTHORIZATION_VERIFIED");
     }
     Ok(())
@@ -338,19 +344,15 @@ pub(super) fn verify_broker(service: Uuid, expected: Option<&str>) -> Result<()>
     );
     let storage = verify_storage(&active, &boot::root_hash()?, pool, &agent, now, &key)?;
     ensure!(storage.service == Some(service), "wrong Broker scope");
-    let deployment = delivery
+    let workload = delivery
         .workload(&storage, &active, pool, now, &key)?
         .context("workload grant required")?;
     ensure!(
-        enrollment::read_deployment(&root)? == deployment
-            && expected.is_none_or(|pin| pin == digest(&deployment)),
+        enrollment::read_deployment(&root)? == workload.deployment
+            && expected.is_none_or(|pin| pin == digest(&workload.deployment)),
         "installed deployment differs from the authorized deployment"
     );
-    current(
-        &storage,
-        &active,
-        Some(&STANDARD.decode(delivery.workload.context("missing workload")?)?),
-    )
+    current(&storage, &active, Some(&workload.grant))
 }
 
 #[cfg(target_os = "linux")]
@@ -414,10 +416,8 @@ pub(super) fn verify_local(storage_only: bool) -> Result<()> {
         boot::now()?,
         &key,
     )?;
-    current(&storage, &storage_bytes, None)?;
-    crate::volume::probe_authorized(&storage.volume)?;
-    if storage_only {
-        println!("ACTRIUM_STORAGE_GRANT_VERIFIED");
+    let signed_workload = if storage_only {
+        None
     } else {
         let signed_workload = read("workload.json", MAX_ENVELOPE as u64)?;
         let workload = verify_workload(
@@ -433,7 +433,13 @@ pub(super) fn verify_local(storage_only: bool) -> Result<()> {
             pool,
             boot::now()?,
         )?;
-        current(&storage, &storage_bytes, Some(&signed_workload))?;
+        Some(signed_workload)
+    };
+    current(&storage, &storage_bytes, signed_workload.as_deref())?;
+    crate::volume::probe_authorized(&storage.volume)?;
+    if storage_only {
+        println!("ACTRIUM_STORAGE_GRANT_VERIFIED");
+    } else {
         println!("ACTRIUM_GRANTS_VERIFIED");
     }
     Ok(())

@@ -16,28 +16,54 @@ use std::{
 const AUTHORITY_CACHE: Duration = Duration::from_secs(5);
 const AUTHORITY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Cache only a recent successful observation from the authority. Failed
-/// checks erase the cached observation before returning an error.
+/// Cache only a recent successful observation from the authority. Any failed
+/// local or remote check permanently fences this launch instance.
 #[derive(Default)]
-struct CurrentAuthority(Mutex<Option<Instant>>);
+struct CurrentAuthority(Mutex<AuthorityState>);
+
+#[derive(Default)]
+enum AuthorityState {
+    #[default]
+    Unchecked,
+    Fresh(Instant),
+    Fenced,
+}
 
 impl CurrentAuthority {
-    fn check(&self, force: bool, verify: impl FnOnce() -> Result<()>) -> Result<()> {
-        let mut last = self
+    fn check(
+        &self,
+        force: bool,
+        mut check_local: impl FnMut() -> Result<()>,
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let mut state = self
             .0
             .lock()
             .map_err(|_| anyhow::anyhow!("authority cache poisoned"))?;
-        if !force && last.is_some_and(|at| at.elapsed() < AUTHORITY_CACHE) {
+        ensure!(
+            !matches!(*state, AuthorityState::Fenced),
+            "current authorization permanently lost"
+        );
+        // Set the terminal state before either check. A failure must not be
+        // hidden by a later cached hit or an independently successful retry.
+        let previous = std::mem::replace(&mut *state, AuthorityState::Fenced);
+        check_local()?;
+        if let AuthorityState::Fresh(at) = previous
+            && !force
+            && at.elapsed() < AUTHORITY_CACHE
+        {
+            *state = AuthorityState::Fresh(at);
             return Ok(());
         }
-        *last = None;
         let start = Instant::now();
         verify()?;
+        // The assignment can change while the online check is in flight.
+        check_local()?;
         ensure!(
             start.elapsed() < AUTHORITY_CACHE,
             "authority check timed out"
         );
-        *last = Some(start);
+        *state = AuthorityState::Fresh(start);
         Ok(())
     }
 }
@@ -186,18 +212,19 @@ fn signed_files(root: &Path) -> Result<[[u8; 32]; 4]> {
     ])
 }
 
-fn check_current(root: &Path, service: Uuid, expected: &[[u8; 32]; 4]) -> Result<()> {
+fn check_local_authorization(root: &Path, service: Uuid, expected: &[[u8; 32]; 4]) -> Result<()> {
     ensure!(
         root == Path::new("/data").join(format!("nahwa-{}", service.simple()))
             && signed_files(root)? == *expected,
         "local authorization changed"
     );
-    verify_current(service, &expected[1])?;
-    ensure!(
-        signed_files(root)? == *expected,
-        "local authorization changed"
-    );
     Ok(())
+}
+
+fn check_current(root: &Path, service: Uuid, expected: &[[u8; 32]; 4]) -> Result<()> {
+    check_local_authorization(root, service, expected)?;
+    verify_current(service, &expected[1])?;
+    check_local_authorization(root, service, expected)
 }
 fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
     fs::create_dir(path)?;
@@ -317,7 +344,7 @@ impl Boot {
             profile,
         } = authorize(root, service, &asp)?;
         let authority = CurrentAuthority::default();
-        authority.check(true, || check_current(root, service, &files))?;
+        authority.check(true, || Ok(()), || check_current(root, service, &files))?;
         let control = root.join("control");
         let key = SigningKey::from_bytes(
             read(&control.join("launcher.key"), 32, true)?
@@ -394,17 +421,21 @@ impl Boot {
     }
 
     fn check_with_freshness(&self, force: bool) -> Result<()> {
-        let (service, operation, revision, _) = control::assignment(&self.root, &self.snapshot)?;
-        ensure!(
-            service == self.deployment.service
-                && operation == self.operation
-                && revision == self.revision
-                && signed_files(&self.root)? == self.signed_files,
-            "operation superseded"
-        );
-        self.authority.check(force, || {
-            check_current(&self.root, service, &self.signed_files)
-        })
+        self.authority.check(
+            force,
+            || {
+                let (service, operation, revision, _) =
+                    control::assignment(&self.root, &self.snapshot)?;
+                ensure!(
+                    service == self.deployment.service
+                        && operation == self.operation
+                        && revision == self.revision,
+                    "operation superseded"
+                );
+                check_local_authorization(&self.root, service, &self.signed_files)
+            },
+            || verify_current(self.deployment.service, &self.signed_files[1]),
+        )
     }
 
     /// Keep checking while long-running operations are awaiting their peers.
@@ -612,19 +643,89 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         };
-        authority.check(false, success)?;
-        authority.check(false, success)?;
+        authority.check(false, || Ok(()), success)?;
+        authority.check(false, || Ok(()), success)?;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        assert!(authority.check(true, || anyhow::bail!("revoked")).is_err());
-        assert!(authority.check(false, || anyhow::bail!("offline")).is_err());
-        authority.check(false, success)?;
+        authority.check(true, || Ok(()), success)?;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-        *authority.0.lock().unwrap() = Instant::now().checked_sub(AUTHORITY_CACHE);
-        authority.check(false, success)?;
+        *authority.0.lock().unwrap() =
+            AuthorityState::Fresh(Instant::now().checked_sub(AUTHORITY_CACHE).unwrap());
+        authority.check(false, || Ok(()), success)?;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         Ok(())
+    }
+
+    #[test]
+    fn failed_checks_permanently_fence_the_launch() -> Result<()> {
+        for local_failure in [false, true] {
+            let authority = CurrentAuthority::default();
+            authority.check(false, || Ok(()), || Ok(()))?;
+            let error = authority
+                .check(
+                    !local_failure,
+                    || {
+                        if local_failure {
+                            anyhow::bail!("operation superseded");
+                        }
+                        Ok(())
+                    },
+                    || anyhow::bail!("revoked"),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if local_failure {
+                    "operation superseded"
+                } else {
+                    "revoked"
+                }
+            );
+            for force in [false, true] {
+                let error = authority.check(force, || Ok(()), || Ok(())).unwrap_err();
+                assert_eq!(error.to_string(), "current authorization permanently lost");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn assignment_change_during_online_check_fences_without_caching_success() {
+        let authority = CurrentAuthority::default();
+        let checks = AtomicUsize::new(0);
+        let error = authority
+            .check(
+                true,
+                || {
+                    if checks.fetch_add(1, Ordering::SeqCst) != 0 {
+                        anyhow::bail!("operation superseded");
+                    }
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "operation superseded");
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        assert!(authority.check(false, || Ok(()), || Ok(())).is_err());
+    }
+
+    #[test]
+    fn late_success_is_never_cached_or_reused() {
+        let authority = CurrentAuthority::default();
+        let error = authority
+            .check(
+                true,
+                || Ok(()),
+                || {
+                    thread::sleep(AUTHORITY_CACHE);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "authority check timed out");
+        assert!(authority.check(false, || Ok(()), || Ok(())).is_err());
     }
 
     #[test]
@@ -639,11 +740,15 @@ mod tests {
                 thread::spawn(move || {
                     barrier.wait();
                     authority
-                        .check(false, || {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            thread::sleep(Duration::from_millis(10));
-                            Ok(())
-                        })
+                        .check(
+                            false,
+                            || Ok(()),
+                            || {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                thread::sleep(Duration::from_millis(10));
+                                Ok(())
+                            },
+                        )
                         .unwrap();
                 })
             })
@@ -652,6 +757,49 @@ mod tests {
             worker.join().unwrap();
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn queued_checks_cannot_revive_a_failed_authority() {
+        let authority = Arc::new(CurrentAuthority::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let first = {
+            let authority = authority.clone();
+            thread::spawn(move || {
+                authority.check(
+                    true,
+                    || Ok(()),
+                    || {
+                        started.send(()).unwrap();
+                        paused.recv().unwrap();
+                        anyhow::bail!("revoked")
+                    },
+                )
+            })
+        };
+        waiting.recv().unwrap();
+        let second = {
+            let (authority, calls) = (authority.clone(), calls.clone());
+            thread::spawn(move || {
+                authority.check(
+                    false,
+                    || Ok(()),
+                    || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+            })
+        };
+        resume.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap_err().to_string(), "revoked");
+        assert_eq!(
+            second.join().unwrap().unwrap_err().to_string(),
+            "current authorization permanently lost"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
