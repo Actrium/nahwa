@@ -43,9 +43,18 @@ fn main() -> std::process::ExitCode {
         };
         if let Some(service) = service
             && args.next().is_none()
-            && grants::verify_broker(service, expected.as_deref()).is_ok()
         {
-            return std::process::ExitCode::SUCCESS;
+            return match grants::verify_broker(service, expected.as_deref()) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("ACTRIUM_WORKLOAD_GRANT_REJECTED");
+                    if expected.is_some() {
+                        grants::current_failure_exit(&error)
+                    } else {
+                        std::process::ExitCode::FAILURE
+                    }
+                }
+            };
         }
         eprintln!("ACTRIUM_WORKLOAD_GRANT_REJECTED");
         return std::process::ExitCode::FAILURE;

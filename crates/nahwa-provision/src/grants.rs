@@ -439,6 +439,57 @@ pub(super) fn verify_local(storage_only: bool) -> Result<()> {
     Ok(())
 }
 
+// Stable diagnostic exit codes for the Launcher's verify-current subprocess.
+// None of these outcomes permits offline authorization.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum CurrentFailure {
+    Deadline = 20,
+    NoAuthenticatedResponse = 21,
+    AuthorityUnavailable = 22,
+    AuthorityDenied = 23,
+    InvalidReply = 24,
+    InterruptedReply = 25,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for CurrentFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Deadline => "live authorization deadline exceeded",
+            Self::NoAuthenticatedResponse => "no authenticated authority response",
+            Self::AuthorityUnavailable => "authenticated authority unavailable",
+            Self::AuthorityDenied => "authority did not confirm current authorization",
+            Self::InvalidReply => "invalid live authorization reply",
+            Self::InterruptedReply => "authenticated authority reply interrupted",
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for CurrentFailure {}
+
+#[cfg(target_os = "linux")]
+fn require_authority_status(status: reqwest::StatusCode) -> Result<()> {
+    match status {
+        reqwest::StatusCode::OK => Ok(()),
+        reqwest::StatusCode::BAD_GATEWAY
+        | reqwest::StatusCode::SERVICE_UNAVAILABLE
+        | reqwest::StatusCode::GATEWAY_TIMEOUT => Err(CurrentFailure::AuthorityUnavailable.into()),
+        _ => Err(CurrentFailure::AuthorityDenied.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn current_failure_exit(error: &anyhow::Error) -> std::process::ExitCode {
+    std::process::ExitCode::from(
+        error
+            .downcast_ref::<CurrentFailure>()
+            .map_or(1, |kind| *kind as u8),
+    )
+}
+
 /// Neither a persisted delivery nor a restored local watermark supplies freshness.
 #[cfg(target_os = "linux")]
 pub(super) fn current(storage: &Storage, raw: &[u8], workload: Option<&[u8]>) -> Result<()> {
@@ -481,30 +532,64 @@ pub(super) fn current(storage: &Storage, raw: &[u8], workload: Option<&[u8]>) ->
                 .header("Content-Type", "application/json")
                 .body(body)
                 .send()
-                .await?;
+                .await
+                .map_err(|_| CurrentFailure::NoAuthenticatedResponse)?;
+            require_authority_status(response.status())?;
             ensure!(
-                response.status() == reqwest::StatusCode::OK
-                    && response.content_length() == Some(64),
-                "current authorization denied"
+                response.content_length() == Some(64),
+                CurrentFailure::InvalidReply
             );
             let mut result = Vec::with_capacity(64);
-            while let Some(chunk) = response.chunk().await? {
-                ensure!(chunk.len() <= 64 - result.len(), "oversized status");
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| CurrentFailure::InterruptedReply)?
+            {
+                ensure!(
+                    chunk.len() <= 64 - result.len(),
+                    CurrentFailure::InvalidReply
+                );
                 result.extend_from_slice(&chunk);
             }
-            ensure!(result == nonce.as_bytes(), "stale status response");
+            ensure!(result == nonce.as_bytes(), CurrentFailure::InvalidReply);
             Ok::<(), anyhow::Error>(())
         })
         .await
     });
     runtime.shutdown_background();
-    result.context("authority timeout")?
+    result.map_err(|_| CurrentFailure::Deadline)?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn classify_authenticated_authority_status_without_granting_access() {
+        use reqwest::StatusCode;
+        assert!(require_authority_status(StatusCode::OK).is_ok());
+        for status in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::CONFLICT,
+        ] {
+            let error = require_authority_status(status).unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&CurrentFailure::AuthorityDenied));
+        }
+        for status in [
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            let error = require_authority_status(status).unwrap_err();
+            assert_eq!(
+                error.downcast_ref(),
+                Some(&CurrentFailure::AuthorityUnavailable)
+            );
+        }
+    }
     use serde_json::{Value, json};
 
     #[test]

@@ -74,7 +74,18 @@ fn run_current(
         match child.try_wait() {
             Ok(Some(status)) => {
                 ensure!(start.elapsed() < timeout, "current authorization timed out");
-                ensure!(status.success(), "current authorization refused");
+                ensure!(
+                    status.success(),
+                    match status.code() {
+                        Some(20) => "live authorization deadline exceeded",
+                        Some(21) => "no authenticated authority response",
+                        Some(22) => "authenticated authority unavailable",
+                        Some(23) => "authority did not confirm current authorization",
+                        Some(24) => "invalid live authorization reply",
+                        Some(25) => "authenticated authority reply interrupted",
+                        _ => "current authorization refused",
+                    }
+                );
                 return Ok(());
             }
             Ok(None) if start.elapsed() < timeout => {
@@ -665,16 +676,26 @@ mod tests {
             &deployment_sha256,
             Duration::from_secs(1),
         )?;
-        std::fs::write(&program, "#!/bin/sh\nexit 1\n")?;
-        assert!(
-            run_current(
+        for (code, reason) in [
+            (1, "current authorization refused"),
+            (20, "live authorization deadline exceeded"),
+            (21, "no authenticated authority response"),
+            (22, "authenticated authority unavailable"),
+            (23, "authority did not confirm current authorization"),
+            (24, "invalid live authorization reply"),
+            (25, "authenticated authority reply interrupted"),
+            (255, "current authorization refused"),
+        ] {
+            std::fs::write(&program, format!("#!/bin/sh\necho ok\nexit {code}\n"))?;
+            let error = run_current(
                 &program,
                 service,
                 &deployment_sha256,
-                Duration::from_secs(1)
+                Duration::from_secs(1),
             )
-            .is_err()
-        );
+            .unwrap_err();
+            assert_eq!(error.to_string(), reason);
+        }
         std::fs::write(&program, "#!/bin/sh\nexec /bin/sleep 5\n")?;
         let start = Instant::now();
         assert!(
