@@ -182,7 +182,7 @@ impl Client {
     pub async fn call(&self, op: &str, payload: Value) -> Result<Value> {
         let timeout = match op {
             "registration" | "evidence" => LONG,
-            "challenge" | "ready" | "current" | "invalidate" => NORMAL,
+            "challenge" | "ready" | "current" | "receipt" | "invalidate" => NORMAL,
             _ => anyhow::bail!("invalid launcher operation"),
         };
         self.exchange(op, payload, timeout).await
@@ -269,7 +269,10 @@ impl Client {
         op: &str,
     ) -> Result<(VerifiedSlot, Lease)> {
         ensure!(
-            matches!(op, "acquire" | "status" | "renew" | "revoke" | "quarantine"),
+            matches!(
+                op,
+                "acquire" | "status" | "revoke" | "fence-generation" | "quarantine"
+            ),
             "invalid observation operation"
         );
         self.slot(a, previous, op, None).await
@@ -333,17 +336,17 @@ impl Client {
         let slot = lookup.verify(&observation, &signature)?;
         let lease = observation.lease;
         ensure!(
-            observation.revoked == matches!(op, "revoke" | "release" | "quarantine"),
+            observation.revoked
+                == matches!(op, "revoke" | "fence-generation" | "release" | "quarantine"),
             "unexpected accelerator state"
         );
         if let Some(old) = previous {
-            if op == "renew" {
+            if matches!(op, "status" | "fence-generation") {
                 ensure!(
                     lease.generation == old.generation
-                        && lease.issued_at_ms > old.issued_at_ms
-                        && lease.expires_at_ms > old.expires_at_ms
-                        && now_ms() < old.expires_at_ms,
-                    "invalid accelerator renewal"
+                        && lease.issued_at_ms >= old.issued_at_ms
+                        && lease.expires_at_ms >= old.expires_at_ms,
+                    "changed accelerator generation"
                 );
             } else {
                 ensure!(lease == old, "changed accelerator lease");

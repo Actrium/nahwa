@@ -159,7 +159,9 @@ pub async fn reconcile(root: &Path, lease_file: &Path) -> Result<()> {
     let assignment = assignment(&approved, &lease)?;
     let profile = private(&ctrl.join("release/profile.json"), 512 * 1024)?;
     let client = Client::from_profile(&approved, &profile, secret)?;
-    let (revoked, _) = client.observe(&assignment, Some(lease), "revoke").await?;
+    let (revoked, lease) = client
+        .observe(&assignment, Some(lease), "fence-generation")
+        .await?;
     let worker = root.to_owned();
     tokio::task::spawn_blocking(move || revoked.recover(|| drained(&worker, &lease))).await??;
     ensure!(

@@ -84,7 +84,13 @@ minimum generation at or above that trusted floor. Any temporary mismatch during
 an update denies approval.
 
 In the corresponding Loran `[services.verifier.runtime_assurance]`
-configuration, set `baseline_status_port = 29445`. Keep the compute status
+configuration, set `asp_store` to the existing ASP placement database and
+`baseline_status_port = 29445`. The compute authority stores runtime
+admissions in the same database so publication is serialized with GPU
+fencing. Preserve the previous records for audit and start a new runtime
+generation after draining the old deployment.
+
+Keep the compute status
 endpoint on loopback and outside the public reverse proxy. Discovery obtains
 a fresh signed status for the current runtime grant on each query. A
 replaced, unavailable or revoked approval suppresses the next result. A client

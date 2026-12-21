@@ -218,7 +218,6 @@ pub(super) async fn serve(
             .map(Arc::new)
         })
         .transpose()?;
-    let records = root.join("records");
     let appraisal = root.join("appraisal");
     match fs::DirBuilder::new().mode(0o700).create(&appraisal) {
         Ok(()) => {}
@@ -260,9 +259,6 @@ pub(super) async fn serve(
     let identities = pool()
         .connect_with(conn(&authority_dir.join("state/loran.db")).read_only(true))
         .await?;
-    let ledger = pool()
-        .connect_with(conn(&records.join("compute.sqlite")).create_if_missing(true))
-        .await?;
     let asp_path = authority_dir.join("state/asp/asp.sqlite3");
     ensure!(asp_path.symlink_metadata()?.is_file(), "missing ASP state");
     let asp = Arc::new(Store::open_existing(&asp_path)?);
@@ -278,7 +274,6 @@ pub(super) async fn serve(
         provider,
         asp,
         identities,
-        records: ledger,
         allow_development_credentials: development,
     };
     let router = match baseline {

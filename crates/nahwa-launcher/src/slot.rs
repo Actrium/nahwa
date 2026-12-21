@@ -1,7 +1,6 @@
 //! Keep the signed ASP grant and host lock together through teardown.
 //! Dropping a live slot stops the watcher but leaves durable quarantine.
 use crate::authority::{Cleanup, Client};
-use actr_protocol::verifier::now_ms;
 use anyhow::{Context, Result, anyhow, ensure};
 use asp_protocol::accelerator::Lease;
 #[cfg(target_os = "linux")]
@@ -21,18 +20,6 @@ use tokio::{
 };
 
 const INTERVAL: Duration = Duration::from_secs(7);
-// Leave one full minute for scheduling, authority latency and local I/O
-// before the five-minute renewal margin.
-const RENEW_MS: u64 = 6 * 60_000;
-
-fn operation(expires_ms: u64, now: u64) -> Result<&'static str> {
-    ensure!(now < expires_ms, "accelerator lease expired");
-    Ok(if expires_ms - now <= RENEW_MS {
-        "renew"
-    } else {
-        "status"
-    })
-}
 
 async fn finish_release<T, L, LocalFuture, F, Fut>(
     drained: bool,
@@ -99,9 +86,6 @@ pub(crate) fn idle() -> Result<String> {
 struct State {
     active: ActiveSlot,
     lease: Lease,
-    // Do not release an old token if the authority committed a renewal
-    // but its reply was lost.
-    renewing: bool,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -113,20 +97,17 @@ fn lock(state: &Shared) -> Result<std::sync::MutexGuard<'_, State>> {
 }
 
 async fn refresh(client: &Client, assignment: &Assignment, state: &Shared) -> Result<()> {
-    let (prior, op) = {
+    let prior = {
         let mut state = lock(state)?;
         state.active.check()?;
-        let op = operation(state.lease.expires_at_ms, now_ms())?;
-        state.renewing = op == "renew";
-        (state.lease, op)
+        state.lease
     };
-    // A concurrent local fence must be immediate. Finish an in-flight
-    // renewal so teardown always learns the last signed token.
-    let (observation, lease) = client.observe(assignment, Some(prior), op).await?;
+    // Only the appraised admission advances this generation's deadline.
+    let (observation, lease) = client.observe(assignment, Some(prior), "status").await?;
     let mut state = lock(state)?;
+    state.active.observe(observation)?;
     state.lease = lease;
-    state.renewing = false;
-    state.active.observe(observation)
+    Ok(())
 }
 
 async fn tick(timer: &mut Interval, stop: &mut watch::Receiver<bool>) -> bool {
@@ -203,11 +184,7 @@ impl Slot {
         };
         let generation = active.generation();
         let assignment = Arc::new(assignment);
-        let state = Arc::new(Mutex::new(State {
-            active,
-            lease,
-            renewing: false,
-        }));
+        let state = Arc::new(Mutex::new(State { active, lease }));
         let monitor = Monitor::start(start, client.clone(), assignment.clone(), state.clone());
         Ok(Self {
             monitor,
@@ -274,26 +251,16 @@ impl Slot {
         let joined = (&mut self.monitor.task).await;
         let state = Arc::into_inner(self.state).context("accelerator monitor still running")?;
         let poisoned = state.is_poisoned();
-        let State {
-            active,
-            mut lease,
-            renewing,
-        } = state.into_inner().unwrap_or_else(|e| e.into_inner());
+        let State { active, mut lease } = state.into_inner().unwrap_or_else(|e| e.into_inner());
         let client = &self.client;
         let assignment = &self.assignment;
         let result: Result<()> = async {
-            // Reconcile a lost renewal only to fence the same owner and
-            // generation. Never use the recovered token for running work.
-            if renewing
-                && let Ok((_, recovered)) = client.observe(assignment, None, "acquire").await
-            {
-                ensure!(
-                    recovered.generation == lease.generation,
-                    "changed accelerator generation"
-                );
-                lease = recovered;
-            }
-            let (revoked, _) = client.observe(assignment, Some(lease), "revoke").await?;
+            // Recover a newer token only by fencing the same owner and
+            // generation, including if a renewal response was lost.
+            let (revoked, fenced_lease) = client
+                .observe(assignment, Some(lease), "fence-generation")
+                .await?;
+            lease = fenced_lease;
             fenced?;
             joined.context("accelerator monitor failed")?;
             finish_release(
@@ -423,16 +390,6 @@ mod tests {
         .unwrap();
         assert!(checkpointed.get());
         assert_eq!(*order.borrow(), ["local", "checkpoint", "remote"]);
-    }
-
-    #[test]
-    fn renewal_precedes_the_five_minute_margin_and_never_revives_expiry() {
-        let expires = 30 * 60_000;
-        assert_eq!(operation(expires, 0).unwrap(), "status");
-        assert_eq!(operation(expires, 24 * 60_000).unwrap(), "renew");
-        assert_eq!(operation(expires, expires - 1).unwrap(), "renew");
-        assert!(operation(expires, expires).is_err());
-        assert!(operation(expires, expires + 1).is_err());
     }
 
     #[tokio::test]

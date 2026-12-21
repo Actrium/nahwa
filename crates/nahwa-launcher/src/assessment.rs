@@ -311,14 +311,25 @@ pub(crate) async fn request(
     relay.live()?;
     let digest = frame.digest();
     let launcher_signature = client.sign_evidence(&proof, digest)?;
-    let mut grant: Grant = serde_json::from_value(
-        client.call("evidence", json!({
+    let response = client
+        .call("evidence", json!({
             "instance":l.instance, "challenge":challenge, "challenge_signature":issued.signature,
             "actor_signature":actor.signature, "credential":actor.credential,
             "guest_signature":hex::encode(guest_signature),
             "launcher_signature":hex::encode(launcher_signature), "frame":STANDARD.encode(frame.encode())
-        })).await?
-    ).map_err(|_| anyhow!("invalid evidence response"))?;
+        })).await;
+    let response = match response {
+        Ok(response) => response,
+        Err(error) => client
+            .call(
+                "receipt",
+                json!({"instance":l.instance, "challenge":challenge, "id":challenge.id}),
+            )
+            .await
+            .with_context(|| format!("evidence response unavailable ({error})"))?,
+    };
+    let mut grant: Grant =
+        serde_json::from_value(response).map_err(|_| anyhow!("invalid evidence response"))?;
     input.verify_grant(&grant, &issued, &proof, digest, now_ms())?;
     let current: CurrentResult = serde_json::from_value(
         client
