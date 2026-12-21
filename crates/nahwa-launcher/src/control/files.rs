@@ -1,6 +1,6 @@
 //! Only fixed local paths cross the privilege boundary. Deployment bytes come
 //! from the untrusted Agent and are independently authenticated by the launcher.
-use super::{Cursor, Ready, Ticket};
+use super::{Cursor, Ready, RecoveryRecord, Ticket, check_recovery};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, openat};
 use serde::Serialize;
@@ -493,6 +493,54 @@ pub(super) fn require_release(root: &Path, t: &Ticket, invocation: &str) -> Resu
         "missing confirmed release"
     );
     Ok(())
+}
+
+fn recovery_marker(root: &Path, t: &Ticket) -> PathBuf {
+    snapshot_path(root, t).with_file_name("recovery-pending.json")
+}
+
+pub(super) fn recovery(root: &Path, t: &Ticket) -> Result<Option<RecoveryRecord>> {
+    let path = recovery_marker(root, t);
+    trusted_dir(path.parent().context("missing operation directory")?, true)?;
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(_) => {
+            let record: RecoveryRecord =
+                serde_json::from_slice(&read_root(&path, true, MAX_CONTROL)?)?;
+            check_recovery(t, &ready(root, t)?, &record)?;
+            let attempt = snapshot_path(root, t).with_file_name("gpu-attempt.json");
+            ensure!(
+                attempt.try_exists()?
+                    && gpu_invocation(root, t)?.as_deref() == Some(record.invocation.as_str()),
+                "recovery does not match the accelerator invocation"
+            );
+            Ok(Some(record))
+        }
+    }
+}
+
+pub(super) fn save_pending(root: &Path, t: &Ticket, record: &RecoveryRecord) -> Result<()> {
+    require_current(root, t)?;
+    check_recovery(t, &ready(root, t)?, record)?;
+    ensure!(
+        gpu_invocation(root, t)?.as_deref() == Some(record.invocation.as_str())
+            && snapshot_path(root, t)
+                .with_file_name("gpu-attempt.json")
+                .try_exists()?,
+        "recovery does not match the accelerator attempt"
+    );
+    if let Some(old) = recovery(root, t)? {
+        ensure!(
+            old.invocation == record.invocation
+                && old.reason == record.reason
+                && old.lease.owner == record.lease.owner
+                && old.lease.generation == record.lease.generation
+                && old.lease.issued_at_ms <= record.lease.issued_at_ms,
+            "recovery evidence changed"
+        );
+    }
+    save(&recovery_marker(root, t), record)
 }
 
 pub(super) fn clean(root: &Path, t: &Ticket) -> Result<()> {

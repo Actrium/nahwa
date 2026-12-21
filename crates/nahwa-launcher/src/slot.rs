@@ -202,6 +202,10 @@ impl Slot {
         self.generation
     }
 
+    pub(crate) fn lease_snapshot(&self) -> Result<Lease> {
+        Ok(lock(&self.state)?.lease)
+    }
+
     pub fn plan(&self) -> &DevicePlan {
         &self.plan
     }
@@ -240,7 +244,15 @@ impl Slot {
 
     /// Set drained only after verifying an empty cgroup, no remaining mounts,
     /// and successful explicit removal of all private nodes.
-    pub async fn shutdown(mut self, drained: bool) -> Result<()> {
+    pub async fn shutdown(self, drained: bool) -> Result<()> {
+        self.shutdown_with_checkpoint(drained, |_| {}).await
+    }
+
+    pub(crate) async fn shutdown_with_checkpoint(
+        mut self,
+        drained: bool,
+        checkpoint: impl FnOnce(Lease),
+    ) -> Result<()> {
         let fenced = self.fence();
         let joined = (&mut self.monitor.task).await;
         let state = Arc::into_inner(self.state).context("accelerator monitor still running")?;
@@ -264,6 +276,9 @@ impl Slot {
                 );
                 lease = recovered;
             }
+            // Preserve the final compare-and-swap token even when the drain
+            // remains quarantined. A checkpoint never grants device access.
+            checkpoint(lease);
             let (revoked, _) = client.observe(assignment, Some(lease), "revoke").await?;
             fenced?;
             joined.context("accelerator monitor failed")?;

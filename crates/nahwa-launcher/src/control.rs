@@ -7,6 +7,7 @@ mod unit;
 mod tests;
 
 use anyhow::{Context, Result, bail, ensure};
+use asp_protocol::accelerator::Lease;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -89,7 +90,7 @@ impl Ticket {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
     ticket: Ticket,
@@ -103,6 +104,49 @@ struct Ready {
     id: String,
     pid: u32,
     invocation: String,
+}
+
+/// Local cleanup input, not evidence that admission stayed current across an
+/// interrupted shutdown. Never forward this record as restart authorization.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryRecord {
+    ticket: Ticket,
+    invocation: String,
+    reason: ExitReason,
+    lease: Lease,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ExitReason {
+    UnexpectedGuestExit,
+}
+
+fn check_recovery(ticket: &Ticket, ready: &Ready, record: &RecoveryRecord) -> Result<()> {
+    let lease = &record.lease;
+    unit::check_notice(ticket, ready)?;
+    lease.validate()?;
+    ensure!(
+        record.ticket == *ticket
+            && ready.ticket == *ticket
+            && record.invocation == ready.invocation
+            && lease.owner.service_id == ticket.service
+            && lease.owner.operation_id == ticket.operation_id
+            && lease.owner.revision == ticket.revision
+            && record.reason == ExitReason::UnexpectedGuestExit,
+        "unrelated recovery evidence"
+    );
+    Ok(())
+}
+
+fn stopped_status(state: &unit::State, cursor: &Cursor) -> Result<String> {
+    ensure!(!state.live(), "workload is still active");
+    let service = cursor.ticket.service;
+    Ok(format!(
+        "Id=asp-workload@{service}.service\n{}",
+        state.display(service, false, false)
+    ))
 }
 
 struct Broker {
@@ -239,6 +283,53 @@ impl Broker {
         Ok(())
     }
 
+    async fn recovery_status(&self) -> Result<Option<String>> {
+        let _change = self.changes.lock().await;
+        let before = unit::show(self.service).await?;
+        if before.live() {
+            return Ok(None);
+        }
+        let Some(cursor) = files::current(&self.root)? else {
+            return Ok(None);
+        };
+        if cursor.ticket.service != self.service {
+            return Ok(None);
+        }
+        ensure!(
+            before == unit::show(self.service).await?,
+            "VM changed during recovery read"
+        );
+        ensure!(
+            files::current(&self.root)?.as_ref() == Some(&cursor),
+            "VM cursor changed during recovery read"
+        );
+        // Guest exit, even with a clean GPU, does not prove that admission
+        // remained unrevoked while cleanup was in progress.
+        Ok(Some(stopped_status(&before, &cursor)?))
+    }
+
+    async fn reconcile_recovery(&self) -> Result<()> {
+        let Ok(_change) = self.changes.try_lock() else {
+            return Ok(());
+        };
+        if unit::show(self.service).await?.live() {
+            return Ok(());
+        }
+        let Some(cursor) = files::current(&self.root)? else {
+            return Ok(());
+        };
+        if cursor.ticket.service != self.service {
+            return Ok(());
+        }
+        let Some(pending) = files::recovery(&self.root, &cursor.ticket)? else {
+            return Ok(());
+        };
+        if files::confirm_gpu_release(&self.root, &cursor.ticket).is_err() {
+            crate::recover::reconcile_automatic(&self.root, pending.lease).await?;
+        }
+        Ok(())
+    }
+
     async fn dispatch(&self, req: Request, uid: u32) -> Result<Value> {
         match req.action {
             Action::PackageStatus => {
@@ -265,6 +356,11 @@ impl Broker {
                 return Ok(json!({"ok": true, "id": id}));
             }
             Action::Status | Action::List => {
+                if req.action == Action::List
+                    && let Some(status) = self.recovery_status().await?
+                {
+                    return Ok(json!({"ok": true, "status": status}));
+                }
                 let state = unit::show(self.service).await?;
                 // A status line by itself is not an authenticated readiness record.
                 let trusted = state.running()
@@ -374,6 +470,16 @@ pub async fn serve(root: &Path, service: Uuid) -> Result<()> {
         starts: Semaphore::new(4),
     });
     let permits = Arc::new(Semaphore::new(24));
+    let reconciler = broker.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            // Cleanup never supplies restart authorization.
+            let _ = timeout(Duration::from_secs(90), reconciler.reconcile_recovery()).await;
+        }
+    });
     loop {
         tokio::select! {
             _ = refresh.tick() => {
@@ -493,6 +599,35 @@ pub(crate) fn gpu_attempt_notice(root: &Path, deployment: &Path) -> Result<()> {
 pub(crate) fn release_notice(root: &Path, deployment: &Path) -> Result<()> {
     let ticket = operation_ticket(root, deployment)?;
     files::save_release(root, &ticket, &std::env::var("INVOCATION_ID")?)
+}
+
+/// Checkpoint an observed Guest exit before cleanup, retaining the exact
+/// authority lease for safe reconciliation if cleanup is interrupted. This
+/// candidate is not sufficient to authorize an automatic restart.
+pub(crate) fn stage_recovery(root: &Path, deployment: &Path, lease: Lease) -> Result<()> {
+    let ticket = operation_ticket(root, deployment)?;
+    let record = RecoveryRecord {
+        ticket: ticket.clone(),
+        invocation: std::env::var("INVOCATION_ID")?,
+        reason: ExitReason::UnexpectedGuestExit,
+        lease,
+    };
+    files::save_pending(root, &ticket, &record)
+}
+
+pub(crate) fn require_pending_recovery(root: &Path, lease: &Lease) -> Result<()> {
+    let cursor = files::current(root)?.context("missing recovery cursor")?;
+    let pending = files::recovery(root, &cursor.ticket)?.context("missing recovery event")?;
+    ensure!(pending.lease == *lease, "recovery lease changed");
+    Ok(())
+}
+
+/// Called by broker reconciliation only after fresh authority confirmation.
+pub(crate) fn reconciled_recovery(root: &Path, lease: &Lease) -> Result<()> {
+    require_pending_recovery(root, lease)?;
+    let cursor = files::current(root)?.context("missing recovery cursor")?;
+    let pending = files::recovery(root, &cursor.ticket)?.context("missing recovery event")?;
+    files::save_release(root, &cursor.ticket, &pending.invocation)
 }
 
 fn operation_ticket(root: &Path, deployment: &Path) -> Result<Ticket> {

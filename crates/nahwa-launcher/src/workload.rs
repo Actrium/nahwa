@@ -287,14 +287,21 @@ struct Host<'a> {
     slot: &'a Slot,
     guest: &'a mut Guest,
 }
+
+fn unexpected_guest_exit(result: &Result<()>) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|error| error.is::<sandbox::UnexpectedGuestExit>())
+}
+
 impl Host<'_> {
     fn check(&mut self, b: &Boot) -> Result<()> {
         b.check()?;
         self.slot.check()?;
-        self.guest.check_live()?;
         self.runtime.check()?;
         self.volume.check()?;
         self.sandbox.live(self.devices)?;
+        self.guest.check_live()?;
         self.slot.check()
     }
     fn engine(&mut self, b: &Boot) -> Result<(u32, u64, u64)> {
@@ -366,11 +373,44 @@ pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
     if let Err(ref err) = result {
         eprintln!("Workload failed: {err:#}")
     }
+    let recovering = unexpected_guest_exit(&result)
+        && slot
+            .lease_snapshot()
+            .and_then(|lease| control::stage_recovery(&b.root, &b.snapshot, lease))
+            .is_ok();
     let drained = service.cleanup(&b, &slot).await;
-    let released = slot.shutdown(drained.is_ok()).await;
+    let released = slot
+        .shutdown_with_checkpoint(drained.is_ok(), |lease| {
+            if recovering && let Err(error) = control::stage_recovery(&b.root, &b.snapshot, lease) {
+                eprintln!("Recovery checkpoint was not persisted: {error}");
+            }
+        })
+        .await;
     drained?;
     released.context("release exclusive accelerator")?;
     crate::control::release_notice(&b.root, &b.snapshot)?;
     eprintln!("Accelerator released after complete drain");
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_typed_guest_exit_is_a_cleanup_candidate() {
+        assert!(unexpected_guest_exit(&Err(
+            sandbox::UnexpectedGuestExit.into()
+        )));
+        assert!(!unexpected_guest_exit(&Ok(())));
+        assert!(!unexpected_guest_exit(&Err(
+            sandbox::GuestExitPending.into()
+        )));
+        assert!(!unexpected_guest_exit(&Err(anyhow::anyhow!(
+            "Guest exited before teardown"
+        ))));
+        assert!(!unexpected_guest_exit(&Err(anyhow::anyhow!(
+            "runtime revocation requested"
+        ))));
+    }
 }

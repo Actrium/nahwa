@@ -26,6 +26,151 @@ fn fixture() -> (Uuid, Value, Ticket) {
     (service, raw, ticket)
 }
 
+fn recovery_fixture(ticket: &Ticket) -> (Ready, RecoveryRecord) {
+    let invocation = "09".repeat(16);
+    let owner = asp_protocol::accelerator::Owner {
+        pool_id: Uuid::from_u128(40),
+        slot: 0,
+        service_id: ticket.service,
+        operation_id: ticket.operation_id,
+        revision: ticket.revision,
+        instance_id: Uuid::from_u128(42),
+        release_digest: [7; 32],
+    };
+    let ready = Ready {
+        ticket: ticket.clone(),
+        id: format!("2af01.{}", ticket.realm),
+        pid: 333,
+        invocation: invocation.clone(),
+    };
+    let record = RecoveryRecord {
+        ticket: ticket.clone(),
+        invocation,
+        reason: ExitReason::UnexpectedGuestExit,
+        lease: Lease {
+            owner,
+            generation: 5,
+            issued_at_ms: 100,
+            expires_at_ms: 200,
+        },
+    };
+    (ready, record)
+}
+
+#[test]
+fn recovery_is_bound_to_the_ready_invocation_and_exact_lease() {
+    let (_, _, ticket) = fixture();
+    let (ready, record) = recovery_fixture(&ticket);
+    check_recovery(&ticket, &ready, &record).unwrap();
+    let mut variants = Vec::new();
+    let mut changed = record.clone();
+    changed.lease.owner.service_id = Uuid::new_v4();
+    variants.push(changed);
+    let mut changed = record.clone();
+    changed.lease.owner.operation_id = Uuid::new_v4();
+    variants.push(changed);
+    let mut changed = record.clone();
+    changed.lease.owner.revision += 1;
+    variants.push(changed);
+    let mut changed = record.clone();
+    changed.lease.owner.pool_id = Uuid::nil();
+    variants.push(changed);
+    let mut changed = record.clone();
+    changed.lease.owner.instance_id = Uuid::nil();
+    variants.push(changed);
+    let mut changed = record.clone();
+    changed.lease.generation = 0;
+    variants.push(changed);
+    let mut changed = record.clone();
+    changed.invocation = "0a".repeat(16);
+    variants.push(changed);
+    let mut changed = record.clone();
+    changed.ticket.operation_id = Uuid::new_v4();
+    variants.push(changed);
+    for changed in variants {
+        assert!(check_recovery(&ticket, &ready, &changed).is_err());
+    }
+}
+
+#[test]
+fn stopped_status_reports_not_ready_without_granting_recovery() {
+    let (service, _, ticket) = fixture();
+    let raw = format!(
+        "Id=asp-workload@{service}.service\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlGroup=\nStatusText=\nInvocationID=\n"
+    );
+    let state = unit::State::parse(&raw, service).unwrap();
+    let mut cursor = Cursor {
+        ticket,
+        retired: false,
+    };
+    let plain = stopped_status(&state, &cursor).unwrap();
+    assert!(plain.contains(&format!("Id=asp-workload@{service}.service\n")));
+    assert!(plain.contains("ActiveState=inactive\n"));
+    assert!(plain.contains("MainPID=0\n"));
+    assert!(!plain.contains("RecoveryObservation="));
+    cursor.retired = true;
+    assert_eq!(stopped_status(&state, &cursor).unwrap(), plain);
+}
+
+#[test]
+fn recovery_candidate_allows_only_exact_cleanup_and_never_publishes_proof() -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let (_, deployment, ticket) = fixture();
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir(root.join("control"))?;
+    fs::set_permissions(root.join("control"), fs::Permissions::from_mode(0o700))?;
+    files::snapshot(&root, &ticket, &serde_json::to_vec(&deployment)?)?;
+    files::record(&root, &ticket, false)?;
+    let (ready, record) = recovery_fixture(&ticket);
+    files::save_ready(&root, &ready)?;
+    files::save_gpu_attempt(&root, &ticket, &ready.invocation)?;
+    files::save_pending(&root, &ticket, &record)?;
+    for changed in [
+        Lease {
+            generation: record.lease.generation + 1,
+            ..record.lease
+        },
+        Lease {
+            owner: asp_protocol::accelerator::Owner {
+                instance_id: Uuid::new_v4(),
+                ..record.lease.owner
+            },
+            ..record.lease
+        },
+        Lease {
+            owner: asp_protocol::accelerator::Owner {
+                pool_id: Uuid::new_v4(),
+                ..record.lease.owner
+            },
+            ..record.lease
+        },
+    ] {
+        let mut candidate = record.clone();
+        candidate.lease = changed;
+        assert!(files::save_pending(&root, &ticket, &candidate).is_err());
+    }
+    require_pending_recovery(&root, &record.lease)?;
+    let mut wrong = record.lease;
+    wrong.generation += 1;
+    assert!(require_pending_recovery(&root, &wrong).is_err());
+    files::save_release(&root, &ticket, &"0a".repeat(16))?;
+    assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+    files::save_release(&root, &ticket, &ready.invocation)?;
+    files::confirm_gpu_release(&root, &ticket)?;
+    assert_eq!(
+        files::recovery(&root, &ticket)?.unwrap().lease,
+        record.lease
+    );
+    let completed = files::snapshot_path(&root, &ticket).with_file_name("recovery.json");
+    assert!(!completed.try_exists()?);
+    files::record(&root, &ticket, true)?;
+    require_pending_recovery(&root, &record.lease)?;
+    Ok(())
+}
+
 #[test]
 fn control_is_single_service_and_typed() {
     let (service, _, t) = fixture();

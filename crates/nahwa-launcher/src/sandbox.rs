@@ -30,6 +30,8 @@ pub struct Launch {
 
 #[cfg(target_os = "linux")]
 pub use linux::Sandbox;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{GuestExitPending, UnexpectedGuestExit};
 
 #[cfg(any(target_os = "linux", test))]
 mod checks {
@@ -123,6 +125,31 @@ mod checks {
         Ok(())
     }
 
+    pub(super) fn exit_status(code: Option<i32>, signal: Option<i32>) -> Result<()> {
+        ensure!(
+            (code.is_some() ^ signal.is_some())
+                && code.is_none_or(|v| (0..=255).contains(&v))
+                && signal.is_none_or(|v| (1..=64).contains(&v)),
+            "invalid Guest exit status"
+        );
+        Ok(())
+    }
+
+    pub(super) fn unexpected_exit(
+        raw: &[u8],
+        code: Option<i32>,
+        signal: Option<i32>,
+        oom_killed: bool,
+    ) -> Result<()> {
+        exit_status(code, signal)?;
+        ensure!(
+            signed_json::parse(raw)?
+                == json!({"code":code,"signal":signal,"oom_killed":oom_killed}),
+            "Guest exit event differs from its receipt"
+        );
+        Ok(())
+    }
+
     pub(super) fn isolated(status: &str) -> Result<()> {
         for (field, value) in [
             ("NoNewPrivs:", "1"),
@@ -202,6 +229,30 @@ mod linux {
     }
 
     type EventResult = std::result::Result<SupervisorEvent, String>;
+
+    /// A terminal event from the pinned supervisor, received before teardown.
+    #[derive(Debug)]
+    pub(crate) struct UnexpectedGuestExit;
+
+    /// The pinned init has exited but its terminal event is not yet available.
+    #[derive(Debug)]
+    pub(crate) struct GuestExitPending;
+
+    impl std::fmt::Display for UnexpectedGuestExit {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Guest exited before teardown")
+        }
+    }
+
+    impl std::error::Error for UnexpectedGuestExit {}
+
+    impl std::fmt::Display for GuestExitPending {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Guest exit event pending")
+        }
+    }
+
+    impl std::error::Error for GuestExitPending {}
 
     // Log writes run independently from supervision and have both queue and
     // file limits. A blocked or full log destination cannot stall lease work.
@@ -799,6 +850,41 @@ mod linux {
     }
 
     impl Sandbox {
+        fn event(&mut self) -> Result<()> {
+            let event = match self.events.try_recv() {
+                Ok(event) => Some(event),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    bail!("supervisor event stream closed")
+                }
+            };
+            match event {
+                Some(Ok(exit @ SupervisorEvent::Exited { code, signal, .. })) => {
+                    checks::exit_status(code, signal)?;
+                    self.terminal = Some(exit);
+                    Err(UnexpectedGuestExit.into())
+                }
+                Some(Ok(_)) => bail!("unexpected supervisor lifecycle event"),
+                Some(Err(error)) => bail!("invalid supervisor event: {error}"),
+                None => Ok(()),
+            }
+        }
+
+        /// Probe only the pinned init's terminal event. Pipe or health errors
+        /// alone do not identify an unexpected Guest exit.
+        pub(crate) fn probe_exit(&mut self) -> Result<()> {
+            self.event()?;
+            let active = self.running.as_ref().context("missing supervisor")?;
+            let writer_exited = match &self.writer {
+                Some(writer) => writer.process.exited()?,
+                None => false,
+            };
+            if active.init.exited()? || writer_exited {
+                return Err(GuestExitPending.into());
+            }
+            Ok(())
+        }
+
         pub fn start(spec: Launch, devices: &PrivateDevices) -> Result<Self> {
             let group = checks::cgroup(&spec.unit)?;
             let expected = spec.prepare(&group)?;
@@ -947,16 +1033,7 @@ mod linux {
         }
 
         pub fn live(&mut self, devices: &PrivateDevices) -> Result<()> {
-            match self.events.try_recv() {
-                Ok(Ok(exit @ SupervisorEvent::Exited { .. })) => {
-                    self.terminal = Some(exit);
-                    anyhow::bail!("supervisor exited while the Guest was active");
-                }
-                Ok(Ok(_)) => anyhow::bail!("unexpected supervisor lifecycle event"),
-                Ok(Err(error)) => anyhow::bail!("invalid supervisor event: {error}"),
-                Err(TryRecvError::Disconnected) => anyhow::bail!("supervisor event stream closed"),
-                Err(TryRecvError::Empty) => {}
-            }
+            self.probe_exit()?;
             ensure!(
                 !self.closed && self.client.try_wait()?.is_none(),
                 "supervisor unavailable"
@@ -1109,7 +1186,7 @@ mod linux {
                 "invalid supervisor stopped marker"
             );
             let raw = read(&bundle.join("init-exit"), 2048)?;
-            checks::stopped(&raw)?;
+            let unexpected = self.terminal.is_some();
             let event = match self.terminal.take() {
                 Some(event) => event,
                 None => self
@@ -1118,15 +1195,23 @@ mod linux {
                     .context("missing supervisor exit event")?
                     .map_err(|error| anyhow::anyhow!("invalid supervisor event: {error}"))?,
             };
-            ensure!(
-                event
-                    == (SupervisorEvent::Exited {
-                        code: Some(0),
-                        signal: None,
-                        oom_killed: false,
-                    }),
-                "missing verified supervisor exit"
-            );
+            match event {
+                SupervisorEvent::Exited {
+                    code,
+                    signal,
+                    oom_killed,
+                } if unexpected => {
+                    checks::unexpected_exit(&raw, code, signal, oom_killed)?;
+                }
+                SupervisorEvent::Exited {
+                    code: Some(0),
+                    signal: None,
+                    oom_killed: false,
+                } => {
+                    checks::stopped(&raw)?;
+                }
+                _ => bail!("missing verified supervisor exit"),
+            }
             Ok(())
         }
 
@@ -1483,5 +1568,24 @@ mod tests {
         ] {
             assert!(stopped(raw.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn unexpected_exit_requires_the_exact_supervisor_receipt() {
+        let killed = br#"{"signal":9,"code":null,"oom_killed":false}"#;
+        unexpected_exit(killed, None, Some(9), false).unwrap();
+        assert!(unexpected_exit(killed, None, Some(15), false).is_err());
+        assert!(unexpected_exit(killed, None, Some(9), true).is_err());
+        assert!(unexpected_exit(killed, Some(0), Some(9), false).is_err());
+        assert!(unexpected_exit(killed, None, None, false).is_err());
+        assert!(
+            unexpected_exit(
+                br#"{"signal":9,"signal":9,"code":null,"oom_killed":false}"#,
+                None,
+                Some(9),
+                false
+            )
+            .is_err()
+        );
     }
 }
