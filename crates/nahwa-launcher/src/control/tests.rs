@@ -661,3 +661,148 @@ fn deployment_snapshot_reader_rejects_ambiguous_files() {
     symlink(&dir, &path).unwrap();
     assert!(read().is_err());
 }
+
+#[test]
+fn confirmed_release_marker_alone_does_not_prove_exit_or_restart() -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let (_, deployment, ticket) = fixture();
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir(root.join("control"))?;
+    fs::set_permissions(root.join("control"), fs::Permissions::from_mode(0o700))?;
+    files::snapshot(&root, &ticket, &serde_json::to_vec(&deployment)?)?;
+    files::record(&root, &ticket, false)?;
+    let (ready, _) = recovery_fixture(&ticket);
+    files::save_ready(&root, &ready)?;
+    files::save_gpu_attempt(&root, &ticket, &ready.invocation)?;
+    assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+    assert!(files::recovery(&root, &ticket)?.is_none());
+
+    // Simulate the marker written after the separate remote release succeeds.
+    // This local test does not simulate the signed authority or GPU cleanup.
+    files::save_release(&root, &ticket, &ready.invocation)?;
+    files::confirm_gpu_release(&root, &ticket)?;
+    assert!(files::recovery(&root, &ticket)?.is_none());
+    let cursor = files::current(&root)?.context("missing cursor")?;
+    assert!(should_start(Some(&cursor), &ticket, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn reconciliation_requires_every_field_of_the_persisted_lease() -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let (temp, ticket, ready, record) = pending_recovery_fixture()?;
+    let root = temp.path().canonicalize()?;
+    let mut variants = Vec::new();
+    let mut changed = record.lease;
+    changed.owner.pool_id = Uuid::new_v4();
+    variants.push(changed);
+    let mut changed = record.lease;
+    changed.owner.slot += 1;
+    variants.push(changed);
+    let mut changed = record.lease;
+    changed.owner.service_id = Uuid::new_v4();
+    variants.push(changed);
+    let mut changed = record.lease;
+    changed.owner.operation_id = Uuid::new_v4();
+    variants.push(changed);
+    let mut changed = record.lease;
+    changed.owner.revision += 1;
+    variants.push(changed);
+    let mut changed = record.lease;
+    changed.owner.instance_id = Uuid::new_v4();
+    variants.push(changed);
+    let mut changed = record.lease;
+    changed.owner.release_digest[0] ^= 1;
+    variants.push(changed);
+    let mut changed = record.lease;
+    changed.generation += 1;
+    variants.push(changed);
+    let mut changed = record.lease;
+    changed.issued_at_ms += 1;
+    variants.push(changed);
+    let mut changed = record.lease;
+    changed.expires_at_ms += 1;
+    variants.push(changed);
+    for changed in variants {
+        assert!(require_pending_recovery(&root, &changed).is_err());
+        assert!(reconciled_recovery(&root, &changed).is_err());
+        assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+    }
+
+    // Simulate the broker only after its independent authority and drain checks.
+    reconciled_recovery(&root, &record.lease)?;
+    files::require_release(&root, &ticket, &ready.invocation)?;
+    let cursor = files::current(&root)?.context("missing cursor")?;
+    assert!(should_start(Some(&cursor), &ticket, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn old_release_and_checkpoint_cannot_complete_a_replacement_operation() -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let (temp, old, _, record) = pending_recovery_fixture()?;
+    let root = temp.path().canonicalize()?;
+    // Simulate the separately verified cleanup before the new operation.
+    reconciled_recovery(&root, &record.lease)?;
+    files::confirm_gpu_release(&root, &old)?;
+    let cursor = files::current(&root)?.context("missing cursor")?;
+    let (service, mut deployment, _) = fixture();
+    deployment["operation_id"] = json!(Uuid::from_u128(78));
+    deployment["workload_revision"] = json!(old.revision + 1);
+    let raw = serde_json::to_vec(&deployment)?;
+    let next = files::ticket(&raw, service, "https://test.example:18443")?;
+    assert!(should_start(Some(&cursor), &next, false)?);
+    files::snapshot(&root, &next, &raw)?;
+    files::record(&root, &next, false)?;
+    let (mut ready, _) = recovery_fixture(&next);
+    ready.invocation = "0a".repeat(16);
+    files::save_ready(&root, &ready)?;
+    files::save_gpu_attempt(&root, &next, &ready.invocation)?;
+
+    assert!(files::save_release(&root, &old, &record.invocation).is_err());
+    assert!(files::save_pending(&root, &old, &record).is_err());
+    assert!(require_pending_recovery(&root, &record.lease).is_err());
+    assert!(reconciled_recovery(&root, &record.lease).is_err());
+    assert!(files::confirm_gpu_release(&root, &next).is_err());
+    let current = files::current(&root)?.context("missing replacement cursor")?;
+    assert!(should_start(Some(&current), &old, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn invalid_or_regressed_checkpoint_does_not_confirm_release() -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let (temp, ticket, _, record) = pending_recovery_fixture()?;
+    let root = temp.path().canonicalize()?;
+    let mut older = record.clone();
+    older.lease.issued_at_ms -= 1;
+    assert!(files::save_pending(&root, &ticket, &older).is_err());
+    assert_eq!(
+        files::recovery(&root, &ticket)?.unwrap().lease,
+        record.lease
+    );
+
+    let path =
+        files::snapshot_path(&root, &ticket).with_file_name("remote-release-pending-v2.json");
+    let original = fs::read(&path)?;
+    for corrupted in [&b""[..], &b"{"[..], &b"{}"[..]] {
+        fs::write(&path, corrupted)?;
+        assert!(files::recovery(&root, &ticket).is_err());
+        assert!(require_pending_recovery(&root, &record.lease).is_err());
+        assert!(reconciled_recovery(&root, &record.lease).is_err());
+        assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+    }
+    fs::write(&path, original)?;
+    require_pending_recovery(&root, &record.lease)?;
+    assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+    Ok(())
+}
