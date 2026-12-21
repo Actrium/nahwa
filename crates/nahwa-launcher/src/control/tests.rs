@@ -113,6 +113,30 @@ fn stopped_status_reports_not_ready_without_granting_recovery() {
 }
 
 #[test]
+fn stopped_status_requires_an_unchanged_cursor_and_unit_snapshot() {
+    let (service, _, ticket) = fixture();
+    let raw = format!(
+        "Id=asp-workload@{service}.service\nLoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlGroup=\nStatusText=\nInvocationID=\n"
+    );
+    let before = unit::State::parse(&raw, service).unwrap();
+    let cursor = Cursor {
+        ticket,
+        retired: false,
+    };
+    stable_snapshot(&before, &before, &cursor, Some(&cursor)).unwrap();
+    let changed = unit::State::parse(
+        &raw.replace("ActiveState=inactive", "ActiveState=failed"),
+        service,
+    )
+    .unwrap();
+    assert!(stable_snapshot(&before, &changed, &cursor, Some(&cursor)).is_err());
+    let mut next = cursor.clone();
+    next.retired = true;
+    assert!(stable_snapshot(&before, &before, &cursor, Some(&next)).is_err());
+    assert!(stable_snapshot(&before, &before, &cursor, None).is_err());
+}
+
+#[test]
 fn recovery_candidate_allows_only_exact_cleanup_and_never_publishes_proof() -> Result<()> {
     if !rustix::process::geteuid().is_root() {
         return Ok(());
@@ -127,6 +151,10 @@ fn recovery_candidate_allows_only_exact_cleanup_and_never_publishes_proof() -> R
     let (ready, record) = recovery_fixture(&ticket);
     files::save_ready(&root, &ready)?;
     files::save_gpu_attempt(&root, &ticket, &ready.invocation)?;
+    let legacy = files::snapshot_path(&root, &ticket).with_file_name("recovery-pending.json");
+    fs::write(&legacy, serde_json::to_vec(&record)?)?;
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600))?;
+    assert!(files::recovery(&root, &ticket)?.is_none());
     files::save_pending(&root, &ticket, &record)?;
     for changed in [
         Lease {

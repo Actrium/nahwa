@@ -199,14 +199,12 @@ pub(crate) async fn reconcile_automatic(root: &Path, lease: Lease) -> Result<()>
     let assignment = assignment(&approved, &lease)?;
     let profile = private(&ctrl.join("release/profile.json"), 512 * 1024)?;
     let client = Client::from_profile(&approved, &profile, secret)?;
-    let (revoked, _) = client.observe(&assignment, Some(lease), "revoke").await?;
+    client.observe(&assignment, Some(lease), "revoke").await?;
     let worker = root.to_owned();
     let local_assignment = self::assignment(&approved, &lease)?;
     let guard = tokio::task::spawn_blocking(move || -> Result<_> {
-        // The original shutdown may already have cleared the local lease
-        // before losing the authority reply. In either case, maintenance
-        // requires the same clean owner and generation and keeps it locked.
-        let _ = revoked.recover(|| drained(&worker, &lease));
+        // A candidate is created only after local release. Never clear a
+        // fenced or quarantined slot on this automatic path.
         let guard = local_assignment.maintenance(lease.generation)?;
         drained(&worker, &lease)?;
         Ok(guard)

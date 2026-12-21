@@ -373,11 +373,7 @@ pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
     if let Err(ref err) = result {
         eprintln!("Workload failed: {err:#}")
     }
-    let recovering = unexpected_guest_exit(&result)
-        && slot
-            .lease_snapshot()
-            .and_then(|lease| control::stage_recovery(&b.root, &b.snapshot, lease))
-            .is_ok();
+    let recovering = unexpected_guest_exit(&result);
     let drained = service.cleanup(&b, &slot).await;
     let released = slot
         .shutdown_with_checkpoint(drained.is_ok(), |lease| {

@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 const MAX_REQUEST: u64 = 2048;
 const START_WAIT: Duration = Duration::from_secs(2110);
+const STATUS_UNIT_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
@@ -147,6 +148,20 @@ fn stopped_status(state: &unit::State, cursor: &Cursor) -> Result<String> {
         "Id=asp-workload@{service}.service\n{}",
         state.display(service, false, false)
     ))
+}
+
+fn stable_snapshot(
+    before: &unit::State,
+    after: &unit::State,
+    cursor: &Cursor,
+    after_cursor: Option<&Cursor>,
+) -> Result<()> {
+    ensure!(before == after, "VM changed during recovery read");
+    ensure!(
+        Some(cursor) == after_cursor,
+        "VM cursor changed during recovery read"
+    );
+    Ok(())
 }
 
 struct Broker {
@@ -284,8 +299,7 @@ impl Broker {
     }
 
     async fn recovery_status(&self) -> Result<Option<String>> {
-        let _change = self.changes.lock().await;
-        let before = unit::show(self.service).await?;
+        let before = timeout(STATUS_UNIT_WAIT, unit::show(self.service)).await??;
         if before.live() {
             return Ok(None);
         }
@@ -295,14 +309,9 @@ impl Broker {
         if cursor.ticket.service != self.service {
             return Ok(None);
         }
-        ensure!(
-            before == unit::show(self.service).await?,
-            "VM changed during recovery read"
-        );
-        ensure!(
-            files::current(&self.root)?.as_ref() == Some(&cursor),
-            "VM cursor changed during recovery read"
-        );
+        let after = timeout(STATUS_UNIT_WAIT, unit::show(self.service)).await??;
+        let after_cursor = files::current(&self.root)?;
+        stable_snapshot(&before, &after, &cursor, after_cursor.as_ref())?;
         // Guest exit, even with a clean GPU, does not prove that admission
         // remained unrevoked while cleanup was in progress.
         Ok(Some(stopped_status(&before, &cursor)?))
@@ -601,9 +610,9 @@ pub(crate) fn release_notice(root: &Path, deployment: &Path) -> Result<()> {
     files::save_release(root, &ticket, &std::env::var("INVOCATION_ID")?)
 }
 
-/// Checkpoint an observed Guest exit before cleanup, retaining the exact
-/// authority lease for safe reconciliation if cleanup is interrupted. This
-/// candidate is not sufficient to authorize an automatic restart.
+/// Checkpoint an observed Guest exit only after integrity-checked drain and
+/// local slot release, if the remote release acknowledgement is unavailable.
+/// This candidate is not sufficient to authorize an automatic restart.
 pub(crate) fn stage_recovery(root: &Path, deployment: &Path, lease: Lease) -> Result<()> {
     let ticket = operation_ticket(root, deployment)?;
     let record = RecoveryRecord {

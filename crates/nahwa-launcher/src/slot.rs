@@ -34,6 +34,28 @@ fn operation(expires_ms: u64, now: u64) -> Result<&'static str> {
     })
 }
 
+async fn finish_release<T, L, LocalFuture, F, Fut>(
+    drained: bool,
+    poisoned: bool,
+    local: L,
+    remote: F,
+    checkpoint: impl FnOnce(),
+) -> Result<T>
+where
+    L: FnOnce() -> LocalFuture,
+    LocalFuture: std::future::Future<Output = Result<()>>,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    ensure!(drained && !poisoned, "accelerator cleanup not confirmed");
+    local().await?;
+    let result = remote().await;
+    if result.is_err() {
+        checkpoint();
+    }
+    result
+}
+
 // Called only in a blocking worker, while the per-device flock is held.
 pub(crate) fn idle() -> Result<String> {
     tokio::runtime::Handle::current()
@@ -202,10 +224,6 @@ impl Slot {
         self.generation
     }
 
-    pub(crate) fn lease_snapshot(&self) -> Result<Lease> {
-        Ok(lock(&self.state)?.lease)
-    }
-
     pub fn plan(&self) -> &DevicePlan {
         &self.plan
     }
@@ -276,27 +294,31 @@ impl Slot {
                 );
                 lease = recovered;
             }
-            // Preserve the final compare-and-swap token even when the drain
-            // remains quarantined. A checkpoint never grants device access.
-            checkpoint(lease);
             let (revoked, _) = client.observe(assignment, Some(lease), "revoke").await?;
             fenced?;
             joined.context("accelerator monitor failed")?;
-            ensure!(drained && !poisoned, "accelerator cleanup not confirmed");
-            spawn_blocking(move || active.release(revoked, || idle().map(drop)))
-                .await
-                .context("accelerator cleanup worker failed")??;
-            client
-                .release(
-                    assignment,
-                    lease,
-                    Cleanup {
-                        cgroup_drained: drained,
-                        nodes_removed: drained,
-                        engine_idle: true,
-                    },
-                )
-                .await?;
+            finish_release(
+                drained,
+                poisoned,
+                || async move {
+                    spawn_blocking(move || active.release(revoked, || idle().map(drop)))
+                        .await
+                        .context("accelerator cleanup worker failed")?
+                },
+                || {
+                    client.release(
+                        assignment,
+                        lease,
+                        Cleanup {
+                            cgroup_drained: drained,
+                            nodes_removed: drained,
+                            engine_idle: true,
+                        },
+                    )
+                },
+                || checkpoint(lease),
+            )
+            .await?;
             Ok(())
         }
         .await;
@@ -314,6 +336,75 @@ impl Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_unacknowledged_release_after_local_success_is_checkpointed() {
+        use std::cell::Cell;
+        let local_called = Cell::new(false);
+        let remote_called = Cell::new(false);
+        let checkpointed = Cell::new(false);
+        for (drained, poisoned) in [(false, false), (true, true)] {
+            let result = finish_release(
+                drained,
+                poisoned,
+                || async {
+                    local_called.set(true);
+                    Ok(())
+                },
+                || async {
+                    remote_called.set(true);
+                    Ok(())
+                },
+                || checkpointed.set(true),
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(!local_called.get());
+            assert!(!remote_called.get());
+            assert!(!checkpointed.get());
+        }
+        let result = finish_release(
+            true,
+            false,
+            || async { Err(anyhow!("local device integrity failed")) },
+            || async {
+                remote_called.set(true);
+                Ok(())
+            },
+            || checkpointed.set(true),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!remote_called.get());
+        assert!(!checkpointed.get());
+
+        let result = finish_release(
+            true,
+            false,
+            || async { Ok(()) },
+            || async {
+                remote_called.set(true);
+                Err::<(), _>(anyhow!("remote acknowledgement lost"))
+            },
+            || checkpointed.set(true),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(remote_called.get());
+        assert!(checkpointed.get());
+
+        checkpointed.set(false);
+        finish_release(
+            true,
+            false,
+            || async { Ok(()) },
+            || async { Ok(()) },
+            || checkpointed.set(true),
+        )
+        .await
+        .unwrap();
+        assert!(!checkpointed.get());
+    }
 
     #[test]
     fn renewal_precedes_the_five_minute_margin_and_never_revives_expiry() {

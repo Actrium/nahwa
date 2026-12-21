@@ -496,7 +496,8 @@ pub(super) fn require_release(root: &Path, t: &Ticket, invocation: &str) -> Resu
 }
 
 fn recovery_marker(root: &Path, t: &Ticket) -> PathBuf {
-    snapshot_path(root, t).with_file_name("recovery-pending.json")
+    // Earlier versions could save a candidate before integrity-checked drain.
+    snapshot_path(root, t).with_file_name("remote-release-pending-v2.json")
 }
 
 pub(super) fn recovery(root: &Path, t: &Ticket) -> Result<Option<RecoveryRecord>> {
