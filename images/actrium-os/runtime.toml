@@ -2,7 +2,7 @@
 # check-mkosi.py validates the two unextended userspace seeds.
 format = "nahwa.actrium-os.runtime/2"
 name = "Actrium OS"
-os_version = "0.1.0-alpha.34"
+os_version = "0.1.0-alpha.35"
 id = "actrium-os"
 target = "x86_64-unknown-linux-gnu"
 workload_profile = "actr.container/1"
@@ -58,7 +58,7 @@ commands = [
 
 # An immutable Runtime partition ships with this disk. Upgrade by replacing the image.
 [runtime_bundle]
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.35"
 hyper_version = "0.15.0"
 package = "nahwa-runtime"
 name = "actr"

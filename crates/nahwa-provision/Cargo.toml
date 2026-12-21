@@ -1,6 +1,6 @@
 [package]
 name = "nahwa-provision"
-version = "0.1.0-alpha.34"
+version = "0.1.0-alpha.35"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
