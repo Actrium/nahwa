@@ -377,7 +377,7 @@ pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
         _=interrupt.recv()=>Ok(()),
         _=revoke.recv()=>Err(anyhow::anyhow!("runtime revocation requested")),
         _=slot.revoked()=>Err(anyhow::anyhow!("accelerator revoked")),
-        _=b.authority_revoked()=>Err(anyhow::anyhow!("current authorization lost")),
+        error=b.authorization_failure()=>Err(error),
         result=service.execute(&b,package,&slot,&mut renew)=>result,
     };
     cancelled.store(true, Ordering::Release);

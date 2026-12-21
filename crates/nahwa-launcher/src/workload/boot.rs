@@ -397,10 +397,10 @@ impl Boot {
     }
 
     /// Keep checking while long-running operations are awaiting their peers.
-    pub(super) async fn authority_revoked(&self) {
+    pub(super) async fn authorization_failure(&self) -> anyhow::Error {
         loop {
-            if self.check().is_err() {
-                return;
+            if let Err(error) = self.check() {
+                return error.context("current authorization lost");
             }
             sleep(Duration::from_secs(1)).await;
         }
