@@ -59,7 +59,7 @@ commands = [
 # An immutable Runtime partition ships with this disk. Upgrade by replacing the image.
 [runtime_bundle]
 version = "0.1.0-alpha.34"
-hyper_version = "0.14.0"
+hyper_version = "0.15.0"
 package = "nahwa-runtime"
 name = "actr"
 default_features = false

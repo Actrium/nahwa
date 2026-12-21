@@ -23,19 +23,19 @@ edition = "2024"
 rust-version = "1.95"
 
 [workspace.dependencies]
-actr-cli = { version = "=0.14.0", path = ".local/actrium/crates/actr-cli", default-features = false, features = ["host"] }
-actr-config = { version = "=0.14.0", path = ".local/actrium/crates/actr-config" }
-actr-hyper = { version = "=0.14.0", path = ".local/actrium/crates/actr-hyper" }
-actr-framework = { version = "=0.14.0", path = ".local/actrium/crates/actr-framework" }
-actr-service-compat = { version = "=0.14.0", path = ".local/actrium/crates/actr-service-compat" }
-actr-protocol = { version = "=0.14.0", path = ".local/actrium/crates/actr-protocol" }
-actr-pack = { version = "=0.14.0", path = ".local/actrium/crates/actr-pack" }
-asp-protocol = { version = "=0.14.0", path = ".local/actrium/crates/asp-protocol" }
-asp-agent = { version = "=0.14.0", path = ".local/actrium/crates/asp-agent" }
-loran-asp = { version = "=0.14.0", path = ".local/actrium/crates/loran-asp" }
-loran-server = { version = "=0.14.0", path = ".local/actrium/crates/loran-server", default-features = false, features = ["compute-verifier"] }
-loran-issuer = { version = "=0.14.0", path = ".local/actrium/crates/loran-issuer" }
-loran-signer = { version = "=0.14.0", path = ".local/actrium/crates/loran-signer" }
+actr-cli = { version = "=0.15.0", path = ".local/actrium/crates/actr-cli", default-features = false, features = ["host"] }
+actr-config = { version = "=0.15.0", path = ".local/actrium/crates/actr-config" }
+actr-hyper = { version = "=0.15.0", path = ".local/actrium/crates/actr-hyper" }
+actr-framework = { version = "=0.15.0", path = ".local/actrium/crates/actr-framework" }
+actr-service-compat = { version = "=0.15.0", path = ".local/actrium/crates/actr-service-compat" }
+actr-protocol = { version = "=0.15.0", path = ".local/actrium/crates/actr-protocol" }
+actr-pack = { version = "=0.15.0", path = ".local/actrium/crates/actr-pack" }
+asp-protocol = { version = "=0.15.0", path = ".local/actrium/crates/asp-protocol" }
+asp-agent = { version = "=0.15.0", path = ".local/actrium/crates/asp-agent" }
+loran-asp = { version = "=0.15.0", path = ".local/actrium/crates/loran-asp" }
+loran-server = { version = "=0.15.0", path = ".local/actrium/crates/loran-server", default-features = false, features = ["compute-verifier"] }
+loran-issuer = { version = "=0.15.0", path = ".local/actrium/crates/loran-issuer" }
+loran-signer = { version = "=0.15.0", path = ".local/actrium/crates/loran-signer" }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite"] }
 axum = "0.8"
 base64 = "0.22"

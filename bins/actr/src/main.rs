@@ -96,13 +96,6 @@ impl host::Host for Profile {
                     let stage = e.downcast_ref::<Stage>().map_or("control", |s| s.0);
                     anyhow::anyhow!("Protected relay stopped during {stage}")
                 }),
-            #[cfg(not(all(
-                feature = "agent",
-                feature = "launcher",
-                feature = "runtime",
-                target_os = "linux",
-                target_arch = "x86_64"
-            )))]
             _ => anyhow::bail!("command is not available to this process"),
         }
     }
