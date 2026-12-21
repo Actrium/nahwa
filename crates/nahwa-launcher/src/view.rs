@@ -18,6 +18,7 @@ use std::{
     collections::BTreeMap,
     ffi::{CString, OsStr},
     fs::{self, File, OpenOptions},
+    future::Future,
     io::{self, Read},
     os::{
         fd::AsRawFd,
@@ -31,6 +32,19 @@ use std::{
 
 type Tree = BTreeMap<u64, Node<ResourceView>>;
 type FsResult<T> = Result<T, i32>;
+
+async fn before_admission_deadline<T>(
+    end: Instant,
+    action: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    ensure!(Instant::now() < end, "runtime admission expired");
+    let result = tokio::time::timeout_at(tokio::time::Instant::from_std(end), action)
+        .await
+        .context("runtime admission expired")?;
+    // A synchronous check inside the future may return without yielding.
+    ensure!(Instant::now() < end, "runtime admission expired");
+    result
+}
 
 struct Model {
     tree: Tree,
@@ -430,6 +444,26 @@ impl Volume {
         self.model
             .gate()
             .authorize(until_ms, now_ms(), Instant::now())
+    }
+
+    pub(crate) async fn while_authorized<T>(
+        &self,
+        action: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let end = {
+            let mut gate = self.model.gate();
+            ensure!(
+                gate.visible(now_ms(), Instant::now()),
+                "runtime admission expired"
+            );
+            match *gate {
+                Gate::Admitted { end, .. } => end,
+                _ => anyhow::bail!("runtime admission expired"),
+            }
+        };
+        let result = before_admission_deadline(end, action).await?;
+        ensure!(self.model.current(), "runtime admission expired");
+        Ok(result)
     }
 
     pub(crate) fn fence(&self) {

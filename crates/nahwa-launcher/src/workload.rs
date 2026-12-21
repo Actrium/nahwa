@@ -143,32 +143,43 @@ impl Running {
             json!({"event":"authorized-resources","model_bytes":package.model_bytes(),
             "runtime_bytes":package.runtime_bytes(),"archive":hex::encode(b.deployment.archive)})
         );
-        host.guest
-            .load_public()
+        let volume = host.volume;
+        volume
+            .while_authorized(host.guest.load_public())
             .await
             .context("load admitted model")?;
         let start = Instant::now();
         loop {
-            ensure!(
-                start.elapsed() < Duration::from_secs(1450),
-                "engine readiness deadline"
-            );
-            sleep(Duration::from_secs(3)).await;
-            host.check(b)?;
-            auth.relay.live()?;
-            auth.current(&grant)
-                .await
-                .context("runtime authorization while loading")?;
-            if grant.claims.not_after_ms.saturating_sub(now_ms()) < 165_000 {
-                grant = auth.admission(host.guest, volume, Some(&grant)).await?;
-            }
-            if host.guest.health().await? {
+            let ready = volume
+                .while_authorized(async {
+                    ensure!(
+                        start.elapsed() < Duration::from_secs(1450),
+                        "engine readiness deadline"
+                    );
+                    sleep(Duration::from_secs(3)).await;
+                    host.check(b)?;
+                    auth.relay.live()?;
+                    auth.current(&grant)
+                        .await
+                        .context("runtime authorization while loading")?;
+                    if grant.claims.not_after_ms.saturating_sub(now_ms()) < 165_000 {
+                        grant = auth.admission(host.guest, volume, Some(&grant)).await?;
+                    }
+                    host.guest.health().await
+                })
+                .await?;
+            if ready {
                 break;
             }
         }
-        let engine = host.engine(b).context("exclusive engine and bundled ABI")?;
-        host.check(b)?;
-        auth.ready(&grant).await?;
+        let engine = volume
+            .while_authorized(async {
+                let engine = host.engine(b).context("exclusive engine and bundled ABI")?;
+                host.check(b)?;
+                auth.ready(&grant).await?;
+                Ok(engine)
+            })
+            .await?;
         control::notify_ready(&b.root, &b.snapshot, relay.actor_id())?;
         eprintln!(
             "{}",

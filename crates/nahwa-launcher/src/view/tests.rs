@@ -1,5 +1,36 @@
 use super::*;
 
+#[tokio::test]
+async fn admission_deadline_bounds_pending_authority_work() -> Result<()> {
+    assert_eq!(
+        before_admission_deadline(Instant::now() + Duration::from_secs(1), async { Ok(7) }).await?,
+        7
+    );
+    let pending = before_admission_deadline(
+        Instant::now() + Duration::from_millis(10),
+        std::future::pending::<Result<()>>(),
+    )
+    .await;
+    assert_eq!(
+        pending.unwrap_err().to_string(),
+        "runtime admission expired"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn admission_deadline_rejects_late_synchronous_completion() {
+    let mut ran = false;
+    let result = before_admission_deadline(Instant::now() + Duration::from_millis(100), async {
+        ran = true;
+        thread::sleep(Duration::from_millis(125));
+        Ok(())
+    })
+    .await;
+    assert!(ran, "the test must exercise late synchronous completion");
+    assert_eq!(result.unwrap_err().to_string(), "runtime admission expired");
+}
+
 fn empty_tree() -> Tree {
     BTreeMap::from([
         (

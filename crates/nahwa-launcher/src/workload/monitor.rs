@@ -61,52 +61,60 @@ pub(super) async fn run(
     let mut timer = interval(CHECK_INTERVAL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_measure = Instant::now();
+    let volume = host.volume;
     loop {
-        let refresh = tokio::select! {
-            biased;
-            result = renew.recv() => {
-                ensure!(result.is_some(), "runtime renewal signal unavailable");
-                true
-            }
-            _ = timer.tick() => false,
-        };
-
-        if let Err(error) = host.check(auth.boot) {
-            return Err(confirmed_exit(auth, host, &admission, error).await);
-        }
-        auth.relay.live()?;
-        auth.current(&admission)
-            .await
-            .context("current runtime status")?;
-        match host.guest.health().await {
-            Ok(true) => {}
-            Ok(false) => anyhow::bail!("engine failed after publication"),
-            Err(error) => {
-                return match host.sandbox.probe_exit() {
-                    Err(exit)
-                        if exit.is::<sandbox::UnexpectedGuestExit>()
-                            || exit.is::<sandbox::GuestExitPending>() =>
-                    {
-                        Err(confirmed_exit(auth, host, &admission, exit).await)
+        volume
+            .while_authorized(async {
+                let refresh = tokio::select! {
+                    biased;
+                    result = renew.recv() => {
+                        ensure!(result.is_some(), "runtime renewal signal unavailable");
+                        true
                     }
-                    _ => Err(error),
+                    _ = timer.tick() => false,
                 };
-            }
-        }
-        if last_measure.elapsed() >= MEASURE_INTERVAL {
-            let observed = match host.engine(auth.boot) {
-                Ok(observed) => observed,
-                Err(error) => return Err(confirmed_exit(auth, host, &admission, error).await),
-            };
-            check_engine(engine, observed)?;
-            last_measure = Instant::now();
-        }
-        if should_renew(refresh, admission.claims.not_after_ms, now_ms()) {
-            admission = auth
-                .admission(host.guest, host.volume, Some(&admission))
-                .await?;
-            auth.ready(&admission).await?;
-        }
+
+                if let Err(error) = host.check(auth.boot) {
+                    return Err(confirmed_exit(auth, host, &admission, error).await);
+                }
+                auth.relay.live()?;
+                auth.current(&admission)
+                    .await
+                    .context("current runtime status")?;
+                match host.guest.health().await {
+                    Ok(true) => {}
+                    Ok(false) => anyhow::bail!("engine failed after publication"),
+                    Err(error) => {
+                        return match host.sandbox.probe_exit() {
+                            Err(exit)
+                                if exit.is::<sandbox::UnexpectedGuestExit>()
+                                    || exit.is::<sandbox::GuestExitPending>() =>
+                            {
+                                Err(confirmed_exit(auth, host, &admission, exit).await)
+                            }
+                            _ => Err(error),
+                        };
+                    }
+                }
+                if last_measure.elapsed() >= MEASURE_INTERVAL {
+                    let observed = match host.engine(auth.boot) {
+                        Ok(observed) => observed,
+                        Err(error) => {
+                            return Err(confirmed_exit(auth, host, &admission, error).await);
+                        }
+                    };
+                    check_engine(engine, observed)?;
+                    last_measure = Instant::now();
+                }
+                if should_renew(refresh, admission.claims.not_after_ms, now_ms()) {
+                    admission = auth
+                        .admission(host.guest, host.volume, Some(&admission))
+                        .await?;
+                    auth.ready(&admission).await?;
+                }
+                Ok(())
+            })
+            .await?;
     }
 }
 
