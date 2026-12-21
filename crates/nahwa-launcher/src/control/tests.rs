@@ -199,6 +199,115 @@ fn recovery_candidate_allows_only_exact_cleanup_and_never_publishes_proof() -> R
     Ok(())
 }
 
+fn pending_recovery_fixture() -> Result<(tempfile::TempDir, Ticket, Ready, RecoveryRecord)> {
+    let (_, deployment, ticket) = fixture();
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::create_dir(root.join("control"))?;
+    fs::set_permissions(root.join("control"), fs::Permissions::from_mode(0o700))?;
+    files::snapshot(&root, &ticket, &serde_json::to_vec(&deployment)?)?;
+    files::record(&root, &ticket, false)?;
+    let (ready, record) = recovery_fixture(&ticket);
+    files::save_ready(&root, &ready)?;
+    files::save_gpu_attempt(&root, &ticket, &ready.invocation)?;
+    files::save_pending(&root, &ticket, &record)?;
+    Ok((temp, ticket, ready, record))
+}
+
+#[test]
+fn a_cleaned_up_exit_still_needs_admission_continuity_to_restart() -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let (temp, ticket, ready, record) = pending_recovery_fixture()?;
+    let root = temp.path().canonicalize()?;
+
+    // Simulate completion of the separate authority and drain checks. Their
+    // release marker must never serve as a new admission or restart grant.
+    reconciled_recovery(&root, &record.lease)?;
+    files::require_release(&root, &ticket, &ready.invocation)?;
+    let cursor = files::current(&root)?.context("missing cursor")?;
+    assert!(!cursor.retired);
+    assert!(should_start(Some(&cursor), &ticket, false).is_err());
+    assert_eq!(
+        files::recovery(&root, &ticket)?.unwrap().lease,
+        record.lease
+    );
+    Ok(())
+}
+
+#[test]
+fn a_cleaned_up_exit_does_not_authorize_restart_after_stop() -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let (temp, ticket, ready, record) = pending_recovery_fixture()?;
+    let root = temp.path().canonicalize()?;
+
+    // Re-read the persisted cursor and candidate as a new broker would.
+    let cursor = files::current(&root)?.context("missing cursor")?;
+    assert_eq!(
+        files::recovery(&root, &ticket)?.unwrap().lease,
+        record.lease
+    );
+    assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+    assert!(should_start(Some(&cursor), &ticket, false).is_err());
+
+    // Explicit stop retires the operation before cleanup. Existing evidence
+    // may still be consumed for cleanup, but no new candidate may be staged.
+    files::record(&root, &ticket, true)?;
+    let stopped = files::current(&root)?.context("missing retired cursor")?;
+    assert!(stopped.retired);
+    assert!(files::save_pending(&root, &ticket, &record).is_err());
+    require_pending_recovery(&root, &record.lease)?;
+    let mut other = record.lease;
+    other.generation += 1;
+    assert!(reconciled_recovery(&root, &other).is_err());
+    assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+
+    // This call simulates the broker after its separate authority and drain
+    // checks; the marker alone is not evidence of admission continuity.
+    reconciled_recovery(&root, &record.lease)?;
+    files::require_release(&root, &ticket, &ready.invocation)?;
+    assert!(should_start(Some(&stopped), &ticket, false).is_err());
+    assert!(should_start(Some(&stopped), &ticket, true).is_err());
+    let after = files::current(&root)?.context("missing retired cursor")?;
+    assert!(after.retired);
+    assert!(should_start(Some(&after), &ticket, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn uncertain_local_cleanup_evidence_cannot_confirm_gpu_release() -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let (temp, ticket, ready, record) = pending_recovery_fixture()?;
+    let root = temp.path().canonicalize()?;
+    let candidate =
+        files::snapshot_path(&root, &ticket).with_file_name("remote-release-pending-v2.json");
+
+    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644))?;
+    assert!(require_pending_recovery(&root, &record.lease).is_err());
+    assert!(reconciled_recovery(&root, &record.lease).is_err());
+    assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600))?;
+    require_pending_recovery(&root, &record.lease)?;
+
+    files::save_release(&root, &ticket, &"0a".repeat(16))?;
+    assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+    let attempt = files::snapshot_path(&root, &ticket).with_file_name("gpu-attempt.json");
+    fs::remove_file(attempt)?;
+    assert!(files::recovery(&root, &ticket).is_err());
+    assert!(reconciled_recovery(&root, &record.lease).is_err());
+    assert_eq!(
+        files::gpu_invocation(&root, &ticket)?,
+        Some(ready.invocation)
+    );
+    assert!(files::confirm_gpu_release(&root, &ticket).is_err());
+    Ok(())
+}
+
 #[test]
 fn control_is_single_service_and_typed() {
     let (service, _, t) = fixture();
