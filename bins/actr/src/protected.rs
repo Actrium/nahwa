@@ -38,7 +38,6 @@ fn digest(s: &str) -> Result<[u8; 32]> {
 
 struct Authority {
     verifier: VerifyingKey,
-    requires_report: bool,
     model: [u8; 32],
     archive: [u8; 32],
     profile: u64,
@@ -53,14 +52,20 @@ struct Authority {
 struct Grants {
     // Keep consumed IDs until challenge expiry, including failed authorization attempts.
     pending: BTreeMap<[u8; 16], (Claim, bool)>,
-    admission: Option<([u8; 16], u64, [u8; 32])>,
+    admission: Option<([u8; 16], u64, [u8; 32], u64)>,
+    report_deadline: Option<u64>,
+    closed: bool,
+    fenced: bool,
 }
 
 impl Grants {
     fn remember(&mut self, ctx: Claim, now: u64) -> Result<()> {
         self.pending.retain(|_, (c, _)| c.expires_at_ms > now);
         ensure!(
-            ctx.expires_at_ms > now
+            !self.closed
+                && self.report_deadline.is_some_and(|until| until > now)
+                && ctx.purpose == Purpose::RuntimeAdmission
+                && ctx.expires_at_ms > now
                 && self.pending.len() < 128
                 && !self.pending.contains_key(&ctx.challenge_id),
             "expired, repeated or excessive challenge"
@@ -70,6 +75,10 @@ impl Grants {
     }
 
     fn consume(&mut self, id: [u8; 16], now: u64) -> Result<Claim> {
+        ensure!(
+            !self.closed && self.report_deadline.is_some_and(|until| until > now),
+            "missing live runtime report"
+        );
         let (ctx, used) = self.pending.get_mut(&id).context("unrecognized grant")?;
         ensure!(ctx.expires_at_ms > now && !*used, "expired or reused grant");
         *used = true;
@@ -78,9 +87,56 @@ impl Grants {
 }
 
 impl Authority {
+    fn set_report(&self, state: &mut Grants, deadline: Option<u64>) -> Result<bool> {
+        ensure!(!state.closed, "runtime authorization closed");
+        let Some(deadline) = deadline else {
+            if state.report_deadline.is_some() {
+                state.closed = true;
+                self.gate.close()?;
+                bail!("runtime report no longer current");
+            }
+            return Ok(false);
+        };
+        if deadline <= now_ms() || state.report_deadline.is_some_and(|old| deadline < old) {
+            state.closed = true;
+            self.gate.close()?;
+            bail!("invalid runtime report deadline");
+        }
+        if state.report_deadline != Some(deadline)
+            && let Err(error) = self.gate.set_report_deadline(deadline)
+        {
+            state.closed = true;
+            let _ = self.gate.close();
+            return Err(error.into());
+        }
+        state.report_deadline = Some(deadline);
+        Ok(true)
+    }
+
+    async fn refresh_report(&self, live: &ActrRef) -> Result<bool> {
+        // This deadline comes only from Hyper's verified live state, never the
+        // launcher control frame or an unverified Verifier response. Read it
+        // under this lock so concurrent refreshes cannot reorder reports.
+        let mut state = self.grants.lock().await;
+        self.set_report(&mut state, live.verifier_state_deadline_ms())
+    }
+
+    async fn fence(&self) -> Result<()> {
+        let mut state = self.grants.lock().await;
+        state.closed = true;
+        state.fenced = true;
+        state.pending.clear();
+        self.gate.close()?;
+        Ok(())
+    }
+
     // Hyper only signs for its live credential. The launcher and verifier
     // separately reconstruct the assignment, lease, measurements and channel.
     async fn prove(&self, live: &ActrRef, req: &Value) -> Result<Value> {
+        ensure!(
+            self.refresh_report(live).await?,
+            "missing live runtime report"
+        );
         let x: [String; 24] = serde_json::from_value(req["context"].clone())?;
         let now = now_ms();
         let expected = Claim {
@@ -106,11 +162,7 @@ impl Authority {
             reference_digest: digest(&x[16])?,
             launch_digest: digest(&x[17])?,
             audience: x[18].clone(),
-            purpose: match x[19].as_str() {
-                "runtime-admission" => Purpose::RuntimeAdmission,
-                "serve-session" => Purpose::ServeSession,
-                _ => bail!("unknown compute purpose"),
-            },
+            purpose: runtime_purpose(&x[19])?,
             model_digest: self.model,
             archive_digest: self.archive,
             recipient_key_digest: digest(&x[21])?,
@@ -119,7 +171,7 @@ impl Authority {
         };
         ensure!(
             expected.expires_at_ms.saturating_sub(now) <= 120_000
-                && expected.audience == purpose_audience(expected.purpose),
+                && expected.audience == "runtime-verifier",
             "invalid challenge lifetime"
         );
         let signature = hex::decode(
@@ -136,6 +188,10 @@ impl Authority {
         )
         .map_err(anyhow::Error::msg)?;
         let proof = live.compute_possession(&challenge).await?;
+        ensure!(
+            self.refresh_report(live).await?,
+            "missing live runtime report"
+        );
         self.grants.lock().await.remember(expected, now_ms())?;
         Ok(
             json!({"signature":hex::encode(proof.signature),"credential":hex::encode(proof.credential)}),
@@ -162,33 +218,33 @@ impl Authority {
         }
         .verify_default(&ctx, &current, self.hardware_profile, &self.verifier, now)
         .map_err(anyhow::Error::msg)?;
-        match ctx.purpose {
-            Purpose::RuntimeAdmission => {
-                ensure!(
-                    assessment.previous == state.admission.map(|g| g.0)
-                        && state.admission.is_none_or(|(_, until, launch)| now < until
-                            && until < claims.not_after_ms
-                            && launch == ctx.launch_digest),
-                    "broken runtime grant chain"
-                );
-                state.admission = Some((claims.id, claims.not_after_ms, ctx.launch_digest));
-            }
-            Purpose::ServeSession => {
-                let (parent, expires, launch) = state.admission.context("missing admission")?;
-                ensure!(
-                    assessment.admission == Some(parent)
-                        && claims.not_after_ms <= expires
-                        && launch == ctx.launch_digest,
-                    "unrelated session"
-                );
-                self.gate.grant(
-                    ctx.channel_digest,
-                    claims.id,
-                    assessment.previous,
-                    claims.not_after_ms,
-                )?;
-            }
-        }
+        ensure!(
+            ctx.purpose == Purpose::RuntimeAdmission
+                && ctx.instance_id == self.instance
+                && assessment.admission.is_none()
+                && assessment.previous == state.admission.map(|g| g.0)
+                && state
+                    .admission
+                    .is_none_or(|(_, until, launch, generation)| now < until
+                        && until < claims.not_after_ms
+                        && launch == ctx.launch_digest
+                        && generation == ctx.lease_generation),
+            "broken runtime grant chain"
+        );
+        self.gate.admit(
+            ctx.instance_id,
+            ctx.launch_digest,
+            claims.id,
+            assessment.previous,
+            claims.not_after_ms,
+            ctx.lease_generation,
+        )?;
+        state.admission = Some((
+            claims.id,
+            claims.not_after_ms,
+            ctx.launch_digest,
+            ctx.lease_generation,
+        ));
         Ok(())
     }
 }
@@ -198,10 +254,9 @@ fn operation(value: &Value) -> Result<&str> {
     let obj = value.as_object().context("invalid control frame")?;
     let op = value["op"].as_str().context("missing operation")?;
     let fields: &[&str] = match op {
-        "identity" | "identity_without_report" => &["op"],
+        "capabilities" | "identity" | "fence" => &["op"],
         "prove" => &["op", "context", "signature"],
         "authorize" => &["op", "claims", "assessment", "current", "signature"],
-        "revoke" => &["op", "channel", "id"],
         _ => bail!("unsupported control operation"),
     };
     ensure!(
@@ -229,30 +284,32 @@ async fn client(socket: UnixStream, actor: ActrRef, authority: Arc<Authority>) -
             "incomplete managed operation"
         );
         let value = signed_json::parse(&buf)?;
-        let reply = match operation(&value)? {
-            "identity" if authority.requires_report && !actor.has_fresh_verifier_state() => {
-                json!({"pending":true})
-            }
-            "identity" | "identity_without_report" => {
-                let credential = actor
-                    .session_state()
-                    .context("no active identity")?
-                    .credential()
-                    .await;
-                json!({"id":actor.actr_id().to_string_repr(),"credential":hex::encode(credential.encode_to_vec())})
+        let op = operation(&value)?;
+        let reply = match op {
+            "capabilities" => json!({"measured_rpc":true}),
+            "identity" => {
+                if authority.refresh_report(&actor).await? {
+                    let credential = actor
+                        .session_state()
+                        .context("no active identity")?
+                        .credential()
+                        .await;
+                    json!({"id":actor.actr_id().to_string_repr(),"credential":hex::encode(credential.encode_to_vec())})
+                } else {
+                    json!({"pending":true})
+                }
             }
             "prove" => authority.prove(&actor, &value).await?,
             "authorize" => {
+                ensure!(
+                    authority.refresh_report(&actor).await?,
+                    "missing live runtime report"
+                );
                 authority.authorize(&value).await?;
                 json!({"ok":true})
             }
-            "revoke" => {
-                let channel = digest(value["channel"].as_str().context("missing channel")?)?;
-                let raw = value["id"].as_str().context("missing grant id")?;
-                let mut id = [0u8; 16];
-                hex::decode_to_slice(raw, &mut id)?;
-                ensure!(raw == hex::encode(id), "noncanonical grant id");
-                authority.gate.revoke(channel, id)?;
+            "fence" => {
+                authority.fence().await?;
                 json!({"ok":true})
             }
             _ => bail!("unsupported protected operation"),
@@ -260,13 +317,21 @@ async fn client(socket: UnixStream, actor: ActrRef, authority: Arc<Authority>) -
         let mut out = serde_json::to_vec(&reply)?;
         out.push(b'\n');
         tokio::time::timeout(Duration::from_secs(10), socket.get_mut().write_all(&out)).await??;
+        if op == "fence" {
+            actor.shutdown();
+            return Ok(());
+        }
     }
 }
 
-struct Service(ActrRef);
+struct Service {
+    actor: ActrRef,
+    gate: Arc<SessionGate>,
+}
 impl Drop for Service {
     fn drop(&mut self) {
-        self.0.shutdown();
+        let _ = self.gate.close();
+        self.actor.shutdown();
     }
 }
 
@@ -354,7 +419,6 @@ pub(super) async fn managed_service(
     let gate = Arc::new(SessionGate::default());
     let managed::Registration {
         actor,
-        requires_report,
         profile,
         model,
         archive,
@@ -362,9 +426,8 @@ pub(super) async fn managed_service(
         deployment_digest,
         instance,
         capabilities,
-    } = managed::register(input, dir, shared.clone()).await?;
+    } = managed::register(input, dir, shared.clone(), &verifier).await?;
     let authority = Arc::new(Authority {
-        requires_report,
         verifier,
         model,
         archive,
@@ -375,8 +438,11 @@ pub(super) async fn managed_service(
         grants: Mutex::default(),
         gate,
     });
-    let running = Service(actor);
-    let actor = &running.0;
+    let running = Service {
+        actor,
+        gate: authority.gate.clone(),
+    };
+    let actor = &running.actor;
     let (guest, _) = tokio::time::timeout(Duration::from_secs(120), incoming.accept()).await??;
     ensure!(
         guest.peer_cred()?.uid() == guest_uid,
@@ -386,12 +452,30 @@ pub(super) async fn managed_service(
         .await
         .context(Stage("Guest initialization"))?;
     *shared.lock().await = Some(relay);
-    // IPC startup permits identity proofs. Application RPCs still require
-    // both an authenticated Hyper caller and a live serving grant.
+    // IPC startup permits identity proofs. Application RPCs require the
+    // live Runtime admission and the physical channel's Verifier ticket.
     tokio::select! {
-        result=serve_clients(control,actor,authority)=>result,
+        result=serve_clients(control,actor,authority.clone())=>result,
+        result=monitor_report(actor,authority)=>result,
         _=actor.wait_for_shutdown()=>bail!("managed Service stopped"),
         _=actor.clone().wait_for_ctrl_c_and_shutdown()=>Ok(()),
+    }
+}
+
+async fn monitor_report(actor: &ActrRef, authority: Arc<Authority>) -> Result<()> {
+    let mut interval = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        interval.tick().await;
+        if let Err(error) = authority.refresh_report(actor).await {
+            let fenced = authority.grants.lock().await.fenced;
+            if fenced {
+                // The control task sends the fence acknowledgement before it
+                // shuts down the actor. Do not abort that task mid-reply.
+                actor.wait_for_shutdown().await;
+                return Ok(());
+            }
+            return Err(error);
+        }
     }
 }
 
@@ -420,42 +504,22 @@ async fn serve_clients(
     }
 }
 
-fn purpose_audience(purpose: Purpose) -> &'static str {
-    match purpose {
-        Purpose::RuntimeAdmission => "runtime-verifier",
-        Purpose::ServeSession => "session-peer",
-    }
+fn runtime_purpose(value: &str) -> Result<Purpose> {
+    ensure!(value == "runtime-admission", "unsupported compute purpose");
+    Ok(Purpose::RuntimeAdmission)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn control_rejects_local_rpc_and_identity_substitution() {
-        for invalid in [
-            json!({"op":"rpc","method":"fixture.v1.Example.Two","data":"01"}),
-            json!({"op":"front-identity"}),
-            json!({"op":"identity","caller":"untrusted"}),
-            json!({"op":"prove","context":[],"signature":"","target":"other"}),
-            json!({"op":"authorize","claims":{},"assessment":{},"current":{},"signature":"","caller":"spoofed"}),
-            json!({"op":"revoke","channel":"other"}),
-        ] {
-            assert!(operation(&invalid).is_err());
-        }
-        assert_eq!(operation(&json!({"op":"identity"})).unwrap(), "identity");
-    }
+    use actr_protocol::verifier::compute::{
+        POLICY_VERSION,
+        evidence::{Coverage, EvidenceCoverage},
+        receipt::{Permission, Tcb},
+    };
+    use ed25519_dalek::{Signer, SigningKey};
 
-    #[tokio::test]
-    async fn grants_require_one_proved_challenge_and_a_live_parent() -> Result<()> {
-        use actr_protocol::verifier::compute::{
-            POLICY_VERSION,
-            evidence::{Coverage, EvidenceCoverage},
-            receipt::{Permission, Tcb},
-        };
-        use ed25519_dalek::{Signer, SigningKey};
-        let key = SigningKey::from_bytes(&[33; 32]);
-        let now = now_ms();
-        let authority = Authority {
-            requires_report: false,
+    fn authority(key: &SigningKey) -> Authority {
+        Authority {
             verifier: key.verifying_key(),
             profile: 7,
             hardware_profile: [5; 32],
@@ -465,121 +529,211 @@ mod tests {
             deployment_digest: [15; 32],
             gate: Arc::default(),
             grants: Mutex::default(),
+        }
+    }
+
+    async fn set_report(authority: &Authority, deadline: Option<u64>) -> Result<bool> {
+        let mut state = authority.grants.lock().await;
+        authority.set_report(&mut state, deadline)
+    }
+
+    fn request(
+        authority: &Authority,
+        key: &SigningKey,
+        now: u64,
+        id: u8,
+        previous: Option<[u8; 16]>,
+        (launch, generation): ([u8; 32], u64),
+        expires: u64,
+    ) -> (Claim, Value) {
+        let ctx = Claim {
+            challenge_id: [id; 16],
+            nonce: [2; 32],
+            realm: "fixture@example.test".into(),
+            subject: ActrStateRef {
+                actr_id: "1.fixture@example.test".into(),
+                principal_id: "ab".repeat(32),
+                revision: 12,
+                actr_state_digest: vec![7; 32].into(),
+            },
+            actr_key_digest: [8; 32],
+            instance_id: authority.instance,
+            service_id: uuid::Uuid::from_u128(2),
+            deployment_revision: 27,
+            lease_generation: generation,
+            profile_sequence: authority.profile,
+            policy_digest: [14; 32],
+            deployment_digest: authority.deployment_digest,
+            reference_digest: [16; 32],
+            launch_digest: launch,
+            audience: "runtime-verifier".into(),
+            purpose: Purpose::RuntimeAdmission,
+            model_digest: authority.model,
+            archive_digest: authority.archive,
+            recipient_key_digest: [22; 32],
+            channel_digest: [23; 32],
+            expires_at_ms: now + 60_000,
         };
-        let fixture = |v: u8, parent: Option<[u8; 16]>| {
-            let purpose = if parent.is_none() {
-                Purpose::RuntimeAdmission
-            } else {
-                Purpose::ServeSession
-            };
-            let ctx = Claim {
-                challenge_id: [v; 16],
-                nonce: [2; 32],
-                realm: "fixture@example.test".into(),
-                subject: ActrStateRef {
-                    actr_id: "1.fixture@example.test".into(),
-                    principal_id: "ab".repeat(32),
-                    revision: 12,
-                    actr_state_digest: vec![7; 32].into(),
-                },
-                actr_key_digest: [8; 32],
-                instance_id: authority.instance,
-                service_id: uuid::Uuid::from_u128(2),
-                deployment_revision: 27,
-                lease_generation: 9,
-                profile_sequence: authority.profile,
-                policy_digest: [14; 32],
-                deployment_digest: authority.deployment_digest,
-                reference_digest: [16; 32],
-                launch_digest: [17; 32],
-                audience: purpose_audience(purpose).into(),
-                purpose,
-                model_digest: authority.model,
-                archive_digest: authority.archive,
-                recipient_key_digest: [22; 32],
-                channel_digest: [23; 32],
-                expires_at_ms: now + 60_000,
-            };
-            let assessment = Assessment {
-                permission: Permission::Allow,
-                policy_version: POLICY_VERSION.into(),
-                tcb: Tcb::UpToDate,
-                advisories: vec![],
-                warnings: vec!["GPU_PHYSICAL_BINDING_UNKNOWN".into()],
-                coverage: EvidenceCoverage {
-                    cpu: Coverage::Verified,
-                    boot: Coverage::Verified,
-                    accelerator: Coverage::Verified,
-                    attachment: Coverage::Unknown,
-                },
-                profile_digest: authority.hardware_profile,
-                findings_digest: [6; 32],
-                previous: None,
-                admission: parent,
-            };
-            let current = CurrentResult {
-                id: ctx.challenge_id,
-                revocation_generation: 3,
-                deadline_ms: now + 300_000,
-            };
-            let claims = ResultClaims {
-                id: current.id,
-                revocation_generation: 3,
-                issued_at_ms: now,
-                not_after_ms: now + if parent.is_some() { 90_000 } else { 240_000 },
-                evidence_digest: [4; 32],
-                assessment_digest: assessment.digest().unwrap(),
-            };
-            let signature = key.sign(&claims.signing_input(&ctx).unwrap()).to_bytes();
-            (
-                ctx,
-                json!({"op":"authorize","claims":claims,"assessment":assessment,"signature":hex::encode(signature),"current":current}),
-            )
+        let assessment = Assessment {
+            permission: Permission::Allow,
+            policy_version: POLICY_VERSION.into(),
+            tcb: Tcb::UpToDate,
+            advisories: vec![],
+            warnings: vec![],
+            coverage: EvidenceCoverage {
+                cpu: Coverage::Verified,
+                boot: Coverage::Verified,
+                accelerator: Coverage::Verified,
+                attachment: Coverage::Unknown,
+            },
+            profile_digest: authority.hardware_profile,
+            findings_digest: [6; 32],
+            previous,
+            admission: None,
         };
-        let (early, req) = fixture(2, Some([1; 16]));
-        authority.grants.lock().await.remember(early, now)?;
-        assert!(authority.authorize(&req).await.is_err());
-        let (runtime, request) = fixture(1, None);
-        assert!(authority.authorize(&request).await.is_err());
-        authority
-            .grants
-            .lock()
-            .await
-            .remember(runtime.clone(), now)?;
-        authority.authorize(&request).await?;
+        let current = CurrentResult {
+            id: ctx.challenge_id,
+            revocation_generation: generation,
+            deadline_ms: now + 500_000,
+        };
+        let claims = ResultClaims {
+            id: current.id,
+            revocation_generation: generation,
+            issued_at_ms: now,
+            not_after_ms: expires,
+            evidence_digest: [4; 32],
+            assessment_digest: assessment.digest().unwrap(),
+        };
+        let signature = key.sign(&claims.signing_input(&ctx).unwrap()).to_bytes();
+        (
+            ctx,
+            json!({"op":"authorize","claims":claims,"assessment":assessment,"signature":hex::encode(signature),"current":current}),
+        )
+    }
+
+    #[test]
+    fn control_rejects_unverified_identity_and_legacy_session_operations() {
+        for invalid in [
+            json!({"op":"rpc","method":"fixture.v1.Example.Two","data":"01"}),
+            json!({"op":"front-identity"}),
+            json!({"op":"identity_without_report"}),
+            json!({"op":"identity","caller":"untrusted"}),
+            json!({"op":"prove","context":[],"signature":"","target":"other"}),
+            json!({"op":"authorize","claims":{},"assessment":{},"current":{},"signature":"","caller":"spoofed"}),
+            json!({"op":"revoke","channel":"other","id":"other"}),
+            json!({"op":"fence","channel":"other"}),
+        ] {
+            assert!(operation(&invalid).is_err());
+        }
+        for op in ["identity", "capabilities", "fence"] {
+            assert_eq!(operation(&json!({"op":op})).unwrap(), op);
+        }
+        assert_eq!(
+            runtime_purpose("runtime-admission").unwrap(),
+            Purpose::RuntimeAdmission
+        );
+        assert!(runtime_purpose("serve-session").is_err());
+    }
+
+    #[tokio::test]
+    async fn runtime_admission_requires_report_proof_and_same_launch_and_lease() -> Result<()> {
+        let key = SigningKey::from_bytes(&[33; 32]);
+        let authority = authority(&key);
+        let now = now_ms();
+        let (first, first_request) =
+            request(&authority, &key, now, 1, None, ([17; 32], 9), now + 180_000);
+        assert!(!set_report(&authority, None).await?);
         assert!(
             authority
                 .grants
                 .lock()
                 .await
-                .remember(runtime, now)
+                .remember(first.clone(), now)
                 .is_err()
         );
-        assert!(authority.authorize(&request).await.is_err());
+        assert!(authority.authorize(&first_request).await.is_err());
+        assert!(set_report(&authority, Some(now + 90_000)).await?);
+        authority.grants.lock().await.remember(first.clone(), now)?;
+        authority.authorize(&first_request).await?;
+        assert!(authority.authorize(&first_request).await.is_err());
+        assert!(authority.grants.lock().await.remember(first, now).is_err());
+
+        for (id, launch, generation) in [(3, [18; 32], 9), (4, [17; 32], 10)] {
+            let (ctx, req) = request(
+                &authority,
+                &key,
+                now,
+                id,
+                Some([1; 16]),
+                (launch, generation),
+                now + 240_000,
+            );
+            authority.grants.lock().await.remember(ctx, now)?;
+            assert!(authority.authorize(&req).await.is_err());
+        }
+        let (ctx, mut bad_signature) = request(
+            &authority,
+            &key,
+            now,
+            5,
+            Some([1; 16]),
+            ([17; 32], 9),
+            now + 240_000,
+        );
+        authority.grants.lock().await.remember(ctx, now)?;
+        bad_signature["signature"] = json!("00".repeat(64));
+        assert!(authority.authorize(&bad_signature).await.is_err());
+
+        let (renewal, req) = request(
+            &authority,
+            &key,
+            now,
+            6,
+            Some([1; 16]),
+            ([17; 32], 9),
+            now + 300_000,
+        );
+        authority.grants.lock().await.remember(renewal, now)?;
+        authority.authorize(&req).await?;
+        authority.fence().await?;
+        authority.fence().await?;
+        assert!(set_report(&authority, Some(now + 120_000)).await.is_err());
+        let (after_close, req) = request(
+            &authority,
+            &key,
+            now,
+            7,
+            Some([6; 16]),
+            ([17; 32], 9),
+            now + 360_000,
+        );
+        assert!(
+            authority
+                .grants
+                .lock()
+                .await
+                .remember(after_close, now)
+                .is_err()
+        );
         assert!(authority.authorize(&req).await.is_err());
-        let (unrelated, request) = fixture(3, Some([9; 16]));
-        authority.grants.lock().await.remember(unrelated, now)?;
-        assert!(authority.authorize(&request).await.is_err());
-        let (tampered, mut request) = fixture(4, Some([1; 16]));
-        authority.grants.lock().await.remember(tampered, now)?;
-        request["signature"] = json!("00".repeat(64));
-        assert!(authority.authorize(&request).await.is_err());
-        let (valid, request) = fixture(5, Some([1; 16]));
-        authority.grants.lock().await.remember(valid.clone(), now)?;
-        authority.authorize(&request).await?;
-        authority
-            .gate
-            .revoke(valid.channel_digest, valid.challenge_id)?;
-        assert!(authority.authorize(&request).await.is_err());
         Ok(())
     }
 
-    #[test]
-    fn purposes_have_distinct_audiences() {
-        assert_eq!(
-            purpose_audience(Purpose::RuntimeAdmission),
-            "runtime-verifier"
-        );
-        assert_eq!(purpose_audience(Purpose::ServeSession), "session-peer");
+    #[tokio::test]
+    async fn report_loss_or_regression_permanently_fences_authority() -> Result<()> {
+        let key = SigningKey::from_bytes(&[34; 32]);
+        let now = now_ms();
+        let lost = authority(&key);
+        assert!(set_report(&lost, Some(now + 60_000)).await?);
+        assert!(set_report(&lost, Some(now + 60_000)).await?);
+        assert!(set_report(&lost, Some(now + 90_000)).await?);
+        assert!(set_report(&lost, None).await.is_err());
+        assert!(set_report(&lost, Some(now + 120_000)).await.is_err());
+
+        let regressed = authority(&key);
+        assert!(set_report(&regressed, Some(now + 60_000)).await?);
+        assert!(set_report(&regressed, Some(now + 30_000)).await.is_err());
+        assert!(set_report(&regressed, Some(now + 120_000)).await.is_err());
+        Ok(())
     }
 }

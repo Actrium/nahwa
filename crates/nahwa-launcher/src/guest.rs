@@ -139,12 +139,10 @@ struct Grants {
     consumed: HashMap<[u8; 32], u64>,
     admission: Option<Grant>,
     launch: Option<[u8; 32]>,
-    sessions: HashMap<[u8; 32], Grant>,
 }
 
 struct Ticket {
     grant: Grant,
-    channel: [u8; 32],
     launch: [u8; 32],
 }
 
@@ -195,7 +193,11 @@ impl Grants {
     }
 
     fn challenge(&mut self, purpose: Purpose, context: [u8; 32], now: u64) -> Result<()> {
-        if self.admission.is_some() || purpose == Purpose::ServeSession {
+        ensure!(
+            purpose == Purpose::RuntimeAdmission,
+            "unsupported Guest purpose"
+        );
+        if self.admission.is_some() {
             self.check_admission(now)?;
         }
         self.pending.retain(|_, p| p.expires > now);
@@ -230,6 +232,10 @@ impl Grants {
         purpose: Purpose,
         now: u64,
     ) -> Result<Ticket> {
+        ensure!(
+            purpose == Purpose::RuntimeAdmission,
+            "unsupported Guest purpose"
+        );
         let c = &signed["claims"];
         let signature = Signature::from_bytes(&field(&signed["signature"])?);
         verifier.verify_strict(jcs(c).as_bytes(), &signature)?;
@@ -239,12 +245,6 @@ impl Grants {
             .remove(&context)
             .context("unproven Guest challenge")?;
         self.consumed.insert(context, pending.expires);
-        let admission = purpose == Purpose::RuntimeAdmission;
-        let (audience, ttl) = if admission {
-            ("runtime-verifier", 600_000)
-        } else {
-            ("session-peer", CHALLENGE_TTL)
-        };
         let grant = Grant {
             id: field(&c["id"])?,
             issued: c["issued"].as_u64().context("missing issue time")?,
@@ -257,14 +257,16 @@ impl Grants {
                 && grant.issued > 0
                 && grant.issued <= now
                 && now < grant.expires
-                && grant.expires - grant.issued <= ttl
-                && c["audience"] == audience
+                && grant.expires - grant.issued <= 600_000
+                && c["audience"] == "runtime-verifier"
                 && c["purpose"] == purpose.as_str()
                 && c["instance"] == peer.instance.to_string()
                 && c["epoch"] == peer.epoch
                 && field::<32>(&c["guest_sign"])? == *peer.key.as_bytes()
                 && field::<32>(&c["guest_dh"])? == peer.dh
-                && field::<32>(&c["model_digest"])? == peer.model,
+                && field::<32>(&c["model_digest"])? == peer.model
+                && c.get("client_sign").is_none()
+                && c.get("client_dh").is_none(),
             "receipt does not match the public Guest launch"
         );
         let subject = c["subject"].as_str().context("missing subject")?;
@@ -296,43 +298,12 @@ impl Grants {
             self.launch.is_none_or(|s| s == launch),
             "changed Guest ticket scope"
         );
-        let channel = field(&c["channel"])?;
-        let previous = if admission {
-            ensure!(
-                c.get("admission") == Some(&Value::Null),
-                "unexpected runtime parent"
-            );
-            self.admission
-        } else {
-            let parent = self.check_admission(now)?;
-            let client_dh = field::<32>(&c["client_dh"])?;
-            let client_key = VerifyingKey::from_bytes(&field(&c["client_sign"])?)?;
-            let transcript = json!([
-                "actrium/session/1",
-                peer.instance,
-                c["guest_sign"],
-                c["guest_dh"],
-                c["client_dh"],
-                c["client_sign"]
-            ]);
-            ensure!(
-                field::<16>(&c["admission"])? == parent.id
-                    && grant.id != parent.id
-                    && !client_key.is_weak()
-                    && client_dh != peer.dh
-                    && field::<32>(&c["recipient"])? == hash_bytes(&peer.dh)
-                    && channel == hash_bytes(jcs(&transcript).as_bytes())
-                    && grant.issued >= parent.issued
-                    && grant.expires <= parent.expires,
-                "wrong Guest session or lifetime"
-            );
-            self.sessions.retain(|_, g| g.expires > now);
-            ensure!(
-                self.sessions.contains_key(&channel) || self.sessions.len() < 128,
-                "Guest session limit"
-            );
-            self.sessions.get(&channel).copied()
-        };
+        field::<32>(&c["channel"])?;
+        ensure!(
+            c.get("admission") == Some(&Value::Null),
+            "unexpected runtime parent"
+        );
+        let previous = self.admission;
         let predecessor = c.get("previous").context("missing grant predecessor")?;
         if let Some(last) = previous {
             ensure!(
@@ -346,11 +317,7 @@ impl Grants {
         } else {
             ensure!(predecessor.is_null(), "unexpected grant predecessor");
         }
-        Ok(Ticket {
-            grant,
-            channel,
-            launch,
-        })
+        Ok(Ticket { grant, launch })
     }
 }
 

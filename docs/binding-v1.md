@@ -1,6 +1,6 @@
 # Compute evidence binding v1
 
-The public compute protocol specifies the exact byte binding for hardware evidence. The implemented evidence profile covers one accelerator. Conformance checks can generate a synthetic model digest and a `serve-session` challenge locally. Index 20 is the SHA-256 of the canonical array `[purpose, scope_inputs.model, scope_inputs.archive]`. Use authentic hardware reports and approved references for deployment qualification.
+The public compute protocol specifies the exact byte binding for hardware evidence. The evidence profile covers one accelerator and the `runtime-admission` purpose. Index 20 is the SHA-256 of the canonical array `[purpose, scope_inputs.model, scope_inputs.archive]`. Use authentic hardware reports and approved references for deployment qualification.
 
 ## Fixed context
 
@@ -24,9 +24,9 @@ The context is exactly this ordered array. The table identifies authoritative va
 
 Digests are 32 bytes before hex encoding. The versioned launch digest at index 17 commits to the live Actor, ASP operation, revision and generation, instance, signed deployment digest, inventory, Guest entry, applied configuration and Guest keys. The signed deployment and verifier policy separately bind approved releases and references. Use the typed, domain-separated public implementations in `actr-protocol`.
 
-The trusted launcher assembles facts from its verified snapshot and the supervisor's live record. Loran reconstructs the context from its approved deployment and registered Actor. The launcher proves possession over the challenge and the original evidence frame. Hyper proves possession using the current Actor key. The Guest proves possession over the launch, challenge, purpose and model. The service session adds the approved peer proof for the negotiated endpoint. [Peer authorization and session protocol](serving-sessions.md)
+The trusted launcher assembles facts from its verified snapshot and the supervisor's live record. Loran reconstructs the context from its approved deployment and registered Actor. The launcher proves possession over the challenge and original evidence frame. Hyper proves possession using the current Actor key. The Guest proves possession over the launch, challenge, purpose and model. [RPC authorization](serving-sessions.md)
 
-For runtime admission, indices 21–22 select the launcher key and its control channel. For serving they select the Guest agreement key and inner channel transcript. The signed object scope binds the public model selection and complete archive. The verifier accepts `runtime-admission` and `serve-session` in their distinct audiences.
+Indices 21–22 select the launcher key and its control channel. The signed object scope binds the public model selection and complete archive. The compute protocol accepts only `runtime-admission`; its Guest-facing projection uses `actrium/compute-ticket/2`, and the signed deployment uses `actrium/compute-deployment/4`. Serving authorization is a separate short-lived RPC grant tied to the authenticated Hyper channel, not a compute challenge with a peer–Guest transcript.
 
 ## Binding procedure
 

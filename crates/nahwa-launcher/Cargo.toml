@@ -20,7 +20,6 @@ hex.workspace = true
 libc.workspace = true
 nahwa-gpu = { path = "../nahwa-gpu" }
 nahwa-integrity = { path = "../nahwa-integrity" }
-nahwa-attestation = { path = "../nahwa-attestation" }
 nahwa-evidence = { path = "../nahwa-evidence" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 ring = "0.17"

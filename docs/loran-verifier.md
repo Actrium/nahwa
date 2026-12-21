@@ -10,7 +10,7 @@ Loran owns the one-use challenge, authenticated subject and lease, evaluation of
 | Is the launch assigned and approved? | Loran binds the current operation, deployment revision and exclusive GPU lease to the signed approval, verified artifact and live launch identity. |
 | Are the reports authentic? | The Rust provider validates original CPU and accelerator evidence, boot measurements, endorsements, trusted time and revocation. |
 | Are the reports for this request? | Loran reconstructs the expected context from approved inputs, then checks the authenticated GPU nonce, CPU report data, evidence digests, measurements and role-specific proofs. |
-| Can this peer send data? | The relying endpoint needs a current `serve-session` result, the admitted model and its exact peer–Guest transcript. |
+| Can this peer send data? | Each Hyper endpoint needs a current signed RPC grant for the actual authenticated channel, route and invocation. A measured grant also requires the admitted Service and its current execution binding. |
 
 Appraisal is an in-process library call in Loran Verifier. Vendor tools use separately bounded child processes where required. Select CPU and accelerator evidence formats, provider combination and reference digests from approved inputs before decoding. Honor request deadlines and cancel on provider failure. A provider returns observed facts or typed errors. It has no signing authority or alternate admission path. [Provider selection and limits](rust-migration.md#loran-integration-decision)
 
@@ -21,7 +21,7 @@ Appraisal is an in-process library call in Loran Verifier. Vendor tools use sepa
 | `actr-protocol/src/verifier/compute` | Canonical context, exact evidence framing, scoped transport, receipts, warnings and versioned possession proofs |
 | `loran-server/src/service/http/verifier/attestation` | Optional router, protected configuration, provider integration, assignment and identity checks, single-use ledger and policy |
 | `asp-protocol` and `loran-asp` | Signed release metadata, the live assignment and independent slot fencing |
-| `actr-hyper` | Use the live Actor identity for possession proofs and authenticated peer routing. The embedded, independently signed `actr` Runtime composes the public OCI guest and policy interfaces through `actr oci managed-relay`. |
+| `actr-hyper` | Use the live Actor identity for possession proofs, authenticated peer routing and channel-pinned RPC authorization. The measured, independently signed `actr` Runtime composes the public OCI guest and policy interfaces through `actr oci managed-relay`. |
 | Realm Signer | Sign exact versioned inputs. The verifier checks returned signatures before publishing. |
 
 ## Request and state model
@@ -31,12 +31,14 @@ The verifier composition exposes `POST /verifier/v1/compute/{op}`. Requests bind
 | Operation group | State transition |
 | --- | --- |
 | `registration` | Authenticate the managed Service and approved live launch against current Realm state and assignment. |
-| `challenge`, `evidence` | Issue and consume a single-use challenge. Require the appropriate launcher, Actor, Guest and peer proofs. Appraise once and recheck authoritative state before signing and publication. |
+| `challenge`, `evidence` | Issue and consume a single-use runtime-admission challenge. Require launcher, Actor and Guest proofs. Appraise once and recheck authoritative state before signing and publication. |
 | `current`, `ready` | Read and verify the current scoped result, or mark readiness against a current runtime admission. |
-| `revoke-session`, `invalidate` | Fence the affected channel or instance and invalidate dependent authority. |
+| `invalidate` | Fence the affected instance and invalidate dependent authority. |
 | `acquire`, `renew`, `status`, `revoke`, `release`, `quarantine` | Reconcile the authoritative GPU slot and independent generation. |
 
-`runtime-admission` is addressed to the launcher and gates read-only model publication. After the admitted model and engine are ready, `serve-session` binds the separate Guest and peer keys to the current parent admission. Readiness alone cannot authorize traffic. Bound signed grant expiry by current assignment, collateral and parent admission. Revoke dependent results on stale identity, generation change, expired parent or lost supervision.
+`runtime-admission` is the sole compute purpose. It is addressed to the launcher and gates read-only model publication. The separate `/rpc-authorization/query` HTTPS endpoint issues signed grants for the actual authenticated transport and invocation; both Hyper endpoints independently request and verify them. Grants last at most five seconds and are also bounded by the relevant credentials and current measured admission. Readiness alone cannot authorize traffic. Revoke dependent authority on stale identity, generation change, expired admission or lost supervision.
+
+The signed AppProfile must explicitly set `measured_rpc` to `true` on the protected target and pin the Realm Verifier. A measured grant binds the live Service identity, runtime instance, deployment, Guest, GPU lease generation and admission to the endpoint keys, handshake, channel generation, transport binding, route and invocation. Configured measured assurance cannot fall back to an ordinary grant. Ordinary configurations may authorize ordinary calls without asserting measured execution. Controlled measured authorization requires a signed non-Debug release; a Debug release remains marked and is not controlled.
 
 Preserve consumed challenges and the signed result projections needed for independent audit. Keep raw evidence and credentials out of durable receipts and status output. The audited projection authenticates history. A relying endpoint still checks current authoritative state.
 

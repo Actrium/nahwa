@@ -217,6 +217,25 @@ fn authenticate(
     })
 }
 
+/// The endpoint and CA bundle are committed by the operator's Storage Grant.
+#[cfg(target_os = "linux")]
+pub(super) fn status_endpoint(raw: &[u8]) -> Result<(String, String)> {
+    let p: Profile = serde_json::from_slice(raw)?;
+    ensure!(
+        p.format == "actrium.pool-profile/1"
+            && matches!(p.port, 8443 | 18443)
+            && !p.provider.is_empty()
+            && p.provider
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')),
+        "invalid authority endpoint"
+    );
+    Ok((
+        format!("https://{}:{}/v1/authority/check", p.provider, p.port),
+        p.ca_pem,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,23 +318,4 @@ mod tests {
         assert!(authenticate(&pack(&req)?, &profile, &rootfs, 100, &trust).is_err());
         Ok(())
     }
-}
-
-/// The endpoint and CA bundle are committed by the operator's Storage Grant.
-#[cfg(target_os = "linux")]
-pub(super) fn status_endpoint(raw: &[u8]) -> Result<(String, String)> {
-    let p: Profile = serde_json::from_slice(raw)?;
-    ensure!(
-        p.format == "actrium.pool-profile/1"
-            && matches!(p.port, 8443 | 18443)
-            && !p.provider.is_empty()
-            && p.provider
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')),
-        "invalid authority endpoint"
-    );
-    Ok((
-        format!("https://{}:{}/v1/authority/check", p.provider, p.port),
-        p.ca_pem,
-    ))
 }

@@ -36,7 +36,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(peer_dh: Option<[u8; 32]>) -> Self {
+    fn new() -> Self {
         let now = now_ms();
         let d = Deployment {
             package_ref: "backend".into(),
@@ -56,7 +56,6 @@ impl Fixture {
             device: [10; 32],
             launcher: vk(1),
             verifier: vk(2),
-            peer: vk(3),
             generation: 1,
         };
         let client =
@@ -88,7 +87,6 @@ impl Fixture {
             id: [16; 16],
             nonce: [17; 32],
             expires_ms: now + 60_000,
-            peer_dh,
         };
         let ctx = challenge.context(&d, &l, &r).unwrap();
         let signature = key(2).sign(&challenge_input(&ctx, now).unwrap());
@@ -124,12 +122,7 @@ impl Fixture {
 
     fn proof(&self) -> VerifiedChallenge<'_> {
         self.issued
-            .verify(
-                &self.ctx,
-                &key(2).verifying_key(),
-                self.issued.challenge.peer_dh,
-                self.now,
-            )
+            .verify(&self.ctx, &key(2).verifying_key(), self.now)
             .unwrap()
     }
 
@@ -184,7 +177,7 @@ impl Fixture {
             profile_digest: self.d.hardware_profile,
             findings_digest: [23; 32],
             previous: None,
-            admission: self.issued.challenge.peer_dh.map(|_| [24; 16]),
+            admission: None,
         };
         let claims = ResultClaims {
             id: self.ctx.challenge_id,
@@ -207,7 +200,6 @@ impl Fixture {
             "policy":x[14],"deployment":x[15],"reference":x[16],"launch":x[17],
             "audience":x[18],"purpose":x[19],"scope":x[20],"recipient":x[21],"channel":x[22],
             "guest_sign":hex::encode(self.l.guest_sign),"guest_dh":hex::encode(self.l.guest_dh),
-            "client_dh":self.issued.challenge.peer_dh.map(hex::encode),"client_sign":hex::encode(self.d.peer),
             "model_digest":hex::encode(self.d.model), "issued":self.now,"expires":claims.not_after_ms,
             "archive_digest":hex::encode(self.d.archive), "findings":hex::encode(assessment.findings_digest),
             "previous":null,"admission":assessment.admission.map(hex::encode),"evidence":hex::encode(DIGEST),
@@ -240,27 +232,24 @@ fn signed(claims: Value) -> Value {
 }
 
 #[test]
-fn challenge_requires_the_authorized_peer_and_local_context() {
-    let f = Fixture::new(Some([32; 32]));
-    let verify = |ctx: &ComputeContext, signer: u8, endpoint, now| {
+fn challenge_requires_runtime_purpose_and_local_context() {
+    let f = Fixture::new();
+    let verify = |ctx: &ComputeContext, signer: u8, now| {
         f.issued
-            .verify(ctx, &key(signer).verifying_key(), endpoint, now)
+            .verify(ctx, &key(signer).verifying_key(), now)
             .is_ok()
     };
-    let peer = f.issued.challenge.peer_dh;
-    assert!(verify(&f.ctx, 2, peer, f.now));
-    assert!(!verify(&f.ctx, 2, None, f.now));
-    assert!(!verify(&f.ctx, 2, Some([33; 32]), f.now));
-    assert!(!verify(&f.ctx, 2, peer, f.ctx.expires_at_ms));
-    assert!(!verify(&f.ctx, 1, peer, f.now));
+    assert!(verify(&f.ctx, 2, f.now));
+    assert!(!verify(&f.ctx, 2, f.ctx.expires_at_ms));
+    assert!(!verify(&f.ctx, 1, f.now));
     let mut altered = f.ctx.clone();
     altered.lease_generation += 1;
-    assert!(!verify(&altered, 2, peer, f.now));
+    assert!(!verify(&altered, 2, f.now));
 }
 
 #[tokio::test]
 async fn actor_requires_the_registered_identity_and_one_complete_frame() {
-    let f = Fixture::new(None);
+    let f = Fixture::new();
     let proof = f.proof();
     let fields = f.ctx.fields().unwrap();
     let (client, server) = UnixStream::pair().unwrap();
@@ -302,189 +291,141 @@ async fn actor_requires_the_registered_identity_and_one_complete_frame() {
 
 #[test]
 fn receipt_and_guest_ticket_must_agree_on_all_authorization_fields() {
-    for endpoint in [None, Some([33; 32])] {
-        let f = Fixture::new(endpoint);
-        let grant = f.grant();
-        let input = f.input();
-        let proof = f.proof();
-        let verify = |g: &Grant, digest, now| input.verify_grant(g, &f.issued, &proof, digest, now);
-        verify(&grant, DIGEST, f.now).unwrap();
-        assert!(verify(&grant, [8; 32], f.now).is_err());
-        assert!(verify(&grant, DIGEST, f.ctx.expires_at_ms).is_err());
+    let f = Fixture::new();
+    let grant = f.grant();
+    let input = f.input();
+    let proof = f.proof();
+    let verify = |g: &Grant, digest, now| input.verify_grant(g, &f.issued, &proof, digest, now);
+    verify(&grant, DIGEST, f.now).unwrap();
+    assert!(verify(&grant, [8; 32], f.now).is_err());
+    assert!(verify(&grant, DIGEST, f.ctx.expires_at_ms).is_err());
+    let mut changed = grant.clone();
+    changed.challenge.nonce[1] ^= 1;
+    assert!(verify(&changed, DIGEST, f.now).is_err());
+    let mut changed = grant.clone();
+    changed.signature = hex::encode([0; 64]);
+    assert!(verify(&changed, DIGEST, f.now).is_err());
+    let mut changed = grant.clone();
+    changed.ticket["signature"] = json!(hex::encode([0; 64]));
+    assert!(verify(&changed, DIGEST, f.now).is_err());
+    for name in grant.ticket["claims"].as_object().unwrap().keys() {
         let mut changed = grant.clone();
-        changed.challenge.nonce[1] ^= 1;
-        assert!(verify(&changed, DIGEST, f.now).is_err());
+        let mut claims = changed.ticket["claims"].clone();
+        claims.as_object_mut().unwrap().remove(name);
+        changed.ticket = signed(claims);
+        assert!(verify(&changed, DIGEST, f.now).is_err(), "{name}");
+    }
+    for (name, value) in [
+        ("tcb", json!("Revoked")),
+        ("tcb", json!("UpToDate")),
+        ("advisories", json!(["TEST-SA-99998"])),
+        (
+            "warnings",
+            json!(["GPU_PHYSICAL_BINDING_UNKNOWN", "CPU_TCB_OUT_OF_DATE"]),
+        ),
+        ("domain", json!("actrium/compute-ticket/0")),
+        ("decision", json!("DENY")),
+        ("policy_version", json!("default-v0")),
+        ("findings", json!(hex::encode([92; 32]))),
+        ("gpu_expiry_exception", json!(false)),
+        ("strict", json!("SUCCESS")),
+        ("client_sign", json!(hex::encode([3; 32]))),
+        ("client_dh", json!(null)),
+        ("gpu_ocsp_verified", json!(false)),
+        ("attachment", json!("verified")),
+        (
+            "cpu_collateral_expires",
+            json!(grant.claims.not_after_ms - 1),
+        ),
+        (
+            "gpu_collateral_expires",
+            json!(grant.claims.not_after_ms - 1),
+        ),
+        ("admission", json!(hex::encode([99; 16]))),
+    ] {
         let mut changed = grant.clone();
-        changed.signature = hex::encode([0; 64]);
-        assert!(verify(&changed, DIGEST, f.now).is_err());
-        let mut changed = grant.clone();
-        changed.ticket["signature"] = json!(hex::encode([0; 64]));
-        assert!(verify(&changed, DIGEST, f.now).is_err());
-        for name in grant.ticket["claims"].as_object().unwrap().keys() {
-            let mut changed = grant.clone();
-            let mut claims = changed.ticket["claims"].clone();
-            claims.as_object_mut().unwrap().remove(name);
-            changed.ticket = signed(claims);
-            assert!(verify(&changed, DIGEST, f.now).is_err(), "{name}");
-        }
-        for (name, value) in [
-            ("tcb", json!("Revoked")),
-            ("tcb", json!("UpToDate")),
-            ("advisories", json!(["TEST-SA-99998"])),
-            (
-                "warnings",
-                json!(["GPU_PHYSICAL_BINDING_UNKNOWN", "CPU_TCB_OUT_OF_DATE"]),
-            ),
-            ("domain", json!("actrium/compute-ticket/0")),
-            ("decision", json!("DENY")),
-            ("policy_version", json!("default-v0")),
-            ("findings", json!(hex::encode([92; 32]))),
-            ("gpu_expiry_exception", json!(false)),
-            ("strict", json!("SUCCESS")),
-            ("gpu_ocsp_verified", json!(false)),
-            ("attachment", json!("verified")),
-            (
-                "cpu_collateral_expires",
-                json!(grant.claims.not_after_ms - 1),
-            ),
-            (
-                "gpu_collateral_expires",
-                json!(grant.claims.not_after_ms - 1),
-            ),
-            ("admission", json!(hex::encode([99; 16]))),
-        ] {
-            let mut changed = grant.clone();
-            let mut claims = changed.ticket["claims"].clone();
-            claims[name] = value;
-            changed.ticket = signed(claims);
-            assert!(verify(&changed, DIGEST, f.now).is_err(), "{name}");
-        }
-        let old = grant.current;
-        for pointer in [
-            CurrentResult { id: [1; 16], ..old },
-            CurrentResult {
-                revocation_generation: old.revocation_generation + 1,
-                ..old
-            },
-            CurrentResult {
-                deadline_ms: old.deadline_ms - 1,
-                ..old
-            },
-        ] {
-            assert!(
-                input
-                    .verify_receipt(&grant, &f.ctx, &pointer, f.now)
-                    .is_err()
-            );
-        }
+        let mut claims = changed.ticket["claims"].clone();
+        claims[name] = value;
+        changed.ticket = signed(claims);
+        assert!(verify(&changed, DIGEST, f.now).is_err(), "{name}");
+    }
+    let old = grant.current;
+    for pointer in [
+        CurrentResult { id: [1; 16], ..old },
+        CurrentResult {
+            revocation_generation: old.revocation_generation + 1,
+            ..old
+        },
+        CurrentResult {
+            deadline_ms: old.deadline_ms - 1,
+            ..old
+        },
+    ] {
+        assert!(
+            input
+                .verify_receipt(&grant, &f.ctx, &pointer, f.now)
+                .is_err()
+        );
     }
 }
 
 #[test]
-fn admission_and_session_keep_independent_short_lifetimes() {
-    for (endpoint, ttl) in [(None, 600_000), (Some([33; 32]), 120_000)] {
-        let f = Fixture::new(endpoint);
-        let proof = f.proof();
-        for (extra, accepted) in [(0, true), (1, false)] {
-            let mut grant = f.grant();
-            grant.claims.not_after_ms = f.now + ttl + extra;
-            grant.current.deadline_ms = grant.claims.not_after_ms;
-            grant.signature = hex::encode(
-                key(2)
-                    .sign(&grant.claims.signing_input(&f.ctx).unwrap())
-                    .to_bytes(),
-            );
-            let mut claims = grant.ticket["claims"].clone();
-            claims["expires"] = json!(grant.claims.not_after_ms);
-            claims["cpu_collateral_expires"] = json!(grant.claims.not_after_ms);
-            grant.ticket = signed(claims);
-            assert_eq!(
-                f.input()
-                    .verify_grant(&grant, &f.issued, &proof, DIGEST, f.now)
-                    .is_ok(),
-                accepted
-            );
-        }
+fn runtime_admission_keeps_its_short_lifetime() {
+    let ttl = 600_000;
+    let f = Fixture::new();
+    let proof = f.proof();
+    for (extra, accepted) in [(0, true), (1, false)] {
+        let mut grant = f.grant();
+        grant.claims.not_after_ms = f.now + ttl + extra;
+        grant.current.deadline_ms = grant.claims.not_after_ms;
+        grant.signature = hex::encode(
+            key(2)
+                .sign(&grant.claims.signing_input(&f.ctx).unwrap())
+                .to_bytes(),
+        );
+        let mut claims = grant.ticket["claims"].clone();
+        claims["expires"] = json!(grant.claims.not_after_ms);
+        claims["cpu_collateral_expires"] = json!(grant.claims.not_after_ms);
+        grant.ticket = signed(claims);
+        assert_eq!(
+            f.input()
+                .verify_grant(&grant, &f.issued, &proof, DIGEST, f.now)
+                .is_ok(),
+            accepted
+        );
     }
 }
 
 #[test]
 fn signed_results_bind_all_default_policy_combinations() {
-    for endpoint in [None, Some([33; 32])] {
-        let f = Fixture::new(endpoint);
-        let input = f.input();
-        let proof = f.proof();
-        let verify = |g: &Grant| input.verify_grant(g, &f.issued, &proof, DIGEST, f.now);
-        for tcb in [Tcb::UpToDate, Tcb::OutOfDate] {
-            for binding in [Coverage::Verified, Coverage::Unknown] {
-                let g = f.result(tcb, binding);
-                verify(&g).unwrap();
-                let mut changed = g.clone();
-                changed.assessment.advisories.push("TEST-SA-NEW".into());
-                assert!(verify(&changed).is_err());
-                let mut changed = g.clone();
-                changed.assessment.warnings.push("UNEXPECTED".into());
-                assert!(verify(&changed).is_err());
-                let mut changed = g.clone();
-                changed.assessment.coverage.accelerator = Coverage::Unknown;
-                assert!(verify(&changed).is_err());
-                let mut changed = g.clone();
-                changed.assessment.policy_version = "default-v0".into();
-                assert!(verify(&changed).is_err());
-                let mut changed = g.clone();
-                let mut projection = g.ticket["claims"].clone();
-                projection["gpu_collateral_expires"] = json!(g.claims.not_after_ms);
-                changed.ticket = signed(projection.clone());
-                assert!(verify(&changed).is_err());
-                projection["gpu_expiry_exception"] = json!(false);
-                changed.ticket = signed(projection);
-                verify(&changed).unwrap();
-            }
+    let f = Fixture::new();
+    let input = f.input();
+    let proof = f.proof();
+    let verify = |g: &Grant| input.verify_grant(g, &f.issued, &proof, DIGEST, f.now);
+    for tcb in [Tcb::UpToDate, Tcb::OutOfDate] {
+        for binding in [Coverage::Verified, Coverage::Unknown] {
+            let g = f.result(tcb, binding);
+            verify(&g).unwrap();
+            let mut changed = g.clone();
+            changed.assessment.advisories.push("TEST-SA-NEW".into());
+            assert!(verify(&changed).is_err());
+            let mut changed = g.clone();
+            changed.assessment.warnings.push("UNEXPECTED".into());
+            assert!(verify(&changed).is_err());
+            let mut changed = g.clone();
+            changed.assessment.coverage.accelerator = Coverage::Unknown;
+            assert!(verify(&changed).is_err());
+            let mut changed = g.clone();
+            changed.assessment.policy_version = "default-v0".into();
+            assert!(verify(&changed).is_err());
+            let mut changed = g.clone();
+            let mut projection = g.ticket["claims"].clone();
+            projection["gpu_collateral_expires"] = json!(g.claims.not_after_ms);
+            changed.ticket = signed(projection.clone());
+            assert!(verify(&changed).is_err());
+            projection["gpu_expiry_exception"] = json!(false);
+            changed.ticket = signed(projection);
+            verify(&changed).unwrap();
         }
     }
-}
-
-#[test]
-fn remote_proof_binds_authorized_signer_endpoint_and_each_challenge() {
-    let dh = [7; 32];
-    let f = Fixture::new(Some(dh));
-    let role = Possession::Peer { agreement_key: dh };
-    let valid = f.proof().sign(role, &key(3), f.now).unwrap();
-    let fresh = || Issued {
-        challenge: f.issued.challenge.clone(),
-        signature: f.issued.signature.clone(),
-    };
-    let checked = f.input().peer_proof(fresh(), dh, valid).unwrap();
-    assert_eq!(checked.issued.challenge, f.issued.challenge);
-    assert_eq!(checked.signature, valid);
-    assert_eq!(checked.agreement_key, dh);
-    let other = f.proof().sign(role, &key(9), f.now).unwrap();
-    assert!(f.input().peer_proof(fresh(), dh, other).is_err());
-    assert!(f.input().peer_proof(fresh(), [8; 32], valid).is_err());
-    let wrong_dh = f
-        .proof()
-        .sign(
-            Possession::Peer {
-                agreement_key: [8; 32],
-            },
-            &key(3),
-            f.now,
-        )
-        .unwrap();
-    assert!(f.input().peer_proof(fresh(), dh, wrong_dh).is_err());
-    let mut second = fresh();
-    second.challenge.nonce = [42; 32];
-    second.challenge.id = [92; 16];
-    let ctx = f.input().transcript(&second).unwrap();
-    second.signature = hex::encode(
-        key(2)
-            .sign(&challenge_input(&ctx, f.now).unwrap())
-            .to_bytes(),
-    );
-    assert!(f.input().peer_proof(second, dh, valid).is_err());
-    let mut forged = fresh();
-    forged.signature = hex::encode([0; 64]);
-    assert!(f.input().peer_proof(forged, dh, valid).is_err());
-    let admission = Fixture::new(None);
-    assert!(f.input().peer_proof(admission.issued, dh, valid).is_err());
 }

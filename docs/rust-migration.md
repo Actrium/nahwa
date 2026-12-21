@@ -35,7 +35,7 @@ flowchart TB
         D["Evidence collectors, local GPU lease and integrity"]
         U["OS supervisor and Syd"]
         H["actr oci managed-relay · Hyper process"]
-        W["Signed Guest, inner endpoint and CUDA"]
+        W["Signed Guest and CUDA"]
         Z["Verified local ZIP64 .actr"]
         F["Gated read-only model view"]
         M -->|"eligible placement"| L
@@ -46,13 +46,14 @@ flowchart TB
         L <--> D
         L <-->|"private control and live proof"| U
         U --> W
-        H <-->|"ciphertext only"| W
+        H <-->|"controlled local IPC"| W
     end
     P -->|"authenticated deployment"| M
     R["ACTR Package"] -->|"approved HTTPS origin on cache miss"| M
     L <-->|"challenge, evidence and renewal"| V
     H <-->|"Actr proof"| V
-    C["Authenticated caller"] <-->|"peer proof and signed grant via gateway"| L
+    C["Authenticated caller"] <-->|"signed RPC authorization"| V
+    H <-->|"signed RPC authorization"| V
     C <-->|"encrypted requests and responses"| H
 ```
 
@@ -69,7 +70,6 @@ Use one-way Cargo dependencies. A fresh public checkout must resolve its lockfil
 | Public authorization | `loran-server/src/service/{manager.rs,http/authority.rs,http/verifier/}`, `loran-platform` | Own the public `AttestationProvider` interface, authentication, references, policy, durable challenges, current-state checks, assurance and revocation. Only Loran can request a verdict signature. |
 | `nahwa-evidence` and `nahwa-collector` | `crates/nahwa-evidence/src/{lib,ccel}.rs` and `crates/nahwa-collector/src/{lib,main}.rs` | Keep byte-preserving vendor envelopes, strict parsers, CCEL replay and privileged collection. Share canonical protocol math with Actrium. Keep CPU and accelerator adapters internal until their dependencies diverge. |
 | `nahwa-appraiser` | `crates/nahwa-appraiser` | Verify bounded DCAP, CCEL and accelerator inputs inside the verifier trust domain. Return typed observations. Expose diagnostics through the optional `actr confidential evidence` commands. |
-| `nahwa-attestation` | Rust challenge client and channel helpers | Validate signed results and drive challenge exchange, renewal and revocation using public binding and state types. |
 | `nahwa-gpu` and `nahwa-integrity` | Lease, inventory, CDI, private nodes, release and model checks | Run in the measured launcher. Produce an observed device plan, fenced local guard and authenticated read-only handles. Separate the local device lock from remote lease authority. |
 | `nahwa-launcher` | Protected workload lifecycle | Manage one launch state machine, process handles, readiness, teardown and crash recovery. Delegate execution and observation to the OS supervisor and public lifecycle. |
 | Guest provisioning | `crates/nahwa-provision` | Verify delegated first-boot authority, select optional storage and configure only the authorized units. Preserve existing disk contents on mismatches. |
@@ -100,11 +100,11 @@ Run destructive archive, boot and lifecycle cases against disposable copies. Kee
 
 ### One protocol and one identity
 
-1. Resolve the signed Profile, issuer, managed Actr ID and credential fingerprint, application, revision, assignment, actual slot, approved releases, artifact and model from authenticated state. Validate profile rotation against the authoritative profile, including both package digests and URLs, the signed Front dependency on the primary Service, the exact RPC contract and invite-only membership. Reject a deployment that merely asserts a stronger membership mode. Require proof with the same Actr key used by the live Runtime. Use runtime identity and possession proofs for the approved launcher and peer.
+1. Resolve the signed Profile, issuer, managed Actr ID and credential fingerprint, application, revision, assignment, actual slot, approved releases, artifact and model from authenticated state. Validate profile rotation against the authoritative profile, including both package digests and URLs, the signed Front dependency on the primary Service, the exact RPC contract and invite-only membership. Require `measured_rpc: true` for the protected target and a trusted Realm Verifier. Reject a deployment that merely asserts a stronger membership mode. Require proof with the same Actr key used by the live Runtime and possession proofs for the approved launcher and Guest.
 2. Loran issues a single-use, expiring challenge scoped to the authenticated subject, purpose, audience, instance and generation. Freeze the expected policy, references, platform, format versions, launcher key and signed launch digest. Compare those facts again immediately before committing the result and on every read. Persist challenge consumption and replay protection across restarts.
 3. Use `Binding::parse` and `Binding::report_data` in public `actr-protocol` as the common implementation for [v1](binding-v1.md). Generate the same synthetic context independently in both implementations and compare the encoded bytes. Preserve the canonical 24-field sequence and its signature domains. Include the approved provider combination, format identifiers, reference set, assignment, generation and live observations in the appropriate authenticated deployment, policy and launch digests. A change to the representation or derivation requires a distinct version and negative cross-version vectors.
 4. For the current profile, derive the device nonce from the canonical context, collect the original NVIDIA array and hash its exact bytes, including whitespace. Derive the 64-byte TDX report data from the context and that digest using the [specified domains](binding-v1.md#binding-procedure). Never accept nonce equality or a parsed and reserialized report as a substitute. Independently reconstruct the expected bytes on the verifier.
-5. Separate `runtime-admission`, addressed to the authenticated launcher, from `serve-session`, scoped to the peer–Guest transcript. Require launcher, Actr, Guest and peer possession as applicable. Keep private keys in their respective domains. Verify the signed result, purpose, recipient, session, model, generation and expiry before use. Reject stale or superseded keys, cross-purpose reuse and plaintext fallback.
+5. Use `runtime-admission` as the compute purpose addressed to the authenticated launcher. For each RPC, both Hyper endpoints independently verify a signed Verifier grant for the actual channel and invocation. Bind endpoint public keys, transport handshake and generation to the current measured Service, deployment, Guest and GPU lease. Keep private keys in their respective domains. Reject stale or superseded keys, expiry, replay and unverified fallback.
 
 ### Loran integration decision
 
@@ -191,8 +191,8 @@ Require storage eligibility before deployment. When the signed seed omits the op
 3. Recheck the complete archive SHA-256 and signature on both cache hits and newly downloaded bytes. Reject caller-selected paths and corrupt cache entries. The launcher revalidates the deployment, current profile, exact selection, immutable handle and all required permissions independently. Retain the same verified bytes for unpack and model publication. Check that the verified archive stays stable throughout launch. Bound every resource view to its signed range. Abort on loss of filesystem integrity.
 4. Acquire the authoritative ASP reservation and local exclusive guard. Check idleness, GPU mode, driver, visible count and normalized CDI. Stage the OCI layout and signed runtime only. Mount the model view with its resources hidden until current admission. Allow bounded reads of the signed ranges through FUSE. Recheck validity and bind the observed root and permitted mounts to the live launch record.
 5. Launch the selected Guest under isolated credentials, rootless Syd, a private device namespace and the exact per-device cgroup grant. Validate major and minor numbers, private inodes, ownership and permissions in the live namespace. Never chmod global device nodes. Keep provider and Agent credentials, the spool, proof devices and writable launcher state unreachable from the Guest and Hyper. Provide the bundled userspace through the approved read-only runtime. Keep host dependencies to the authorized driver and devices.
-6. Register the actual managed Actr, bind its proof to the live launch, obtain runtime admission, make the verified model available, confirm the engine owns the granted GPU and report readiness while no clients are connected. Next, complete a protected session from an independently authenticated caller. Derive readiness from the matching operation and live checks. Submit once and reconcile an idempotent retry. Require an authenticated Guest endpoint for each session. Separate ASP readiness from permission to send data.
-7. Renew before expiry, including slow cold starts. Stop admitting requests immediately on revocation, newer generation, stale identity, policy change or lost supervision. Close the stream, invalidate the endpoint, stop the cgroup, reclaim mounts and private nodes, verify an idle GPU and persist the fenced state before release. On uncertain cleanup, retain a durable quarantine across crashes. Only reconciliation with the authoritative assignment and a new observed clean state may clear it.
+6. Register the actual managed Actr, bind its proof to the live launch, obtain runtime admission, make the verified model available, confirm the engine owns the granted GPU and report readiness while no clients are connected. Next, authorize an RPC from an independently authenticated caller on the actual channel. Derive readiness from the matching operation and live checks. Submit once and reconcile an idempotent retry. Separate ASP readiness from permission to send data.
+7. Renew before expiry, including slow cold starts. Stop admitting requests immediately on revocation, newer generation, stale identity, policy change or lost supervision. Fence affected RPC work, stop the cgroup, reclaim mounts and private nodes, verify an idle GPU and persist the fenced state before release. On uncertain cleanup, retain a durable quarantine across crashes. Only reconciliation with the authoritative assignment and a new observed clean state may clear it.
 
 ### Failure and recovery invariants
 

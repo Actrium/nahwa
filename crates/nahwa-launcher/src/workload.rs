@@ -3,7 +3,7 @@
 mod authority;
 mod boot;
 pub(crate) use boot::cache_status;
-mod sessions;
+mod monitor;
 use crate::{
     assessment,
     authority::Client,
@@ -38,7 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    signal::unix::{SignalKind, signal},
+    signal::unix::{Signal, SignalKind, signal},
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -55,7 +55,13 @@ struct Running {
 }
 
 impl Running {
-    async fn execute(&mut self, b: &Boot, mut package: Package, slot: &Slot) -> Result<()> {
+    async fn execute(
+        &mut self,
+        b: &Boot,
+        mut package: Package,
+        slot: &Slot,
+        renew: &mut Signal,
+    ) -> Result<()> {
         let a = &b.accounts;
         b.check_fresh()?;
         slot.check()?;
@@ -78,6 +84,7 @@ impl Running {
         );
         eprintln!("Runtime mounted. Model hidden pending verified admission");
         let guest_log = b.guest_log(&package)?;
+        ensure!(!guest_log, "Guest logging must be disabled");
         let relay = self.relay.insert(
             b.start_relay(&package, guest_log)
                 .await
@@ -162,14 +169,13 @@ impl Running {
         let engine = host.engine(b).context("exclusive engine and bundled ABI")?;
         host.check(b)?;
         auth.ready(&grant).await?;
-        let endpoint = sessions::Endpoint::bind(b)?;
         control::notify_ready(&b.root, &b.snapshot, relay.actor_id())?;
         eprintln!(
             "{}",
             json!({"event":"ready","gpu_memory_mib":engine.2,"private_devices":true,
            "direct_archive":true,"profile":"actr.container/1"})
         );
-        endpoint.run(&auth, &mut host, grant, engine).await
+        monitor::run(&auth, &mut host, grant, engine, renew).await
     }
 
     async fn cleanup(&mut self, b: &Boot, slot: &Slot) -> Result<()> {
@@ -178,35 +184,40 @@ impl Running {
         if let Some(vol) = &self.volume {
             vol.fence()
         }
-        // Stop local inference before any network call. A disconnected
-        // authority must never delay sending the Guest its fence.
-        let mut graceful = false;
-        if let Some(mut guest) = self.guest.take() {
-            // Bound the graceful shutdown window even when the Guest is unresponsive.
-            let closed = timeout(Duration::from_secs(6), async {
-                guest.fence().await?;
-                guest.revoke().await
-            })
-            .await;
-            graceful = matches!(closed, Ok(Ok(())));
-            if !graceful {
-                eprintln!("Guest control closed before graceful exit")
+        // Fence the local data paths before any remote authority request.
+        let guest = self.guest.take();
+        let had_guest = guest.is_some();
+        let (graceful, hyper_fenced) = tokio::join!(
+            async {
+                let Some(mut guest) = guest else { return false };
+                let closed = timeout(Duration::from_secs(6), async {
+                    guest.fence().await?;
+                    guest.revoke().await
+                })
+                .await;
+                matches!(closed, Ok(Ok(())))
+            },
+            async {
+                let Some(relay) = self.relay.as_ref() else {
+                    return true;
+                };
+                matches!(
+                    timeout(Duration::from_secs(6), authority::fence(relay)).await,
+                    Ok(Ok(()))
+                )
             }
+        );
+        if had_guest && !graceful {
+            eprintln!("Guest control closed before graceful exit")
+        }
+        if !hyper_fenced {
+            eprintln!("Hyper fencing was not acknowledged");
         }
         if let Some(mut sandbox) = self.sandbox.take()
             && let Err(e) = sandbox.shutdown(graceful)
         {
             eprintln!("Sandbox shutdown: {e}");
             drained = false;
-        }
-        if self.registered {
-            let revoked = b
-                .client
-                .call("invalidate", json!({"instance":b.instance}))
-                .await;
-            if !matches!(revoked,Ok(ref answer) if answer["ok"]==true) {
-                eprintln!("Live grant invalidation was not acknowledged");
-            }
         }
         if let Some(relay) = self.relay.take() {
             let mut relay = relay;
@@ -227,6 +238,15 @@ impl Running {
                     eprintln!("Relay still referenced");
                     drained = false;
                 }
+            }
+        }
+        if self.registered {
+            let revoked = b
+                .client
+                .call("invalidate", json!({"instance":b.instance}))
+                .await;
+            if !matches!(revoked,Ok(ref answer) if answer["ok"]==true) {
+                eprintln!("Live grant invalidation was not acknowledged");
             }
         }
         if let Some(devices) = self.devices.take()
@@ -314,12 +334,15 @@ impl Host<'_> {
 pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
     let mut stop = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut revoke = signal(SignalKind::user_defined1())?;
+    let mut renew = signal(SignalKind::user_defined2())?;
     let b = Boot::prepare(root, deployment).context("authenticate local inputs")?;
     let cancelled = AtomicBool::new(false);
     let package = tokio::select! {
         biased;
         _=stop.recv()=>return Ok(()),
         _=interrupt.recv()=>return Ok(()),
+        _=revoke.recv()=>anyhow::bail!("runtime revocation requested"),
         result=b.package(&cancelled)=>result.context("local signed package")?,
     };
     let plan = b.inventory.plan(root)?;
@@ -334,9 +357,10 @@ pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
         biased;
         _=stop.recv()=>Ok(()),
         _=interrupt.recv()=>Ok(()),
+        _=revoke.recv()=>Err(anyhow::anyhow!("runtime revocation requested")),
         _=slot.revoked()=>Err(anyhow::anyhow!("accelerator revoked")),
         _=b.authority_revoked()=>Err(anyhow::anyhow!("current authorization lost")),
-        result=service.execute(&b,package,&slot)=>result,
+        result=service.execute(&b,package,&slot,&mut renew)=>result,
     };
     cancelled.store(true, Ordering::Release);
     if let Err(ref err) = result {

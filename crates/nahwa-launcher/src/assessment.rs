@@ -8,7 +8,7 @@ use actr_protocol::{
     verifier::{
         compute::{
             TICKET_DOMAIN,
-            context::Context as ComputeContext,
+            context::{Context as ComputeContext, Purpose},
             execution::{Challenge, Deployment, Grant, Launch, Registration},
             proofs::{CurrentResult, Possession, VerifiedChallenge, verify_challenge},
         },
@@ -53,13 +53,12 @@ impl Issued {
         &self,
         ctx: &'a ComputeContext,
         verifier: &VerifyingKey,
-        peer_dh: Option<[u8; 32]>,
         now: u64,
     ) -> Result<VerifiedChallenge<'a>> {
         ensure!(
-            self.challenge.peer_dh == peer_dh
+            ctx.purpose == Purpose::RuntimeAdmission
                 && self.challenge.expires_ms <= now.saturating_add(120_000),
-            "wrong endpoint or excessive challenge lifetime"
+            "wrong purpose or excessive challenge lifetime"
         );
         let fields = ctx.fields().map_err(anyhow::Error::msg)?;
         verify_challenge(
@@ -220,7 +219,6 @@ impl Inputs<'_> {
             "scope":hex::encode(ctx.scope_digest()), "findings":hex::encode(a.findings_digest),
             "recipient":hex::encode(ctx.recipient_key_digest), "channel":hex::encode(ctx.channel_digest),
             "guest_sign":hex::encode(self.launch.guest_sign), "guest_dh":hex::encode(self.launch.guest_dh),
-            "client_sign":hex::encode(d.peer), "client_dh":issued.challenge.peer_dh.map(hex::encode),
             "issued":c.issued_at_ms, "expires":c.not_after_ms, "evidence":hex::encode(digest),
             "previous":a.previous.map(hex::encode), "admission":a.admission.map(hex::encode),
             "decision":a.permission, "model_visibility":"public", "private_release":false,
@@ -232,6 +230,8 @@ impl Inputs<'_> {
         });
         ensure!(
             claims.get("strict").is_none()
+                && claims.get("client_sign").is_none()
+                && claims.get("client_dh").is_none()
                 && claims["cpu_collateral_expires"]
                     .as_u64()
                     .is_some_and(|t| t >= c.not_after_ms)
@@ -253,14 +253,7 @@ impl Inputs<'_> {
     }
 }
 
-/// Session proof material, checked before touching the Guest or starting
-/// vendor tools. It is consumed by a single assessment round.
-pub(crate) struct PeerProof {
-    issued: Issued,
-    signature: [u8; 64],
-    agreement_key: [u8; 32],
-}
-
+#[cfg(target_os = "linux")]
 impl Inputs<'_> {
     fn transcript(&self, issued: &Issued) -> Result<ComputeContext> {
         issued
@@ -268,14 +261,11 @@ impl Inputs<'_> {
             .context(self.deployment, self.launch, self.registration)
             .map_err(anyhow::Error::msg)
     }
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn issue(&self, peer_dh: Option<[u8; 32]>) -> Result<Issued> {
+
+    pub(crate) async fn issue(&self) -> Result<Issued> {
         let issued: Issued = serde_json::from_value(
             self.client
-                .call(
-                    "challenge",
-                    json!({"instance":self.launch.instance,"peer_dh":peer_dh}),
-                )
+                .call("challenge", json!({"instance":self.launch.instance}))
                 .await?,
         )
         .map_err(|_| anyhow!("invalid challenge response"))?;
@@ -283,54 +273,18 @@ impl Inputs<'_> {
         issued.verify(
             &ctx,
             &VerifyingKey::from_bytes(&self.deployment.verifier)?,
-            peer_dh,
             now_ms(),
         )?;
         Ok(issued)
     }
-    pub(crate) fn peer_proof(
-        &self,
-        issued: Issued,
-        agreement_key: [u8; 32],
-        signature: [u8; 64],
-    ) -> Result<PeerProof> {
-        let ctx = self.transcript(&issued)?;
-        let proof = issued.verify(
-            &ctx,
-            &VerifyingKey::from_bytes(&self.deployment.verifier)?,
-            Some(agreement_key),
-            now_ms(),
-        )?;
-        proof
-            .verify(
-                Possession::Peer { agreement_key },
-                &VerifyingKey::from_bytes(&self.deployment.peer)?,
-                &signature,
-                now_ms(),
-            )
-            .map_err(anyhow::Error::msg)?;
-        Ok(PeerProof {
-            issued,
-            signature,
-            agreement_key,
-        })
-    }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) enum Origin {
-    Runtime,
-    Remote(PeerProof),
-}
-
-/// Return a fresh grant only. The supervisor still checks the live admission
-/// and predecessor before forwarding a ticket or opening a serving channel.
+/// Return a fresh runtime grant after independently verifying its evidence.
 #[cfg(target_os = "linux")]
 pub(crate) async fn request(
     input: Inputs<'_>,
     guest: &mut crate::guest::Guest,
     relay: &crate::relay::Relay,
-    origin: Origin,
 ) -> Result<Grant> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     let d = input.deployment;
@@ -345,25 +299,11 @@ pub(crate) async fn request(
     );
     guest.check_live()?;
     relay.live()?;
-    let (issued, peer_dh, peer_signature) = match origin {
-        Origin::Runtime => (input.issue(None).await?, None, None),
-        Origin::Remote(peer) => (peer.issued, Some(peer.agreement_key), Some(peer.signature)),
-    };
+    let issued = input.issue().await?;
     let challenge = &issued.challenge;
     let ctx = input.transcript(&issued)?;
     let verifier = VerifyingKey::from_bytes(&d.verifier)?;
-    let proof = issued.verify(&ctx, &verifier, peer_dh, now_ms())?;
-    if let (Some(agreement_key), Some(sig)) = (peer_dh, peer_signature) {
-        proof
-            .verify(
-                Possession::Peer { agreement_key },
-                &VerifyingKey::from_bytes(&d.peer)?,
-                &sig,
-                now_ms(),
-            )
-            .map_err(anyhow::Error::msg)?;
-    }
-    let peer_signature = peer_signature.map(hex::encode);
+    let proof = issued.verify(&ctx, &verifier, now_ms())?;
     let guest_signature = guest.prove(ctx.purpose, proof.binding().context).await?;
     let actor = actor_proof(relay.connect().await?, &issued, &proof, input.registration).await?;
     let frame = collector::collect(&input, proof.binding()).await?;
@@ -375,7 +315,7 @@ pub(crate) async fn request(
         client.call("evidence", json!({
             "instance":l.instance, "challenge":challenge, "challenge_signature":issued.signature,
             "actor_signature":actor.signature, "credential":actor.credential,
-            "guest_signature":hex::encode(guest_signature), "peer_signature":peer_signature,
+            "guest_signature":hex::encode(guest_signature),
             "launcher_signature":hex::encode(launcher_signature), "frame":STANDARD.encode(frame.encode())
         })).await?
     ).map_err(|_| anyhow!("invalid evidence response"))?;

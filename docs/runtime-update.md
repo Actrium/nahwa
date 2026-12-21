@@ -73,7 +73,7 @@ Check the new pool identity, eligible profiles, hardware inventory, signed
 Service selection, caller ACL and independently approved deployment. Start
 through ASP with a fresh assignment, fencing generation, launch identity
 and endpoint keys. Require a new `runtime-admission` before exposing the
-model and a new `serve-session` before handling user data. Verify renewal,
+model and fresh channel-pinned RPC authorization before handling user data. Verify renewal,
 cancellation, revocation and reclamation on the candidate. Follow the
 [qualification gates](qualification.md#phase-2-actrium-os-migration).
 

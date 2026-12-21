@@ -12,11 +12,12 @@ use actr_hyper::{
 use actr_protocol::{
     Acl, ActrError, ActrResult, ReplyMode, RpcEnvelope,
     app_profile::{AppPackageSelection, AppProfile, AppProfilePackage},
-    verifier::{decode_digest, hash_bytes},
+    verifier::{RealmVerifier, VerifierBinding, decode_digest, hash_bytes},
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use ed25519_dalek::VerifyingKey;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -38,7 +39,6 @@ struct Actor {
 pub(super) struct Registration {
     pub actor: ActrRef,
     pub profile: u64,
-    pub requires_report: bool,
     pub hardware_profile: [u8; 32],
     pub deployment_digest: [u8; 32],
     pub instance: uuid::Uuid,
@@ -77,6 +77,38 @@ fn approved_routes(value: &Value, proto: &[u8]) -> Result<Routes> {
         );
     }
     Ok(routes)
+}
+
+fn require_measured_rpc(package: &AppProfilePackage) -> Result<()> {
+    ensure!(
+        package.extensions.get("measured_rpc") == Some(&Value::Bool(true)),
+        "signed Service profile does not require measured RPC"
+    );
+    Ok(())
+}
+
+fn verifier_binding(
+    config: Option<&RealmVerifier>,
+    sequence: u64,
+    approved: &VerifyingKey,
+    domain: &str,
+) -> Result<VerifierBinding> {
+    let config = config.context("missing signed Realm verifier")?;
+    config.validate().map_err(anyhow::Error::msg)?;
+    let url = reqwest::Url::parse(&config.url)?;
+    ensure!(
+        sequence > 0
+            && !approved.is_weak()
+            && config.key().map_err(anyhow::Error::msg)? == *approved
+            && config.policy_bytes().map_err(anyhow::Error::msg)? != [0; 32]
+            && url.host_str() == Some(domain)
+            && url.port().is_none(),
+        "unapproved Realm verifier"
+    );
+    Ok(VerifierBinding {
+        config: config.clone(),
+        profile_sequence: sequence,
+    })
 }
 
 // This selection comes from the verified Realm Profile and the target from
@@ -137,9 +169,7 @@ fn target_and_callers<'a>(
     Ok((package, callers))
 }
 
-// Until a session receipt binds an authenticated caller identity to its
-// verified manifest and lock, keep the existing single-Front authorization.
-// Other direct edges remain in the Profile but cannot authorize traffic yet.
+// The signed Front is the only caller provisioned for this closed workload.
 fn permitted_callers(
     selection: &AppPackageSelection,
     direct: &BTreeSet<String>,
@@ -205,7 +235,12 @@ impl MessageDispatcher for Dispatch {
     }
 }
 
-pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<Registration> {
+pub(super) async fn register(
+    input: &Path,
+    dir: &Path,
+    relay: Shared,
+    approved_verifier: &VerifyingKey,
+) -> Result<Registration> {
     let meta = actr_protocol::signed_json::parse(&load(input, "deployment.json", 65536)?)?;
     let fields = [
         "format",
@@ -285,6 +320,7 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
             .as_str()
             .context("missing service digest")?,
     )?;
+    require_measured_rpc(pkg)?;
     let callers = permitted_callers(selection, &direct_callers);
     let ty = pkg.actr_type().map_err(anyhow::Error::msg)?;
     let public: [u8; 32] = STANDARD
@@ -334,14 +370,13 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
     let guest_log = meta["guest_log"]
         .as_bool()
         .context("missing trusted Guest log policy")?;
-    let expected_verifier =
-        profile
-            .verifier
-            .clone()
-            .map(|config| actr_protocol::verifier::VerifierBinding {
-                config,
-                profile_sequence: profile.sequence,
-            });
+    ensure!(!guest_log, "Guest logging is not permitted");
+    let expected_verifier = verifier_binding(
+        profile.verifier.as_ref(),
+        profile.sequence,
+        approved_verifier,
+        domain,
+    )?;
     let id = actr_pack::compute_key_id(&public);
     use actr_protocol::app_profile::{AppStatus, MembershipMode};
     ensure!(
@@ -361,6 +396,9 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
     );
     check_config(input, &public, fs::metadata(dir)?.uid())?;
     let client_key = credential(dir, &profile)?;
+    // The trusted launcher supplies the same instance later committed by the
+    // measured Launch. Admission and physical-channel proofs remain required.
+    actr_hyper::bind_runtime_instance_id(instance)?;
     let node = Node::from_config_file(input.join("actr.toml"))
         .await
         .context(Stage("service configuration"))?;
@@ -369,7 +407,7 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
         ensure!(
             config.realm == realm
                 && config.realm_client_key.is_none()
-                && config.verifier == expected_verifier
+                && config.verifier.as_ref() == Some(&expected_verifier)
                 && config.signaling_url.as_str() == signaling
                 && config.issuer_endpoint == endpoint
                 && config.visible_in_discovery
@@ -400,7 +438,6 @@ pub(super) async fn register(input: &Path, dir: &Path, relay: Shared) -> Result<
     write_id(dir, &id)?;
     Ok(Registration {
         actor: live,
-        requires_report: expected_verifier.is_some(),
         profile: profile.sequence,
         hardware_profile,
         deployment_digest,
@@ -506,6 +543,48 @@ mod tests {
             &"33".repeat(32),
         )?;
         Ok(callers)
+    }
+
+    #[test]
+    fn measured_rpc_must_be_explicitly_enabled_on_the_target_package() {
+        let mut selection = selection();
+        let package = selection.packages.get_mut("protected").unwrap();
+        assert!(require_measured_rpc(package).is_err());
+        for value in [json!(false), json!("true"), json!(null)] {
+            package.extensions.insert("measured_rpc".into(), value);
+            assert!(require_measured_rpc(package).is_err());
+        }
+        package
+            .extensions
+            .insert("measured_rpc".into(), json!(true));
+        assert!(require_measured_rpc(package).is_ok());
+        assert!(require_measured_rpc(&selection.packages["front"]).is_err());
+    }
+
+    #[test]
+    fn runtime_requires_a_signed_verifier_with_the_approved_key_and_origin() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let other = ed25519_dalek::SigningKey::from_bytes(&[8; 32]).verifying_key();
+        let config = RealmVerifier {
+            url: "https://example.test/verifier".into(),
+            public_key: hex::encode(key.as_bytes()),
+            policy_digest: hex::encode([3; 32]),
+        };
+        assert!(verifier_binding(Some(&config), 2, &key, "example.test").is_ok());
+        assert!(verifier_binding(None, 2, &key, "example.test").is_err());
+        assert!(verifier_binding(Some(&config), 0, &key, "example.test").is_err());
+        assert!(verifier_binding(Some(&config), 2, &other, "example.test").is_err());
+        assert!(verifier_binding(Some(&config), 2, &key, "other.test").is_err());
+        for (url, policy) in [
+            ("https://example.test:8443/verifier", hex::encode([3; 32])),
+            ("http://example.test/verifier", hex::encode([3; 32])),
+            ("https://example.test/verifier", hex::encode([0; 32])),
+        ] {
+            let mut invalid = config.clone();
+            invalid.url = url.into();
+            invalid.policy_digest = policy;
+            assert!(verifier_binding(Some(&invalid), 2, &key, "example.test").is_err());
+        }
     }
 
     fn acl_rule(peer: &str, realm: &str) -> AclRule {

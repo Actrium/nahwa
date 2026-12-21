@@ -161,7 +161,6 @@ dependencies = [
  "prost",
  "prost-build",
  "prost-types",
- "ring",
  "semver",
  "serde",
  "serde_json",
@@ -3688,13 +3687,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nahwa-attestation"
-version = "0.1.0"
-dependencies = [
- "actr-protocol",
-]
-
-[[package]]
 name = "nahwa-evidence"
 version = "0.1.0"
 dependencies = [
@@ -3753,7 +3745,6 @@ dependencies = [
  "hex",
  "libc",
  "linux-raw-sys 0.12.1",
- "nahwa-attestation",
  "nahwa-evidence",
  "nahwa-gpu",
  "nahwa-integrity",

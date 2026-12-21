@@ -223,8 +223,8 @@ impl GuestListener {
     }
 }
 
-/// Single-flight privileged control stream. The ciphertext RPC path has
-/// its own transport. Never share this socket with Hyper or the pool agent.
+/// Single-flight privileged control stream. Application RPC uses a separate
+/// Hyper-controlled IPC channel. Never share this socket with Hyper or the pool agent.
 pub struct Guest {
     peer: Peer,
     verifier: VerifyingKey,
@@ -305,8 +305,8 @@ impl Guest {
     /// Only use a context rebuilt and validated against a live Loran challenge.
     pub async fn prove(&mut self, purpose: Purpose, context: [u8; 32]) -> Result<[u8; 64]> {
         ensure!(
-            purpose != Purpose::ServeSession || self.ready,
-            "engine not ready"
+            purpose == Purpose::RuntimeAdmission,
+            "unsupported Guest purpose"
         );
         self.grants.challenge(purpose, context, now_ms())?;
         let request = json!({
@@ -321,18 +321,12 @@ impl Guest {
     }
 
     async fn push(&mut self, ticket: &Value, purpose: Purpose) -> Result<Ticket> {
-        let runtime = purpose == Purpose::RuntimeAdmission;
         let grant = self
             .grants
             .ticket(&self.peer, &self.verifier, ticket, purpose, now_ms())?;
-        let (op, ok) = if runtime {
-            ("admit", "admitted")
-        } else {
-            ("serve", "active")
-        };
         self.ack(
-            json!({"op":op,"claims":ticket["claims"],"signature":ticket["signature"]}),
-            ok,
+            json!({"op":"admit","claims":ticket["claims"],"signature":ticket["signature"]}),
+            "admitted",
         )
         .await?;
         ensure!(
@@ -375,33 +369,6 @@ impl Guest {
         ensure!(!self.ready || self.loading, "unexpected Guest readiness");
         self.grants.check_admission(now_ms())?;
         Ok(self.ready)
-    }
-
-    /// Initial serving grants and renewals are scoped to a single transcript.
-    pub async fn serve(&mut self, ticket: &Value) -> Result<()> {
-        ensure!(self.ready, "engine not ready");
-        let approved = self.push(ticket, Purpose::ServeSession).await?;
-        self.grants
-            .sessions
-            .insert(approved.channel, approved.grant);
-        Ok(())
-    }
-
-    pub async fn revoke_session(&mut self, channel: [u8; 32], id: [u8; 16]) -> Result<()> {
-        ensure!(
-            self.grants
-                .sessions
-                .get(&channel)
-                .is_some_and(|g| g.id == id),
-            "unknown or superseded session"
-        );
-        self.ack(
-            json!({"op":"revoke-session","channel":hex::encode(channel),"id":hex::encode(id)}),
-            "closed",
-        )
-        .await?;
-        self.grants.sessions.remove(&channel);
-        Ok(())
     }
 
     pub async fn fence(&mut self) -> Result<()> {

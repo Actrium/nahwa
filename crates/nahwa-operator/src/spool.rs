@@ -1,5 +1,6 @@
 //! Cold verification and rootless unpack. This route never publishes a model.
 use actr_protocol::{
+    app_profile::AppProfile,
     signed_json,
     verifier::{compute::execution::Deployment, hash_bytes, now_ms},
 };
@@ -179,11 +180,22 @@ pub(super) async fn check(root: &Path, policy: &Path) -> Result<Value> {
     let signed: SignedRelease = serde_json::from_slice(&approved)?;
     let valid = signed.verify(&operator, pins.pool, &pins.audience, now_ms())?;
     let release = valid.release();
+    super::release::check_test_policy(release)?;
     let deployment_raw = read(&dir.join("deployment.json"), 65_536)?;
     let deployment: Deployment = serde_json::from_value(signed_json::parse(&deployment_raw)?)?;
     let deployment_sig = read(&dir.join("deployment.sig"), 64)?;
     let profile = read(&dir.join("profile.json"), 512 * 1024)?;
     valid.verify_committed_profile(&profile, &deployment, &deployment_sig, now_ms())?;
+    let profile_document: AppProfile = serde_json::from_value(signed_json::parse(&profile)?)?;
+    super::release::require_measured_rpc(
+        profile_document
+            .selection
+            .as_ref()
+            .context("missing Profile selection")?,
+        &release.package_ref,
+        profile_document.verifier.as_ref(),
+        &deployment.verifier,
+    )?;
     let service_id = read(&root.join("control/service.id"), 64)?;
     ensure!(
         matches_service(&service_id, release.service_id),

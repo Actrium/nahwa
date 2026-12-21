@@ -21,32 +21,20 @@ fn peer() -> Peer {
 fn trial(peer: &Peer, purpose: Purpose, n: u8, expires: u64) -> Value {
     let sign = hex::encode(peer.key.as_bytes());
     let guest_dh = hex::encode(peer.dh);
-    let client_sign = hex::encode(key(9).verifying_key().as_bytes());
-    let channel = hash_bytes(
-        jcs(&json!([
-            "actrium/session/1",
-            peer.instance,
-            sign,
-            guest_dh,
-            h(10),
-            client_sign
-        ]))
-        .as_bytes(),
-    );
     json!({
         "purpose":purpose.as_str(),"instance":peer.instance,"epoch":peer.epoch,
         "context":h(n),"issued":100,"expires":expires,"id":hex::encode([n;16]),"previous":null,
         "domain":TICKET_DOMAIN,"decision":"ALLOW","policy_version":POLICY_VERSION,"model_visibility":"public","model_digest":hex::encode(peer.model),
-        "admission":if purpose==Purpose::RuntimeAdmission {None}else{Some(hex::encode([4;16]))},
+        "admission":null,
         "cpu_collateral_expires":expires,"gpu_collateral_expires":null,
         "gpu_expiry_exception":true,"gpu_ocsp_verified":true,
         "archive_digest":h(18),"findings":h(19),"advisories":["TEST-SA-99999"],
         "warnings":[],
         "private_release":false,"gpu":"success","tcb":"OutOfDate","attachment":"unknown",
-        "audience":if purpose==Purpose::RuntimeAdmission {"runtime-verifier"}else{"session-peer"},
+        "audience":"runtime-verifier",
         "state":h(12),"launch":h(13),"reference":h(14),"deployment":h(15),"policy":h(16),
-        "subject":"1.testapp1@example.invalid","client_dh":h(10),"client_sign":client_sign,
-        "guest_sign":sign,"guest_dh":guest_dh,"channel":hex::encode(channel),"recipient":hex::encode(hash_bytes(&peer.dh))
+        "subject":"1.testapp1@example.invalid",
+        "guest_sign":sign,"guest_dh":guest_dh,"channel":h(20),"recipient":hex::encode(hash_bytes(&peer.dh))
     })
 }
 
@@ -98,7 +86,9 @@ fn proof_binds_the_exact_context_and_endpoint() {
     let reply = json!({"proof":hex::encode(signature)});
     assert_eq!(p.proof(&reply, purpose, [4; 32]).unwrap(), signature);
     assert!(p.proof(&reply, purpose, [5; 32]).is_err());
-    assert!(p.proof(&reply, Purpose::ServeSession, [4; 32]).is_err());
+    p.instance = Uuid::from_u128(52);
+    assert!(p.proof(&reply, purpose, [4; 32]).is_err());
+    p.instance = Uuid::from_u128(51);
     p.dh = [6; 32];
     assert!(p.proof(&reply, purpose, [4; 32]).is_err());
     assert!(p.proof(&json!({"proof":h(11)}), purpose, [4; 32]).is_err());
@@ -108,10 +98,8 @@ fn proof_binds_the_exact_context_and_endpoint() {
 fn challenge_lifetime_signature_and_renewal_are_enforced() {
     let p = peer();
     let runtime = Purpose::RuntimeAdmission;
-    let serve = Purpose::ServeSession;
     let issuer = key(7).verifying_key();
     let mut grants = Grants::default();
-    assert!(grants.challenge(serve, [4; 32], 100).is_err());
     grants.challenge(runtime, [4; 32], 100).unwrap();
     assert!(grants.challenge(runtime, [4; 32], 100).is_err());
     let receipt = signed(&trial(&p, runtime, 4, 600));
@@ -125,24 +113,17 @@ fn challenge_lifetime_signature_and_renewal_are_enforced() {
     grants.launch = Some(t.launch);
     assert!(grants.challenge(runtime, [4; 32], 110).is_err());
     assert!(grants.ticket(&p, &issuer, &receipt, runtime, 110).is_err());
-    let first = trial(&p, serve, 5, 400);
-    grants.challenge(serve, [5; 32], 110).unwrap();
-    let t = grants
-        .ticket(&p, &issuer, &signed(&first), serve, 110)
-        .unwrap();
-    grants.sessions.insert(t.channel, t.grant);
-    let mut renewed = trial(&p, serve, 6, 500);
-    renewed["previous"] = first["id"].clone();
+    let mut renewed = trial(&p, runtime, 5, 700);
+    renewed["previous"] = receipt["claims"]["id"].clone();
     renewed["issued"] = json!(130);
-    grants.challenge(serve, [6; 32], 130).unwrap();
+    grants.challenge(runtime, [5; 32], 130).unwrap();
     let t = grants
-        .ticket(&p, &issuer, &signed(&renewed), serve, 135)
+        .ticket(&p, &issuer, &signed(&renewed), runtime, 135)
         .unwrap();
-    assert_eq!(t.grant.id, [6; 16]);
-    grants.sessions.insert(t.channel, t.grant);
+    assert_eq!(t.grant.id, [5; 16]);
+    grants.admission = Some(t.grant);
     for (index, (name, wrong)) in [
         ("previous", json!(null)),
-        ("admission", json!(null)),
         ("admission", json!(hex::encode([7; 16]))),
         ("archive_digest", json!(h(21))),
         ("epoch", json!(7)),
@@ -151,9 +132,9 @@ fn challenge_lifetime_signature_and_renewal_are_enforced() {
         ("expires", json!(650)),
         ("model_digest", json!(h(11))),
         ("guest_dh", json!(h(7))),
-        ("recipient", json!(h(9))),
-        ("channel", json!(h(8))),
+        ("channel", json!(h(0))),
         ("client_sign", json!(h(5))),
+        ("client_dh", json!(null)),
         ("state", json!(h(11))),
         ("reference", json!(h(12))),
     ]
@@ -161,19 +142,19 @@ fn challenge_lifetime_signature_and_renewal_are_enforced() {
     .enumerate()
     {
         let n = index as u8 + 10;
-        let mut next = trial(&p, serve, n, 550);
+        let mut next = trial(&p, runtime, n, 750);
         next["previous"] = renewed["id"].clone();
         next["issued"] = json!(150);
         next[name] = wrong;
-        grants.challenge(serve, [n; 32], 140).unwrap();
+        grants.challenge(runtime, [n; 32], 140).unwrap();
         assert!(
             grants
-                .ticket(&p, &issuer, &signed(&next), serve, 151)
+                .ticket(&p, &issuer, &signed(&next), runtime, 151)
                 .is_err(),
             "{name}"
         );
     }
-    assert!(grants.challenge(runtime, [7; 32], 600).is_err());
+    assert!(grants.challenge(runtime, [7; 32], 700).is_err());
 }
 
 #[test]
@@ -199,13 +180,15 @@ fn expired_proofs_and_cross_purpose_results_are_rejected() {
     grants
         .challenge(Purpose::RuntimeAdmission, [19; 32], 10)
         .unwrap();
+    let mut other_purpose = trial(&p, Purpose::RuntimeAdmission, 19, 500);
+    other_purpose["purpose"] = json!("serve-session");
     assert!(
         grants
             .ticket(
                 &p,
                 &issuer,
-                &signed(&trial(&p, Purpose::ServeSession, 19, 500)),
-                Purpose::ServeSession,
+                &signed(&other_purpose),
+                Purpose::RuntimeAdmission,
                 110
             )
             .is_err()

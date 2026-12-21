@@ -51,10 +51,13 @@ fn fixture() -> (Deployment, Value) {
         "issuer":{"url":deployment.issuer,"keys":[{"id":"1","algorithm":"Ed25519","public_key":STANDARD.encode([1u8;32]),"status":"active"}]},
         "provider":{"id":TEST,"ice":[],"signaling":[{"url":deployment.signaling,"priority":1,"control_plane_id":"test","ticket_audience":"test"}]},
         "policy":{"membership":"invite-only"},
+        "verifier":{"url":format!("https://{TEST}/verifier/v1"),
+            "public_key":hex::encode(SigningKey::from_bytes(&[7; 32]).verifying_key().as_bytes()),
+            "policy_digest":hex::encode([6; 32])},
         "issued_at":"2026-12-01T00:00:00Z",
         "primary_package":"solver","front_package":"ui",
         "packages":{
-            "solver":{"href":service_href,"sha256":"ab".repeat(32),"type":SERVICE},
+            "solver":{"href":service_href,"sha256":"ab".repeat(32),"type":SERVICE,"measured_rpc":true},
             "ui":{"href":format!("https://{TEST}/packages/{}.actr","cd".repeat(32)),
                   "sha256":"cd".repeat(32),"type":CALLER,"dependencies":{"service":"solver"}}
         }
@@ -109,6 +112,8 @@ fn deployment_is_bound_to_current_profile_and_service() {
         ("/provider/id", json!("unrelated.example")),
         ("/packages/solver/sha256", json!("dc".repeat(32))),
         ("/packages/solver/type", json!(CALLER)),
+        ("/packages/solver/measured_rpc", json!(false)),
+        ("/packages/solver/measured_rpc", json!("true")),
         (
             "/packages/solver/href",
             json!("https://test.example/other.actr"),
@@ -122,6 +127,20 @@ fn deployment_is_bound_to_current_profile_and_service() {
             selection(&spec, &d, "solver", &bad, hash_bytes(&bad)).is_err(),
             "{pointer}"
         );
+    }
+    for key in ["verifier", "measured_rpc"] {
+        let mut bad = p.clone();
+        if key == "verifier" {
+            bad.as_object_mut().unwrap().remove(key);
+        } else {
+            bad["packages"]["solver"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+        }
+        let bad = signed(bad);
+        d.realm_profile = Some(String::from_utf8(bad.clone()).unwrap());
+        assert!(selection(&spec, &d, "solver", &bad, hash_bytes(&bad)).is_err());
     }
     assert!(selection(&spec, &d, "solver", &raw, pin).is_err());
     d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
@@ -296,6 +315,16 @@ fn authenticated_detached_metadata() -> Result<()> {
         proto: SOURCE.as_bytes(),
     };
     let values = launch.metadata()?;
+    assert_eq!(
+        Launch {
+            guest_log: true,
+            ..launch
+        }
+        .metadata()
+        .unwrap_err()
+        .to_string(),
+        "Guest logging must be disabled"
+    );
     assert_eq!(values.len(), 8);
     let lookup = |name: &str| {
         values

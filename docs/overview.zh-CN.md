@@ -4,7 +4,7 @@
 
 Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actrium 提供签名包、OCI IPC、调度和 Realm 身份等通用接口。Loran Verifier 根据当前部署、租约、身份和证据作出准入决定。首个硬件配置面向 Linux x86-64、TDX 和一张独占的 NVIDIA H20 机密计算加速卡。[架构与依赖](architecture.md)
 
-当前源码沿用 Realm Profile 原有格式，每个受保护 Service 独立审批，目标可以是非主包。浏览器独立运行 Front，CVM 无需在线调用方即可完成运行时准入。升级时须重新签发 [v4 审批及 v2 部署授权](serving-sessions.md)。
+当前源码沿用 Realm Profile 原有格式，每个受保护 Service 独立审批，目标可以是非主包。浏览器独立运行 Front，CVM 无需在线调用方即可完成运行时准入。升级时须重新签发 [v5 审批及 v4 部署授权](serving-sessions.md)。
 
 ## 实施顺序
 
@@ -27,11 +27,11 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 内置 Runtime 保留单独签名、度量和只读分区，与 Agent、Launcher 一起随完整 OS 镜像升级。各角色使用同一套公开 CLI 接口，分别构建并在不同权限下运行。Actrium 可独立构建，无需引入 Nahwa。[公开接口](loran-verifier.md#public-integration-points)
 
-## 证明结果的两个用途
+## 运行时准入与调用授权
 
-启动器用 `runtime-admission` 授权只读模型视图。模型和引擎就绪后，`serve-session` 需要独立的挑战、当前运行时准入记录和精确的 Peer–Guest 通道绑定。服务无需客户端在线即可注册、取证、准入和就绪。Hyper 从真实请求中认证调用方，检查同一 Realm 内的精确 Actor 类型权限、路由和有效会话。会话对端另用 Ed25519 私钥证明持钥，每次续期均需新挑战。
+启动器通过 `runtime-admission` 授权只读模型视图。经过度量和验证的 Service Hyper 属于可信计算基。调用双方使用标准加密 RPC 通道，分别向 Verifier 请求有效期不超过 5 秒的签名授权。授权绑定本次调用、双方身份、握手摘要、连接代次、运行实例、签名部署和 GPU 租约。旧授权在到期、撤销或连接替换后失效。
 
-[审批与会话协议](serving-sessions.md) 使用 `actrium/asp-local-release/5` 和 `actrium/compute-deployment/3`。核对目标引用、Service ID、完整 Profile 摘要与序列号、依赖锁和资源池。命中本地归档时仍须验签和验证模型。浏览器调用须具备直接依赖、同 Realm 身份及有效会话。当前未开放受保护 Service 间的调用。
+[审批与调用协议](serving-sessions.md) 使用 `actrium/asp-local-release/5`、`actrium/compute-deployment/4` 和 `actrium/compute-ticket/2`。目标 Service 必须在签名 App Profile 中声明 `measured_rpc=true` 并使用可信 Verifier。核对 Service ID、完整 Profile 摘要与序列号、依赖锁和资源池。命中本地归档后仍须验签，验证模型和运行环境。旧版 Guest 需要重新构建和签名，浏览器无需分发单独的业务会话凭据。
 
 `default-v1` 对每次挑战产生一个决策。满足其他必要检查时，适用以下四种组合。[完整策略](loran-verifier.md#default-v1-admission)
 

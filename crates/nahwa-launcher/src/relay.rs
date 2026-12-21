@@ -116,6 +116,10 @@ fn selection(
         .packages
         .get(target_ref)
         .context("missing approved target package")?;
+    ensure!(
+        target.extensions.get("measured_rpc") == Some(&json!(true)) && p.verifier.is_some(),
+        "measured RPC authorization is not required by the signed profile"
+    );
     let front = &selection.packages[&selection.front_package];
     ensure!(
         d.realm
@@ -193,9 +197,8 @@ fn selection(
             anyhow::bail!("ambiguous permissions for identical Actor Types");
         }
     }
-    // The current signed deployment binds one peer key, provisioned for the
-    // selected Front. Other directly dependent Services require an identity-
-    // bound session grant before they may be placed in the runtime ACL.
+    // The closed workload is provisioned only for its signed Front dependency.
+    // Do not broaden its ACL to other callers when issuing a channel grant.
     let callers = types
         .into_iter()
         .filter_map(|(ty, direct)| (direct && ty == front.r#type).then_some(ty))
@@ -228,6 +231,7 @@ impl Launch<'_> {
                 && self.deployment_digest != [0; 32],
             "invalid trust anchors"
         );
+        ensure!(!self.guest_log, "Guest logging must be disabled");
         let spec = self.spec;
         spec.validate()?;
         let d = self.deployment;
@@ -250,7 +254,8 @@ impl Launch<'_> {
             profile.sequence,
             self.verifier,
             &audience,
-        )?;
+        )?
+        .context("missing signed Realm verifier")?;
         let service = &d.package.service;
         let key_id = compute_key_id(self.publisher.as_bytes());
         let public_key = STANDARD.encode(self.publisher.as_bytes());
@@ -329,9 +334,7 @@ impl Launch<'_> {
                 "storage_root":self.root.join("actor-state/storage"),
                 "trust":{"kind":"static","pubkey_b64":public_key}}
         });
-        if let Some(verifier) = verifier {
-            config["verifier"] = serde_json::to_value(verifier)?;
-        }
+        config["verifier"] = serde_json::to_value(verifier)?;
         let config = toml::to_string(&config)?;
         let meta = jcs(&json!({
             "instance":self.instance,"deployment_digest":hex::encode(self.deployment_digest),

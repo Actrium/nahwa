@@ -182,7 +182,7 @@ impl Client {
     pub async fn call(&self, op: &str, payload: Value) -> Result<Value> {
         let timeout = match op {
             "registration" | "evidence" => LONG,
-            "challenge" | "ready" | "current" | "revoke-session" | "invalidate" => NORMAL,
+            "challenge" | "ready" | "current" | "invalidate" => NORMAL,
             _ => anyhow::bail!("invalid launcher operation"),
         };
         self.exchange(op, payload, timeout).await

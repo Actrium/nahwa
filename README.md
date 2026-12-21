@@ -2,11 +2,11 @@
 
 [简体中文](docs/overview.zh-CN.md) · [Architecture](docs/architecture.md) · [Qualification](docs/qualification.md) · [Actrium OS](images/actrium-os/README.md)
 
-Nahwa runs signed Actrium OCI services inside a confidential VM. Its Rust launcher checks the deployment and archive, assigns one accelerator and starts the Guest under Syd. Loran Verifier decides whether that specific Guest may read the model and whether a peer may open an encrypted session. The Service can reach readiness without any caller online.
+Nahwa runs signed Actrium OCI services inside a confidential VM. Its Rust launcher checks the deployment and archive, assigns one accelerator and starts the Guest under Syd. Loran Verifier decides whether that Guest may read the model and whether an authenticated RPC channel may reach the measured Service. The Service can reach readiness without any caller online.
 
 **Current scope** · Linux x86-64, Intel TDX and one confidential NVIDIA H20. The policy covers approved public data. Private models, confidential prompts and key release are outside this scope. Actrium OS `0.1.0-rc.1` ships with a signed Runtime, Hyper, ASP Agent and launcher. Native CVM qualification and binary distribution review remain open.
 
-**Realm placement** · Approve each protected Service independently. The signed Realm Profile can include several Services, each with its own placement and resource budget. The VM can become ready with no caller online. Browser calls require a signed direct dependency, an authenticated Viewer and a live encrypted session. Reissue earlier approvals using the [v4 approval and session protocol](docs/serving-sessions.md).
+**Realm placement** · Approve each protected Service independently. The signed Realm AppProfile can include several Services, each with its own placement and resource budget. A protected target explicitly requires `measured_rpc: true` and an independently trusted Realm Verifier. The VM can become ready with no caller online. Browser calls require a signed direct dependency, an authenticated Viewer and current authorization for the encrypted channel. See [Service approval and RPC authorization](docs/serving-sessions.md).
 
 ## How a request reaches the Guest
 
@@ -18,17 +18,21 @@ flowchart LR
     Launcher -->|Exclusive device lease| Guest["Syd OCI Guest"]
     Launcher --> Collector["Isolated collector"]
     Collector -->|Challenge-bound evidence| Verifier["Loran Verifier + Rust appraiser"]
-    Verifier -->|Signed runtime and session grants| Launcher
+    Verifier -->|Signed runtime admission| Launcher
     Caller["Browser · authenticated Front"] <-->|Encrypted peer RPC| Hyper["Actrium Hyper"]
-    Launcher -->|Admitted channel and revocation| Hyper
-    Hyper <--> Guest
+    Caller <-->|Signed RPC authorization| Verifier
+    Hyper <-->|Signed RPC authorization| Verifier
+    Launcher -->|Runtime admission and revocation| Hyper
+    Hyper <-->|Controlled local IPC| Guest
 ```
 
 1. **Place the service.** ASP supplies authenticated deployment metadata and a complete archive digest. A prepositioned Service in the approved cache skips transfer. On a miss, the Agent requires an approved ACTR Package origin. On every launch the worker checks the archive signature and deployment digest, including on cache hits.
 2. **Authenticate the launch.** The launcher checks the operator approval, signed package, resource index, OCI entry, RPC contract and host inventory. It starts a rootless Guest under a device-specific lease. The model view stays hidden.
 3. **Admit the runtime.** The collector binds the CPU quote, boot log and GPU report to a fresh challenge. The appraiser returns verified facts. Loran binds its decision to the Actor, measured launch, policy, deployment and lease. Only a current `runtime-admission` grant exposes read-only model ranges.
 4. **Report Service readiness.** Verify engine health and device ownership under the live admission. ASP can report a ready Service with no active sessions.
-5. **Authorize each session.** Hyper authenticates the caller and checks the exact same-Realm ACL and route. A separate `serve-session` challenge proves the peer's key and binds the encrypted channel to the admitted Guest. Expiry or revocation closes access. Teardown must drain the process group and remove private device nodes before reuse. Incomplete cleanup leaves the device quarantined.
+5. **Authorize RPC.** Both endpoints query the Realm Verifier over HTTPS for signed grants valid for at most five seconds. Hyper authenticates the caller, checks the same-Realm ACL and route, and pins the grants to the actual encrypted channel and admitted Service instance. Expiry, replacement or revocation fences the affected work. Teardown must drain the process group and remove private device nodes before reuse. Incomplete cleanup leaves the device quarantined.
+
+The measured Service Hyper is part of the trusted computing base and receives plaintext RPCs before controlled Guest IPC. Standard FFI and transport are used; the prior peer gateway and separate business-encryption protocol are not required. The current controlled authorization requires a non-Debug signed release. Debug is marked and cannot be treated as controlled.
 
 The signed ZIP64 `.actr` carries the OCI layer, workload userspace, model index and weights. Actrium caps the complete archive at **128 GiB** and expanded OCI layers at **256 GiB**. Nahwa applies tighter limits to the code, model and runtime. Disk and memory quotas remain independent. The launcher reads model ranges from the authenticated archive through FUSE. A Python inference engine brings its own interpreter and dependencies in the signed runtime layer. The host supplies the approved driver and leased devices. [Archive and launch contract](docs/rust-migration.md#large-artifacts-and-protected-launch)
 
@@ -45,13 +49,13 @@ Missing or invalid evidence, stale challenges, invalid or revoked certificates, 
 
 ## Build from source
 
-Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C toolchain, pkg-config, OpenSSL development files and protoc. Use an empty directory for the public Actrium checkout. The [image contract](images/actrium-os/runtime.toml) pins both Actrium and the unmodified dstack sources. The commands below describe the pinned release baseline. The paired Realm path requires a matching SDK revision. Actrium builds independently of Nahwa.
+Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C toolchain, pkg-config, OpenSSL development files and protoc. Use an empty directory for the public Actrium checkout. The [image contract](images/actrium-os/runtime.toml) pins both Actrium and the unmodified dstack sources. The commands below describe that earlier pinned release baseline, not the measured RPC protocol above. For measured RPC, select matching revisions from both repositories and rebuild and re-sign the Guest package, clients and affected authorizations together. Actrium builds independently of Nahwa.
 
 ```sh
 export ACTRIUM="$PWD/../actrium-sdk"
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git adec77f676aa45610a05a767b92f9c4397459f12
-git -C "$ACTRIUM" checkout --detach adec77f676aa45610a05a767b92f9c4397459f12
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 7f675a350699b608129266ab616db0e9ff2d8a43
+git -C "$ACTRIUM" checkout --detach 7f675a350699b608129266ab616db0e9ff2d8a43
 scripts/link-actrium.sh "$ACTRIUM"
 python3 -B crates/nahwa-collector/prepare.py
 cargo build --release --locked -p nahwa-runtime --no-default-features --features runtime

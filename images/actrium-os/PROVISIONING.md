@@ -382,9 +382,12 @@ SDK and verified image measurements. Sign each Service approval under
 `actrium/asp-local-release/5`. Bind the exact contract bytes, Service identity,
 package reference and approved pool. Sign the complete Profile commitment,
 sequence, reference and measured host assignment under
-`actrium/compute-deployment/3`. The Realm can select multiple Services.
-The worker never runs the Front. Only the signed direct Front dependency
-can authorize a browser serving session. Machine registration is insufficient.
+`actrium/compute-deployment/4`. The Realm can select multiple Services; the
+signed AppProfile must explicitly require `measured_rpc: true` on each
+protected target and contain the trusted Realm Verifier. The worker never
+runs the Front. A browser call additionally requires the signed direct
+dependency, authenticated caller, approved route and a fresh Verifier grant
+for the actual channel. Machine registration is insufficient.
 
 Pre-positioning a service `.actr` is optional. Use the complete Service
 archive SHA-256 from the authenticated assignment as the cache key. A hit
@@ -419,7 +422,7 @@ Registration supplies no application assignment or hardware admission.
 Complete [native qualification](dev/README.md#native-cutover-gate) with
 approved measurements, authenticated CDI and deployment inputs, a
 verified signed archive and fresh Loran challenges. Verify Service readiness
-without any caller, then check an authorized encrypted peer session.
+without any caller, then check authorized RPC over the encrypted peer channel.
 Before shutdown, drain work through ASP, confirm revocation, device
 reclamation and clean unmounts, then use the trusted control plane for
 a graceful poweroff. Confirm the VM has stopped before detaching disks.

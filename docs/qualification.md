@@ -6,19 +6,19 @@ Phase 1 qualifies managed remote attestation and public-scope inference on an ap
 
 ### Phase 1 End-to-end remote attestation
 
-Qualify signed Service delivery, protected launch, managed Service registration, direct accelerator assignment and signed `runtime-admission` together. First start the Service with no Front archive on the worker and no caller online. Then load the signed Front in the Actrium browser, join as an independent Viewer and qualify the encrypted serving session. Use an authenticated Realm Profile and matching v4 approval for each target. A debug image, writable diagnostic volume or client fixture cannot qualify the protected deployment.
+Qualify signed Service delivery, protected launch, managed Service registration, direct accelerator assignment and signed `runtime-admission` together. First start the Service with no Front archive on the worker and no caller online. Then load the signed Front in the Actrium browser, join as an independent Viewer and qualify encrypted RPC over each supported transport. Use an authenticated Realm AppProfile with `measured_rpc: true` on the target, a matching approval and an `actrium/compute-deployment/4` deployment. A Debug image, writable diagnostic volume or client fixture cannot qualify the controlled deployment.
 
 | Check | Pass condition |
 | --- | --- |
-| Supply chain | Bind the v4 operator approval, signed direct dependency, complete Profile, target reference and archive digests, signed RPC file digest, OCI and runtime layers, model index, approved workload, caller ACL and platform references. Reject any substitution. |
+| Supply chain | Bind the operator approval, signed direct dependency, measured RPC declaration, complete Profile, target reference and archive digests, signed RPC file digest, OCI and runtime layers, model index, approved workload, caller ACL and platform references. Reject any substitution. |
 | Artifact delivery | Check an approved ACTR Package cache miss, zero Service bytes fetched on a local hit, and the complete digest and signature on both paths. Deny origin, CA or artifact link substitution. |
 | Placement and isolation | Match the reserved Service UUID across provisioning, signed release, ASP and deployment. Reject collisions. Verify the externally provisioned Service credential. Match ASP operation, deployment revision and slot. Verify the measured Guest, private device nodes, cgroup controls, filesystem views and allowed egress. |
 | Registration and challenge | Check the registered Actor credential and the appropriate role-specific proofs. Consume a fresh challenge and verify the original bound reports. |
 | `runtime-admission` | Verify the Realm signature and exact scope of a current `default-v1` grant. Keep model reads unavailable until admission, then check engine identity against the live placement. |
 | Guest IPC | Check the socket peer and complete OCI initialization. Deny model access and application calls at this point. |
 | Service readiness | With zero connected callers, require model admission, measured engine health, exclusive ownership and successful Loran readiness before ASP receives Ready. Reject a request with no serving grant. |
-| `serve-session` | Enroll a separate caller in the same Realm. Require the exact Actor type ACL, approved route and fresh Ed25519 proof for the peer–Guest channel. Verify an encrypted stream, cancel it, then send a follow-up from the browser. Exclude remote inference fallback. Close one of two independent sessions and keep the other usable. |
-| Lifecycle | Renew the active grant, close an affected stream on revocation, restart with fresh instance keys and an authoritative generation, and reject stale references and replay. Verify process, mount and device cleanup and demonstrate quarantine on uncertain cleanup. |
+| RPC authorization | Enroll a separate caller in the same Realm. Require the exact Actor type ACL, approved route and signed grant independently checked at each Hyper endpoint. Exercise standard FFI over Relay Noise and WebRTC SCTP/DTLS, including the actual endpoint keys, transcript and channel generation. Exclude remote inference fallback. |
+| Lifecycle | Renew the active admission and RPC grants, fence affected work on revocation, reconnect with fresh channel authorization, restart with fresh instance identity and an authoritative generation, and reject stale references and replay. Verify process, mount and device cleanup and demonstrate quarantine on uncertain cleanup. |
 
 ### Phase 1 evidence record
 
@@ -63,9 +63,9 @@ Collect the exact product, memory and firmware versions, CPU TEE kind, kernel an
 | Replayed nonce, old Actor key, changed launch, replaced channel or wrong recipient | Reject the new grant. |
 | Policy, assignment or parent grant changes during appraisal or signing | Discard or invalidate the result. |
 | Provider fails, required collateral is stale, accelerator resets or supervisor is lost | Close dependent authority and quarantine if safe cleanup is uncertain. |
-| Old approval, missing or substituted Front, invalid direct dependency, altered RPC file, incorrect caller ACL or extra placement selector | Reject approval or deployment before releasing resources. |
+| Old incompatible approval, Guest or client; missing or substituted Front; invalid direct dependency; altered RPC file; incorrect caller ACL; extra placement selector | Reject the incompatible approval or deployment, or deny the incompatible client before dispatch. |
 | Missing, self, cross-Realm or forged caller, wrong Actor type or undeclared route | Deny dispatch even if a valid session exists. Never take a caller ID from a control frame. |
-| Valid caller with an unknown channel, stale parent, revoked grant or replayed request | Deny service. Recheck channel expiry, receipt predecessor and Guest replay protection. |
+| Valid caller with a different instance, endpoint key, handshake, channel generation or route; expired or revoked admission or grant; replayed request | Deny dispatch, retire affected work and require fresh authorization. Never downgrade to ordinary RPC or plaintext. |
 | Boot image, UKI, integrity tree or expected digest is missing or altered | Reject verification or fail closed at boot. |
 | Public build lacks private hardware dependencies | The public workspace builds independently and unavailable protected operations fail closed. |
 

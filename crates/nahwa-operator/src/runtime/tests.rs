@@ -164,7 +164,6 @@ fn requires_fresh_operator_authorization_after_retirement() {
         device: [11; 32],
         launcher: vk(2),
         verifier: vk(3),
-        peer: vk(4),
         generation: 1,
     };
     let lease = Lease {

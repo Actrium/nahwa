@@ -22,7 +22,7 @@ use nahwa_evidence::{MAX_INPUT, hex_bytes, profile::H20Evidence};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     io::{self, BufRead, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -182,29 +182,7 @@ impl Record {
                 && guest_dh != [0; 32],
             "invalid Guest keys"
         );
-        let (purpose, audience, recipient, channel) = if let Some(peer) = c.peer_dh {
-            ensure!(peer != [0; 32] && peer != guest_dh, "invalid peer key");
-            (
-                Purpose::ServeSession,
-                "session-peer",
-                guest_dh,
-                json!([
-                    "actrium/session/1",
-                    instance,
-                    hex::encode(guest_sign),
-                    hex::encode(guest_dh),
-                    hex::encode(peer),
-                    hex::encode(d.peer)
-                ]),
-            )
-        } else {
-            (
-                Purpose::RuntimeAdmission,
-                "runtime-verifier",
-                d.launcher,
-                json!(["control", instance, hex::encode(d.launcher)]),
-            )
-        };
+        let channel = json!(["control", instance, hex::encode(d.launcher)]);
         let ctx = Transcript {
             challenge_id: c.id,
             nonce: c.nonce,
@@ -225,11 +203,11 @@ impl Record {
             deployment_digest: d.digest().map_err(anyhow::Error::msg)?,
             reference_digest: d.reference,
             launch_digest: hex_bytes(&x[17])?,
-            audience: audience.into(),
-            purpose,
+            audience: "runtime-verifier".into(),
+            purpose: Purpose::RuntimeAdmission,
             model_digest: d.model,
             archive_digest: d.archive,
-            recipient_key_digest: hash_bytes(&recipient),
+            recipient_key_digest: hash_bytes(&d.launcher),
             channel_digest: hash_bytes(jcs(&channel).as_bytes()),
             expires_at_ms: c.expires_ms,
         };
@@ -281,7 +259,7 @@ impl Record {
             "policy":x[14],"deployment":x[15],"reference":x[16],"launch":x[17],
             "audience":x[18],"purpose":x[19],"scope":x[20],"recipient":x[21],"channel":x[22],
             "model_digest":hex::encode(d.model),"archive_digest":hex::encode(d.archive),"profile":hex::encode(d.profile),
-            "client_sign":hex::encode(d.peer),"client_dh":g.challenge.peer_dh.map(hex::encode),
+            "release_digest":hex::encode(d.release),"manifest_digest":hex::encode(d.manifest),
             "issued":claims.issued_at_ms,"expires":claims.not_after_ms,"evidence":hex::encode(claims.evidence_digest)
         });
         let facts = json!({
@@ -291,8 +269,29 @@ impl Record {
             "gpu":"success","model_visibility":"public","private_release":false,"gpu_ocsp_verified":true
         });
         let covers = |v: &Value| v.as_u64().is_some_and(|ms| ms >= claims.not_after_ms);
+        let authority = field::<32>(&signed["authority_digest"])?;
+        for name in ["release_debug_enabled", "guest_log_capture"] {
+            ensure!(
+                signed.get(name).is_none_or(Value::is_boolean),
+                "invalid historical observation"
+            );
+        }
+        if let Some(network) = signed.get("closed_oci_network") {
+            let entries = network.as_array().context("invalid network observation")?;
+            ensure!(entries.len() == 2, "invalid network observation");
+            for entry in entries {
+                ensure!(
+                    field::<32>(entry)? != [0; 32],
+                    "invalid network observation"
+                );
+            }
+        }
         ensure!(
-            signed.get("strict").is_none()
+            authority != [0; 32]
+                && signed["reporter_bound"].is_boolean()
+                && signed.get("client_sign").is_none()
+                && signed.get("client_dh").is_none()
+                && signed.get("strict").is_none()
                 && covers(&signed["cpu_collateral_expires"])
                 && signed
                     .get("gpu_collateral_expires")
@@ -318,7 +317,6 @@ struct History {
     nonces: BTreeSet<[u8; 32]>,
     evidence: BTreeSet<[u8; 32]>,
     runtime: Option<ResultClaims>,
-    channels: BTreeMap<[u8; 32], ResultClaims>,
 }
 
 impl History {
@@ -344,25 +342,12 @@ impl History {
             self.instance = identity;
             self.generation = ctx.lease_generation;
             self.runtime = None;
-            self.channels.clear();
         }
         ensure!(
             ctx.lease_generation == self.generation && self.instance == identity,
             "stale or inconsistent launch"
         );
-        let previous = match ctx.purpose {
-            Purpose::RuntimeAdmission => self.runtime,
-            Purpose::ServeSession => {
-                let parent = self.runtime.context("missing prerequisite admission")?;
-                ensure!(
-                    g.assessment.admission == Some(parent.id)
-                        && c.issued_at_ms >= parent.issued_at_ms
-                        && c.not_after_ms <= parent.not_after_ms,
-                    "invalid parent admission"
-                );
-                self.channels.get(&ctx.channel_digest).copied()
-            }
-        };
+        let previous = self.runtime;
         ensure!(
             g.assessment.previous == previous.map(|p| p.id)
                 && previous.is_none_or(|p| p.issued_at_ms < c.issued_at_ms
@@ -370,12 +355,7 @@ impl History {
                     && p.not_after_ms < c.not_after_ms),
             "invalid renewal chain"
         );
-        if ctx.purpose == Purpose::RuntimeAdmission {
-            self.runtime = Some(c);
-            self.channels.clear();
-        } else {
-            self.channels.insert(ctx.channel_digest, c);
-        }
+        self.runtime = Some(c);
         Ok(())
     }
 }
@@ -419,9 +399,13 @@ pub(super) fn audit(operator: &str, dir: &Path) -> Result<Value> {
         let ctx = row.verify(&deployment, allow_missing_expiry)?;
         history.push(&row, &ctx)?;
         let a = &g.assessment;
+        let signed = &g.ticket["claims"];
         reports.push(json!({"purpose":ctx.purpose.as_str(),"renewal":a.previous.is_some(),"policy_version":a.policy_version,
             "recorded_decision":a.permission,"tcb":a.tcb,"advisories":a.advisories,"attachment":a.coverage.attachment,
-            "warnings":a.warnings,"events":g.ticket["claims"]["events"],"gpu_expiry_exception":g.ticket["claims"]["gpu_expiry_exception"]}));
+            "warnings":a.warnings,"events":signed["events"],"gpu_expiry_exception":signed["gpu_expiry_exception"],
+            "authority_digest":signed["authority_digest"],"reporter_bound":signed["reporter_bound"],
+            "release_debug_enabled":signed["release_debug_enabled"],"guest_log_capture":signed["guest_log_capture"],
+            "closed_oci_network":signed["closed_oci_network"]}));
     }
     ensure!(!reports.is_empty(), "no receipts supplied");
     Ok(
@@ -557,7 +541,6 @@ mod tests {
             device: [10; 32],
             launcher: vk(1),
             verifier: vk(2),
-            peer: vk(3),
             generation: 1,
         }
     }
@@ -565,13 +548,23 @@ mod tests {
         hex::encode(key(2).sign(jcs(v).as_bytes()).to_bytes())
     }
 
-    fn fixture(d: &Deployment, id: u8, parent: Option<u8>, prev: Option<u8>) -> Record {
+    fn fixture(d: &Deployment, id: u8, prev: Option<u8>) -> Record {
+        fixture_for(d, id, prev, 8, Uuid::from_u128(5))
+    }
+
+    fn fixture_for(
+        d: &Deployment,
+        id: u8,
+        prev: Option<u8>,
+        generation: u64,
+        instance: Uuid,
+    ) -> Record {
         let launch = Launch {
             actor: format!("1.{}", d.realm),
             operation: Uuid::from_u128(4),
             revision: 9,
-            generation: 8,
-            instance: Uuid::from_u128(5),
+            generation,
+            instance,
             deployment: d.digest().unwrap(),
             inventory: d.inventory,
             entry: d.guest,
@@ -593,7 +586,6 @@ mod tests {
             id: [id; 16],
             nonce: [id; 32],
             expires_ms: 70_000,
-            peer_dh: parent.map(|_| [17; 32]),
         };
         let ctx = challenge.context(d, &launch, &registration).unwrap();
         let coverage = EvidenceCoverage {
@@ -612,13 +604,13 @@ mod tests {
             profile_digest: d.hardware_profile,
             findings_digest: [18; 32],
             previous: prev.map(|n| [n; 16]),
-            admission: parent.map(|n| [n; 16]),
+            admission: None,
         };
         let issued = u64::from(id) * 1000;
-        let expires = issued + if parent.is_some() { 100_000 } else { 300_000 };
+        let expires = issued + 300_000;
         let claims = ResultClaims {
             id: challenge.id,
-            revocation_generation: 8,
+            revocation_generation: generation,
             issued_at_ms: issued,
             not_after_ms: expires,
             evidence_digest: [id; 32],
@@ -626,18 +618,21 @@ mod tests {
         };
         let current = CurrentResult {
             id: claims.id,
-            revocation_generation: 8,
+            revocation_generation: generation,
             deadline_ms: expires,
         };
         let signature = hex::encode(key(2).sign(&claims.signing_input(&ctx).unwrap()).to_bytes());
         let x = ctx.fields().unwrap();
         let mut t = json!({
             "domain":TICKET_DOMAIN,"id":x[1],"lease":x[1],"context":hex::encode(Binding::parse(&x).unwrap().context),
-            "instance":launch.instance,"epoch":8,"subject":x[4],"principal":x[5],"state":x[7],
+            "instance":launch.instance,"epoch":generation,"subject":x[4],"principal":x[5],"state":x[7],
             "policy":x[14],"deployment":x[15],"reference":x[16],"launch":x[17],
             "audience":x[18],"purpose":x[19],"scope":x[20],"recipient":x[21],"channel":x[22],
             "model_digest":hex::encode(d.model),"archive_digest":hex::encode(d.archive),"profile":hex::encode(d.profile),
-            "client_sign":hex::encode(d.peer),"client_dh":challenge.peer_dh.map(hex::encode),
+            "authority_digest":hex::encode([17; 32]),"reporter_bound":true,
+            "release_digest":hex::encode(d.release),"manifest_digest":hex::encode(d.manifest),
+            "release_debug_enabled":false,"guest_log_capture":false,
+            "closed_oci_network":[hex::encode([19; 32]),hex::encode([20; 32])],
             "guest_sign":hex::encode(launch.guest_sign),"guest_dh":hex::encode(launch.guest_dh),
             "issued":issued,"expires":expires,"evidence":hex::encode(claims.evidence_digest)
         });
@@ -666,27 +661,53 @@ mod tests {
     }
 
     #[test]
-    fn historical_chain_requires_matching_parent_renewals_and_unique_evidence() {
+    fn historical_chain_requires_matching_renewals_and_unique_evidence() {
         let d = deployment();
         let mut history = History::default();
-        let mut append = |id, parent, previous| {
-            let row = fixture(&d, id, parent, previous);
+        let mut append = |id, previous| {
+            let row = fixture(&d, id, previous);
             history.push(&row, &row.verify(&d, true).unwrap())
         };
-        assert!(append(7, Some(1), None).is_err());
-        append(1, None, None).unwrap();
-        append(2, Some(1), None).unwrap();
-        append(3, Some(1), Some(2)).unwrap();
-        assert!(append(3, Some(1), Some(2)).is_err());
-        assert!(append(4, Some(1), Some(2)).is_err());
-        append(5, None, Some(1)).unwrap();
-        assert!(append(6, Some(1), None).is_err());
+        assert!(append(7, Some(1)).is_err());
+        append(1, None).unwrap();
+        append(2, Some(1)).unwrap();
+        append(3, Some(2)).unwrap();
+        assert!(append(3, Some(2)).is_err());
+        assert!(append(4, Some(1)).is_err());
+        append(5, Some(3)).unwrap();
+        assert!(append(6, None).is_err());
+    }
+
+    #[test]
+    fn history_rejects_old_generations_and_instance_replacement() {
+        let d = deployment();
+        let mut history = History::default();
+        let first = fixture(&d, 1, None);
+        history
+            .push(&first, &first.verify(&d, true).unwrap())
+            .unwrap();
+        let replacement = fixture_for(&d, 2, Some(1), 8, Uuid::from_u128(6));
+        assert!(
+            history
+                .push(&replacement, &replacement.verify(&d, true).unwrap())
+                .is_err()
+        );
+        let next = fixture_for(&d, 3, None, 9, Uuid::from_u128(6));
+        history
+            .push(&next, &next.verify(&d, true).unwrap())
+            .unwrap();
+        let stale = fixture(&d, 4, Some(1));
+        assert!(
+            history
+                .push(&stale, &stale.verify(&d, true).unwrap())
+                .is_err()
+        );
     }
 
     #[test]
     fn reject_mixed_signed_versions_facts_and_unapproved_expiry() {
         let d = deployment();
-        assert!(fixture(&d, 1, None, None).verify(&d, false).is_err());
+        assert!(fixture(&d, 1, None).verify(&d, false).is_err());
         for (name, value) in [
             ("policy_version", json!("v0")),
             ("decision", json!("DENY")),
@@ -697,12 +718,54 @@ mod tests {
             ("attachment", json!("verified")),
             ("cpu_collateral_expires", json!(3)),
             ("gpu_expiry_exception", json!(false)),
+            ("authority_digest", json!("00".repeat(32))),
+            ("authority_digest", json!("AB".repeat(32))),
+            ("authority_digest", json!("ab".repeat(31))),
+            ("authority_digest", Value::Null),
+            ("release_digest", json!(hex::encode([99; 32]))),
+            ("manifest_digest", json!(hex::encode([99; 32]))),
+            ("reporter_bound", json!("true")),
+            ("reporter_bound", Value::Null),
+            ("client_sign", json!(hex::encode(vk(3)))),
+            ("client_dh", json!(null)),
+            ("release_debug_enabled", json!("false")),
+            ("guest_log_capture", json!(0)),
+            ("closed_oci_network", json!([hex::encode([19; 32])])),
+            (
+                "closed_oci_network",
+                json!([hex::encode([19; 32]), hex::encode([0; 32])]),
+            ),
         ] {
-            let mut row = fixture(&d, 1, None, None);
+            let mut row = fixture(&d, 1, None);
             row.grant.ticket["claims"][name] = value;
             row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
             assert!(row.verify(&d, true).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn signed_history_never_claims_optional_observations_or_current_authority() {
+        let d = deployment();
+        let mut row = fixture(&d, 1, None);
+        for name in [
+            "release_debug_enabled",
+            "guest_log_capture",
+            "closed_oci_network",
+        ] {
+            row.grant.ticket["claims"]
+                .as_object_mut()
+                .unwrap()
+                .remove(name);
+        }
+        row.grant.ticket["claims"]["reporter_bound"] = json!(false);
+        row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
+        assert!(row.verify(&d, true).is_ok());
+        row.grant.ticket["signature"] = json!(hex::encode(
+            key(9)
+                .sign(jcs(&row.grant.ticket["claims"]).as_bytes())
+                .to_bytes()
+        ));
+        assert!(row.verify(&d, true).is_err());
     }
 
     #[test]
@@ -717,7 +780,7 @@ mod tests {
             |r| r.context[15] = hex::encode([0; 32]),
             |r| r.grant.challenge.nonce[1] ^= 1,
         ] {
-            let mut row = fixture(&d, 1, None, None);
+            let mut row = fixture(&d, 1, None);
             change(&mut row);
             assert!(row.verify(&d, true).is_err());
         }
@@ -726,25 +789,23 @@ mod tests {
     }
 
     #[test]
-    fn historical_admissions_keep_their_independent_lifetime_limits() {
+    fn historical_admissions_keep_their_lifetime_limit() {
         let d = deployment();
-        for (parent, ttl) in [(None, 600_000), (Some(1), 120_000)] {
-            for (extra, accepted) in [(0, true), (1, false)] {
-                let mut row = fixture(&d, 2, parent, None);
-                let ctx = row.transcript(&d).unwrap();
-                let expiry = row.grant.claims.issued_at_ms + ttl + extra;
-                row.grant.claims.not_after_ms = expiry;
-                row.grant.current.deadline_ms = expiry;
-                row.grant.signature = hex::encode(
-                    key(2)
-                        .sign(&row.grant.claims.signing_input(&ctx).unwrap())
-                        .to_bytes(),
-                );
-                row.grant.ticket["claims"]["expires"] = json!(expiry);
-                row.grant.ticket["claims"]["cpu_collateral_expires"] = json!(expiry);
-                row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
-                assert_eq!(row.verify(&d, true).is_ok(), accepted);
-            }
+        for (extra, accepted) in [(0, true), (1, false)] {
+            let mut row = fixture(&d, 2, None);
+            let ctx = row.transcript(&d).unwrap();
+            let expiry = row.grant.claims.issued_at_ms + 600_000 + extra;
+            row.grant.claims.not_after_ms = expiry;
+            row.grant.current.deadline_ms = expiry;
+            row.grant.signature = hex::encode(
+                key(2)
+                    .sign(&row.grant.claims.signing_input(&ctx).unwrap())
+                    .to_bytes(),
+            );
+            row.grant.ticket["claims"]["expires"] = json!(expiry);
+            row.grant.ticket["claims"]["cpu_collateral_expires"] = json!(expiry);
+            row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
+            assert_eq!(row.verify(&d, true).is_ok(), accepted);
         }
     }
 }

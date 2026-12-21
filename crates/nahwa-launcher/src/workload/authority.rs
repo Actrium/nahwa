@@ -3,10 +3,6 @@
 use super::*;
 use crate::assessment::{Inputs, Pins};
 use actr_protocol::verifier::compute::{context::Context as Transcript, proofs::CurrentResult};
-use nahwa_attestation::{
-    authorization::{LiveGrant, Trust},
-    channel::{SessionScope, VerifiedSession},
-};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub(super) struct Auth<'a> {
@@ -33,6 +29,23 @@ async fn control_request(relay: &Relay, request: &Value) -> Result<Value> {
     ensure!(reply.last() == Some(&b'\n'), "incomplete control response");
     actr_protocol::signed_json::parse(&reply).context("invalid control response")
 }
+
+fn check_capabilities(reply: &Value) -> Result<()> {
+    ensure!(
+        reply == &json!({"measured_rpc":true}),
+        "Hyper does not require measured RPC authorization"
+    );
+    Ok(())
+}
+
+pub(super) async fn fence(relay: &Relay) -> Result<()> {
+    ensure!(
+        control_request(relay, &json!({"op":"fence"})).await? == json!({"ok":true}),
+        "Hyper rejected fencing"
+    );
+    Ok(())
+}
+
 pub(super) fn subject(g: &Grant) -> Value {
     json!({"instance":g.ticket["claims"]["instance"],"challenge":g.challenge,"id":g.claims.id})
 }
@@ -64,10 +77,10 @@ impl<'a> Auth<'a> {
             guest_log_capture: Some(guest_log_capture),
         };
         launch.digest(d).map_err(anyhow::Error::msg)?;
-        // Reporting is separate from admission. A fresh verified report enables
-        // Discovery assurance, while the compute verifier can still admit the
-        // verified public workload on its independently authenticated identity.
-        let service = match timeout(Duration::from_secs(8), async {
+        check_capabilities(&control_request(&relay, &json!({"op":"capabilities"})).await?)?;
+        // Registration must not fall back to an identity without fresh
+        // verifier state. Runtime admission is still independently required.
+        let service = timeout(Duration::from_secs(120), async {
             loop {
                 let identity = control_request(&relay, &json!({"op":"identity"})).await?;
                 if identity != json!({"pending":true}) {
@@ -79,10 +92,7 @@ impl<'a> Auth<'a> {
             }
         })
         .await
-        {
-            Ok(identity) => identity?,
-            Err(_) => control_request(&relay, &json!({"op":"identity_without_report"})).await?,
-        };
+        .context("fresh Hyper verification timed out")??;
         ensure!(service["id"] == launch.actor, "different managed identity");
         let payload = json!({"launch":launch,"credential":service["credential"]});
         let registry = serde_json::from_value(boot.client.call("registration", payload).await?)?;
@@ -118,15 +128,6 @@ impl<'a> Auth<'a> {
         );
         Ok(())
     }
-    pub(super) async fn fence_session(&self, grant: &Grant) -> Result<()> {
-        let request = json!({"op":"revoke","channel":hex::encode(self.context(grant)?.channel_digest),
-            "id":hex::encode(grant.claims.id)});
-        ensure!(
-            control_request(&self.relay, &request).await? == json!({"ok":true}),
-            "relay rejected revocation"
-        );
-        Ok(())
-    }
     pub(super) fn context(&self, g: &Grant) -> Result<Transcript> {
         g.challenge
             .context(&self.boot.deployment, &self.launch, &self.registry)
@@ -153,14 +154,9 @@ impl<'a> Auth<'a> {
         );
         self.current(g).await
     }
-    async fn request(
-        &self,
-        guest: &mut Guest,
-        origin: assessment::Origin,
-        previous: Option<&Grant>,
-    ) -> Result<Grant> {
+    async fn request(&self, guest: &mut Guest, previous: Option<&Grant>) -> Result<Grant> {
         self.boot.check()?;
-        let grant = assessment::request(self.inputs()?, guest, &self.relay, origin).await?;
+        let grant = assessment::request(self.inputs()?, guest, &self.relay).await?;
         ensure!(
             grant.assessment.previous == previous.map(|g| g.claims.id)
                 && previous.is_none_or(|prior| prior.claims.not_after_ms
@@ -178,9 +174,7 @@ impl<'a> Auth<'a> {
         view: &Volume,
         previous: Option<&Grant>,
     ) -> Result<Grant> {
-        let grant = self
-            .request(guest, assessment::Origin::Runtime, previous)
-            .await?;
+        let grant = self.request(guest, previous).await?;
         ensure!(
             grant.assessment.admission.is_none(),
             "unexpected parent grant"
@@ -198,89 +192,22 @@ impl<'a> Auth<'a> {
         );
         Ok(grant)
     }
-    fn scope(&self) -> SessionScope {
-        let d = &self.boot.deployment;
-        let l = &self.launch;
-        SessionScope {
-            instance: l.instance.to_string(),
-            subject: l.actor.clone(),
-            generation: l.generation,
-            state: self.registry.state,
-            policy: self.registry.policy,
-            model: d.model,
-            archive: d.archive,
-            guest_sign: l.guest_sign,
-            guest_dh: l.guest_dh,
-            client_sign: d.peer,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_measured_rpc_protocol_is_accepted() {
+        assert!(check_capabilities(&json!({"measured_rpc":true})).is_ok());
+        for reply in [
+            json!({}),
+            json!({"measured_rpc":false}),
+            json!({"measured_rpc":"true"}),
+            json!({"measured_rpc":true,"legacy":true}),
+        ] {
+            assert!(check_capabilities(&reply).is_err());
         }
-    }
-    pub(super) fn verify(
-        &self,
-        runtime: &Grant,
-        g: &Grant,
-        dh: [u8; 32],
-    ) -> Result<VerifiedSession> {
-        let a = self.context(runtime)?;
-        let s = self.context(g)?;
-        let ra = runtime.signature_bytes().map_err(anyhow::Error::msg)?;
-        let rs = g.signature_bytes().map_err(anyhow::Error::msg)?;
-        Trust {
-            verifier: &self.boot.verifier,
-            approved_profile: self.boot.deployment.hardware_profile,
-            admission_audience: "runtime-verifier",
-            session_audience: "session-peer",
-        }
-        .verify_session(
-            &self.scope(),
-            dh,
-            &LiveGrant {
-                context: &a,
-                current: &runtime.current,
-                receipt: runtime.receipt(&ra),
-            },
-            &LiveGrant {
-                context: &s,
-                current: &g.current,
-                receipt: g.receipt(&rs),
-            },
-            now_ms(),
-        )
-    }
-    pub(super) async fn session(
-        &self,
-        guest: &mut Guest,
-        parent: &Grant,
-        dh: [u8; 32],
-        previous: Option<&Grant>,
-        proof: assessment::PeerProof,
-    ) -> Result<Grant> {
-        let grant = self
-            .request(guest, assessment::Origin::Remote(proof), previous)
-            .await?;
-        self.current(parent).await?;
-        self.verify(parent, &grant, dh)?;
-        guest.serve(&grant.ticket).await?;
-        self.current(&grant).await?;
-        self.authorize_relay(&grant).await?;
-        Ok(grant)
-    }
-    pub(super) async fn close(&self, guest: &mut Guest, grant: &Grant) -> Result<()> {
-        self.fence_session(grant).await?;
-        ensure!(
-            self.boot
-                .client
-                .call("revoke-session", subject(grant))
-                .await?["ok"]
-                == true,
-            "missing session revocation"
-        );
-        guest
-            .revoke_session(self.context(grant)?.channel_digest, grant.claims.id)
-            .await?;
-        ensure!(
-            self.current(grant).await.is_err(),
-            "revocation did not fence grant"
-        );
-        Ok(())
     }
 }

@@ -4,13 +4,13 @@ Use the [migration plan](rust-migration.md) for ownership and the full qualifica
 
 ## Build prerequisites
 
-Use Rust 1.95 or newer, Cargo, Python 3.12 or newer, protoc and separate Actrium and Nahwa source trees. Follow the [Linux build recipe](../images/actrium-os/RUST-SOURCES.md#capture-the-actual-build) for image inputs. Use a separate clean checkout of the public commit pinned in [runtime.toml](../images/actrium-os/runtime.toml). The following commands target the pinned release baseline. The paired Realm protocol requires this SDK and fresh deployment approvals. Qualify the complete pairing before distribution. The selector checks the exact Git commit, tracked changes and untracked source before creating the ignored link. It never changes the selected checkout. Ordinary Actrium builds resolve no Nahwa dependency. Review ignored build inputs independently.
+Use Rust 1.95 or newer, Cargo, Python 3.12 or newer, protoc and separate Actrium and Nahwa source trees. Follow the [Linux build recipe](../images/actrium-os/RUST-SOURCES.md#capture-the-actual-build) for image inputs. The following commands target the earlier public commit pinned in [runtime.toml](../images/actrium-os/runtime.toml), not the measured RPC protocol. That protocol requires matching newer revisions, rebuilt and re-signed Guests and clients, and fresh affected approvals. Qualify the complete pairing before distribution. The selector checks the exact Git commit, tracked changes and untracked source before creating the ignored link. It never changes the selected checkout. Ordinary Actrium builds resolve no Nahwa dependency. Review ignored build inputs independently.
 
 ```sh
 # ACTRIUM names a new, empty destination outside the Nahwa checkout.
 git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git adec77f676aa45610a05a767b92f9c4397459f12
-git -C "$ACTRIUM" checkout --detach adec77f676aa45610a05a767b92f9c4397459f12
+git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git 7f675a350699b608129266ab616db0e9ff2d8a43
+git -C "$ACTRIUM" checkout --detach 7f675a350699b608129266ab616db0e9ff2d8a43
 scripts/link-actrium.sh "$ACTRIUM"
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -28,7 +28,7 @@ The plan records which modules own placement, authority, hardware adaptation and
 
 The public compute module defines the 24-field context, object digest, exact evidence binding, canonical frame, purpose-specific possession proofs and signed projection. Nahwa uses these definitions in the launcher, evidence tools and relying-party channel. Generate synthetic inputs locally for mutations and cross-scope rejection. Hardware diagnostics check the original challenged evidence with the approved profile and reference set as a separate operation from issuance.
 
-The client authenticates the complete route, transcript, sequence and request ID on protected multiplexed frames. Exercise reordered replies, replay, channel substitution, stale generations and expiry with conformance tests. [Wire details and diagnostic limits](binding-v1.md)
+Both Hyper endpoints verify signed short-lived RPC grants for the actual transport context and invocation. The channel pin covers the route, endpoint keys, handshake, transcript and generation; the measured grant also binds the admitted Service and Guest. Exercise reordered replies, replay, channel substitution, stale generations and expiry. [Wire details and diagnostic limits](binding-v1.md)
 
 ## M2 · GPU leases and model integrity
 
@@ -38,7 +38,7 @@ The launcher compares the signed model inventory, membership, sizes and hashes. 
 
 ## M3 · Protected launch
 
-The `agent` build runs `actr asp-agent run` as an unprivileged principal. The `launcher` build runs `actr confidential broker` and `actr confidential workload` as separate privileged processes. The trusted launcher rechecks the signed deployment, host inventory and measured OCI configuration, then grants private GPU access under the supervisor. Qualify the Service without a companion archive or connected caller. Then prove an authenticated same-Realm caller can reach an approved route only with an active serving grant. Preserve challenge, channel and replay checks at renewal and after revocation. The embedded `actr` Runtime composes public Hyper and protocol APIs for `actr oci managed-relay`.
+The `agent` build runs `actr asp-agent run` as an unprivileged principal. The `launcher` build runs `actr confidential broker` and `actr confidential workload` as separate privileged processes. The trusted launcher rechecks the signed deployment, host inventory and measured OCI configuration, then grants private GPU access under the supervisor. The measured Hyper is in the trusted computing base and uses the standard RPC and FFI path to communicate through controlled Guest IPC. Qualify the Service without a companion archive or connected caller. Then qualify an authenticated same-Realm caller and approved route with a live, channel-pinned Verifier grant. Preserve challenge, channel and replay checks at renewal and after revocation. The embedded `actr` Runtime composes public Hyper and protocol APIs for `actr oci managed-relay`.
 
 ## M4 · Signed ZIP64 delivery and deployment
 

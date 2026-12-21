@@ -7,7 +7,6 @@ members = [
     "bins/nahwa-loran",
     "bins/actr",
     "crates/nahwa-appraiser",
-    "crates/nahwa-attestation",
     "crates/nahwa-evidence",
     "crates/nahwa-gpu",
     "crates/nahwa-integrity",

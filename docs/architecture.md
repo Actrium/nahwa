@@ -23,7 +23,7 @@ flowchart TB
     B -->|"enrollment scope and storage eligibility"| N
     W["Trusted launcher and collector"]
     O["Supervisor · rootless Syd OCI"]
-    H["Slim actr Runtime · managed relay"]
+    H["Measured actr Runtime · Hyper"]
     G["OCI Guest · bundled userspace"]
     M["Verified local ZIP64 archive"]
     N -->|"storage enabled and assignment authenticated"| W
@@ -43,10 +43,14 @@ flowchart TB
   W <-->|"signed challenges and evidence"| L
   H <--> I
   H -->|"current Actor proof"| W
-  W -->|"verified receipts and revocations"| H
+  W -->|"runtime admission and revocation"| H
+  H <-->|"signed RPC authorization"| L
+  F <-->|"signed RPC authorization"| L
   F <-->|"encrypted peer RPC"| H
   G -->|"private devices and approved driver"| D
 ```
+
+The measured Service Hyper is part of the trusted computing base and handles plaintext between the encrypted RPC transport and controlled local Guest IPC. Each endpoint holds its own Actr and transport keys. Relay uses Noise encryption; WebRTC uses SCTP over DTLS with an Actr authentication exchange bound to the DTLS fingerprints. Both endpoints obtain short-lived signed RPC grants from the Verifier, binding the actual channel to the authorized runtime. See [transport and authority](serving-sessions.md#transport-and-verifier-authority).
 
 The platform may stop the VM, change presented devices or supply stale storage. The lease generation, revocations and minimum approved releases belong outside the guest rollback domain. A local device inventory selects the device and catches substitution. Its identity does not prove physical attachment. The appraiser validates the evidence under the verifier's provisioned references and trust roots. Loran alone decides admission and requests a Realm signature.
 
@@ -59,7 +63,7 @@ The platform may stop the VM, change presented devices or supply stale storage. 
 | Device | CDI normalization, GPU inventory, private device nodes, signed observation and host-wide lease guard | ASP slot state and fencing generation |
 | Evidence | TDX and accelerator collection, reference checks and vendor-specific appraisal | `actr-protocol` for canonical binding, evidence framing, possession and signed receipts |
 | Policy | Select the approved provider, roots, references and operating bounds in `nahwa-loran` | Loran's optional compute verifier owns `default-v1`, current state, single-use challenges and signing |
-| Identity and transport | Confined relay and Guest session keys | Realm Issuer, Hyper Actor identity and ACLs, credential proof, peer routes and `ExternalGuest` OCI IPC |
+| Identity and transport | Measured Hyper, runtime admission and controlled Guest IPC | Realm Issuer, Hyper Actor identity and ACLs, authenticated Relay/WebRTC channels and Verifier RPC grants |
 
 Nahwa builds the Agent, Launcher and slim Hyper Runtime as mutually exclusive profiles of `nahwa-runtime` using public Actrium APIs. Actrium OS `0.1.0-rc.1` embeds Runtime `0.1.0-alpha.2` on its own read-only verity partition. The Runtime has a separate signature and follows the [whole-image upgrade procedure](runtime-update.md). The Agent, Collector and Loran retain separate permission boundaries. Public Actrium builds without a Nahwa checkout, private artifacts or credentials. One versioned public schema defines the verifier protocol. The [public integration map](loran-verifier.md#public-integration-points) shows the boundary.
 
@@ -74,7 +78,7 @@ Nahwa builds the Agent, Launcher and slim Hyper Runtime as mutually exclusive pr
 | `bins/actr` with `agent` | Run the unprivileged ASP Agent, verify placement and resolve the Service artifact by digest. |
 | `crates/nahwa-launcher` and `bins/actr` with `launcher` | Run `actr confidential broker` and `actr confidential workload` in separate processes. Check admission, filesystem views, supervisor identity, lifecycle and cleanup. |
 | `nahwa-loran` | Inject the Rust appraiser into the live verifier. Keep Realm signing and appraisal inside the verifier trust domain. |
-| `bins/actr` with `runtime` and `crates/nahwa-attestation` | The managed Hyper host runs `actr oci managed-relay`. The attestation library provides proof and session checks. |
+| `bins/actr` with `runtime` | The managed Hyper host runs `actr oci managed-relay`. Hyper verifies admission and authorizes each physical RPC channel. |
 | `bins/actr` with `operator` | Workstation-only evidence diagnostics, inventory, approval and recovery. |
 | [Actrium OS](../images/actrium-os/README.md) | Ubuntu 24.04, declarative mkosi assembly, [unsigned measured UKI](measured-boot.md), separate OS and Runtime dm-verity, and release qualification |
 
@@ -138,15 +142,15 @@ the following conditions can be enforced.
 1. The Agent authenticates the assignment and looks up the complete archive SHA-256 in the service cache. On a miss it can fetch the Service from the approved ACTR Package origin with the enrolled CA. The assignment, Loran profile and independent approval must agree on the exact artifact link. Verify the full digest and signature for both paths. The launcher verifies the signed manifest, OCI descriptor, bundled runtime and model inventory. Actrium limits the complete archive to 128 GiB and expanded OCI layers to 256 GiB. The launcher also checks the approved file size and the tighter [resource budgets](rust-migration.md#resource-contract).
 2. The launcher acquires the ASP slot and host-wide device lock. It checks the approved device selection, mode, driver and CDI plan. The supervisor validates effective confinement and exposes the selected private device nodes, cgroup access and authorized driver libraries. Secure ELF execution ignores loader environment overrides. The launcher constructs a read-only, lower-only view of the signed library directory and one root-owned link to the measured cryptographic helper in `/run/driver`. It rejects shadowing, extra entries, unknown layers and writable mounts. The signed image is left untouched. The JIT guard runs before the supervisor with no new privileges and restricts executable mappings. A write-then-execute transition remains possible for compiler output. This per-mapping restriction does not protect against writable aliases of the same storage.
 3. The launcher stages the signed code and userspace, starts the measured Guest and keeps the model view hidden pending `runtime-admission`. FUSE serves only verified archive ranges in a read-only view. Normal publication avoids an extracted duplicate model tree.
-4. Hyper proves possession of the live Service identity. Loran checks the registered state, exact evidence, lease and applicable policy. After admission and an independently checked model and engine, the launcher reports readiness. Each `serve-session` requires a current admission and its own endpoint binding.
-5. Revocation fences local reads and encrypted sessions. The supervisor stops the Guest and the GPU context, then reclaims mounts and devices. Confirm idleness and persist the released state before reuse. Uncertain cleanup retains the quarantine.
+4. Hyper proves possession of the live Service identity. Loran checks the registered state, exact evidence, lease and applicable policy. After admission and an independently checked model and engine, the launcher reports readiness. Each RPC requires current signed authorization bound to the actual channel and admission.
+5. Revocation fences local reads and affected RPC work. The supervisor stops the Guest and the GPU context, then reclaims mounts and devices. Confirm idleness and persist the released state before reuse. Uncertain cleanup retains the quarantine.
 
 ## Bootstrap and steady state
 
 The [configuration disk](../images/actrium-os/PROVISIONING.md) is distinct from the OS and optional writable data disk. Without an authorized seed the guest stays offline. `prepare` initializes the approved volume or records storage unavailability offline. `enroll` permits network setup and Agent registration with valid credentials. A missing or unusable volume leaves the Agent with transient state under `/run/actrium/registration`, `storage_bytes=0` and `profiles=[]`. No broker or workload may run. A cold restart needs fresh enrollment material. A user-authorized volume and hardware checks are prerequisites for workload-capable enrollment.
 
-Provision independently approved boot and launch references, keys and artifact metadata for the current CVM. The signed deployment pins the archive, policy, references, workload specification and participants. The trusted launcher measures the live execution before claiming readiness. A bootstrap or package check does not grant `serve-session`.
+Provision independently approved boot and launch references, keys and artifact metadata for the current CVM. The signed deployment pins the archive, policy, references and workload specification. The trusted launcher measures the live execution before claiming readiness. A bootstrap or package check does not authorize RPC.
 
-The launch path has no client placement mode. The Service can complete proof, admission and readiness without an online caller. Use the [v4 approval and session protocol](serving-sessions.md). The signed Profile binds the package graph. A serving grant requires a direct, authorized edge to the selected target. Only the Service archive enters the VM. Hyper authenticates each caller and checks the same-Realm Actor type ACL, the approved contract route and the active channel. The launcher verifies the separate peer proof and Loran grants. The Guest validates the signed ticket and authenticated frame. A gateway forwards authorization only. Application traffic has no local fallback. Run any client fixture outside the protected host composition. [Qualification status](qualification.md)
+The launch path has no client placement mode. The Service can complete proof, admission and readiness without an online caller. Use the [approval and RPC authorization protocol](serving-sessions.md). The signed AppProfile binds the package graph and explicitly marks the protected target with `measured_rpc: true`. Only the Service archive enters the VM. Hyper authenticates each caller and checks the same-Realm Actor type ACL, approved route and actual channel. Each endpoint queries the trusted Verifier for a signed grant of at most five seconds; measured grants bind the active deployment, Guest, GPU lease and admission. Reconnection, replacement, expiry or revocation retires the old authorization without a downgrade. Standard FFI and RPC replace the separate gateway, peer key and business-encryption layer. Run any client fixture outside the protected host composition. [Qualification status](qualification.md)
 
 Actrium OS native enrollment requires a separate canary with new trust anchors and measurements. A QEMU boot or extracted-userspace check has its own qualification scope. [Actrium OS build gates](../images/actrium-os/BUILD.md#5-implementation-milestones-and-stop-conditions)

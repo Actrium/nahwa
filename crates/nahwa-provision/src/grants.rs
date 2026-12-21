@@ -439,6 +439,68 @@ pub(super) fn verify_local(storage_only: bool) -> Result<()> {
     Ok(())
 }
 
+/// Neither a persisted delivery nor a restored local watermark supplies freshness.
+#[cfg(target_os = "linux")]
+pub(super) fn current(storage: &Storage, raw: &[u8], workload: Option<&[u8]>) -> Result<()> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::time::Duration;
+    let profile = crate::enrollment::read_active_profile()?;
+    ensure!(
+        digest(&profile) == storage.profile_sha256,
+        "unapproved status authority"
+    );
+    let (url, ca) = crate::registration::status_endpoint(&profile)?;
+    let mut nonce = [0; 32];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| anyhow::anyhow!("authority challenge unavailable"))?;
+    let nonce = hex::encode(nonce);
+    let body = serde_json::to_vec(
+        &serde_json::json!({"pool":storage.pool,"service":storage.service,
+        "storage":digest(raw),"workload":workload.map(digest),"nonce":nonce}),
+    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_millis(3800), async {
+            let mut builder = reqwest::Client::builder()
+                .use_rustls_tls()
+                .tls_built_in_root_certs(false)
+                .no_proxy()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none());
+            let certs = reqwest::Certificate::from_pem_bundle(ca.as_bytes())?;
+            ensure!(!certs.is_empty(), "missing authority anchor");
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+            let mut response = builder
+                .build()?
+                .post(url)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await?;
+            ensure!(
+                response.status() == reqwest::StatusCode::OK
+                    && response.content_length() == Some(64),
+                "current authorization denied"
+            );
+            let mut result = Vec::with_capacity(64);
+            while let Some(chunk) = response.chunk().await? {
+                ensure!(chunk.len() <= 64 - result.len(), "oversized status");
+                result.extend_from_slice(&chunk);
+            }
+            ensure!(result == nonce.as_bytes(), "stale status response");
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+    });
+    runtime.shutdown_background();
+    result.context("authority timeout")?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,66 +677,4 @@ mod tests {
         );
         Ok(())
     }
-}
-
-/// Neither a persisted delivery nor a restored local watermark supplies freshness.
-#[cfg(target_os = "linux")]
-pub(super) fn current(storage: &Storage, raw: &[u8], workload: Option<&[u8]>) -> Result<()> {
-    use ring::rand::{SecureRandom, SystemRandom};
-    use std::time::Duration;
-    let profile = crate::enrollment::read_active_profile()?;
-    ensure!(
-        digest(&profile) == storage.profile_sha256,
-        "unapproved status authority"
-    );
-    let (url, ca) = crate::registration::status_endpoint(&profile)?;
-    let mut nonce = [0; 32];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| anyhow::anyhow!("authority challenge unavailable"))?;
-    let nonce = hex::encode(nonce);
-    let body = serde_json::to_vec(
-        &serde_json::json!({"pool":storage.pool,"service":storage.service,
-        "storage":digest(raw),"workload":workload.map(digest),"nonce":nonce}),
-    )?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let result = runtime.block_on(async {
-        tokio::time::timeout(Duration::from_millis(3800), async {
-            let mut builder = reqwest::Client::builder()
-                .use_rustls_tls()
-                .tls_built_in_root_certs(false)
-                .no_proxy()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::none());
-            let certs = reqwest::Certificate::from_pem_bundle(ca.as_bytes())?;
-            ensure!(!certs.is_empty(), "missing authority anchor");
-            for cert in certs {
-                builder = builder.add_root_certificate(cert);
-            }
-            let mut response = builder
-                .build()?
-                .post(url)
-                .header("Content-Type", "application/json")
-                .body(body)
-                .send()
-                .await?;
-            ensure!(
-                response.status() == reqwest::StatusCode::OK
-                    && response.content_length() == Some(64),
-                "current authorization denied"
-            );
-            let mut result = Vec::with_capacity(64);
-            while let Some(chunk) = response.chunk().await? {
-                ensure!(chunk.len() <= 64 - result.len(), "oversized status");
-                result.extend_from_slice(&chunk);
-            }
-            ensure!(result == nonce.as_bytes(), "stale status response");
-            Ok::<(), anyhow::Error>(())
-        })
-        .await
-    });
-    runtime.shutdown_background();
-    result.context("authority timeout")?
 }
