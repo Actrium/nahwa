@@ -2,7 +2,7 @@
 
 For routine operation use the [single build and verification entry point](PRERELEASE.md).
 The instructions here prepare trusted inputs for Actrium OS
-`0.1.0-rc.1` and describe the checks that still need hardware.
+`0.1.0-alpha.34` and describe the checks that still need hardware.
 Never attach a development disk, shell
 key, test fixture or enrollment token to a release.
 
@@ -76,7 +76,7 @@ are satisfied and redistribution has explicit authorization.
 Use the [complete Linux build and Cargo capture commands](../RUST-SOURCES.md#capture-the-actual-build)
 to populate a fresh `TOOLS` directory from one reviewed Nahwa revision.
 The embedded Hyper Runtime, Agent, Launcher and Provisioner in this release
-are all `0.1.0-alpha.2`. Pin the Actrium SDK and dstack revisions in
+are all `0.1.0-alpha.34`. Pin the Actrium SDK and dstack revisions in
 [runtime.toml](../runtime.toml). Rebuild and requalify the entire OS to
 upgrade any component.
 

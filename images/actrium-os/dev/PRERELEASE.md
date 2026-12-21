@@ -1,6 +1,6 @@
 # Build or verify an unenrolled prerelease
 
-Actrium OS `0.1.0-rc.1` embeds slim Runtime `0.1.0-alpha.2`.
+Actrium OS `0.1.0-alpha.34` embeds slim Runtime `0.1.0-alpha.34`.
 Upgrade by replacing the signed OS disk. The separate Runtime signature
 and dm-verity mapping remain mandatory. Native qualification is pending.
 Reviewed source may be public. Binary artifacts are for private development.
@@ -138,7 +138,7 @@ After a successful build, `output` contains only the following files.
 
 | Asset | Purpose |
 | --- | --- |
-| `actrium-os-0.1.0-rc.1-x86_64.qcow2` | A stand-alone UEFI disk. No external backing image. |
+| `actrium-os-0.1.0-alpha.34-x86_64.qcow2` | A stand-alone UEFI disk. No external backing image. |
 | `verification.tar.gz` | The signed release and Runtime manifests, inner checksums, program inventories, package lists, public verification material, boot sections and separately verified Runtime data. |
 | `SHA256SUMS` | Transport checksums for the QCOW2 and verification archive. |
 
@@ -172,7 +172,7 @@ Start with exactly the three downloaded files in a fresh directory.
 sha256sum -c SHA256SUMS
 mkdir -m 700 verified-input
 tar --no-same-owner --no-same-permissions -xzf verification.tar.gz -C verified-input
-cp actrium-os-0.1.0-rc.1-x86_64.qcow2 verified-input/
+cp actrium-os-0.1.0-alpha.34-x86_64.qcow2 verified-input/
 ```
 
 Create a second private TOML file with `[run]` from the build example,

@@ -1,6 +1,6 @@
 # TDX direct boot qualification
 
-RC.1 uses an experimental unsigned UEFI application. The release signature and
+Alpha.34 uses an experimental unsigned UEFI application. The release signature and
 Runtime signature are mandatory. An unapproved guest can execute before a
 remote decision. Never provision persistent secrets, assign a protected
 workload or trust an Agent solely because its OS readiness marker appeared.

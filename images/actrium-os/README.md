@@ -1,10 +1,10 @@
 # Actrium OS
 
-Actrium OS **0.1.0-rc.1** is an x86-64 Ubuntu 24.04 LTS guest for a confidential VM. Its
+Actrium OS **0.1.0-alpha.34** is an x86-64 Ubuntu 24.04 LTS guest for a confidential VM. Its
 **unenrolled prerelease** boots through an unsigned Unified Kernel Image
 (UKI) and verifies separate OS and Actrium Runtime filesystems. It has no
 administrative login, service assignment, model, device lease or preloaded
-enrollment. It carries the **0.1.0-alpha.2** Hyper Runtime on a separate
+enrollment. It carries the **0.1.0-alpha.34** Hyper Runtime on a separate
 read-only partition. Replace the entire signed OS release to upgrade any
 of these components. Native confidential boot still needs qualification on a
 new canary.

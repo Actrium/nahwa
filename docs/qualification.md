@@ -28,7 +28,7 @@ Retain the approved profile, component versions, artifact and model commitments,
 
 ### Phase 2 Actrium OS migration
 
-Actrium OS `0.1.0-rc.1` uses Ubuntu 24.04 and mkosi 26 for offline assembly. An unsigned UKI embeds separate verity roots for the OS and its embedded, independently signed Runtime. Both ship as one [complete release](runtime-update.md). Qualify NVMe and VirtIO UEFI boot and negative boot cases against the exact candidate. Native CVM support requires separate qualification.
+Actrium OS `0.1.0-alpha.34` uses Ubuntu 24.04 and mkosi 26 for offline assembly. An unsigned UKI embeds separate verity roots for the OS and its embedded, independently signed Runtime. Both ship as one [complete release](runtime-update.md). Qualify NVMe and VirtIO UEFI boot and negative boot cases against the exact candidate. Native CVM support requires separate qualification.
 
 | Gate | Scope and evidence |
 | --- | --- |
@@ -43,7 +43,7 @@ An extracted-userspace check uses the running host kernel and driver. Its result
 
 ## Actrium OS release record
 
-Use the image's independent public anchors and expected release digest. Verify `actrium-os-0.1.0-rc.1-x86_64.qcow2`, signed release and Runtime manifests, UKI, both integrity roots, staged components and effective boot components through disk readback. Keep both phases' acceptance records, generated inputs, logs and hardware observations in the operator-controlled environment. Only reviewed source and synthetic test logic may be public. Binary artifacts remain restricted to private development until independently approved. Require a new instance when changing measured Runtime or release inputs. [Operator build and verification instructions](../images/actrium-os/dev/PRERELEASE.md)
+Use the image's independent public anchors and expected release digest. Verify `actrium-os-0.1.0-alpha.34-x86_64.qcow2`, signed release and Runtime manifests, UKI, both integrity roots, staged components and effective boot components through disk readback. Keep both phases' acceptance records, generated inputs, logs and hardware observations in the operator-controlled environment. Only reviewed source and synthetic test logic may be public. Binary artifacts remain restricted to private development until independently approved. Require a new instance when changing measured Runtime or release inputs. [Operator build and verification instructions](../images/actrium-os/dev/PRERELEASE.md)
 
 ## Hardware record
 

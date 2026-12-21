@@ -30,7 +30,7 @@ PKCS#8 DER. Treat the body as a private key and keep it out of logs.
 If the secret previously held a Base64 encoding of the entire PEM file,
 replace it with the body of the **same key** before pushing a new tag.
 This preserves the verification anchor. The old format is rejected.
-RC.1 uses this key for the release and Runtime manifests and for
+Alpha.34 uses this key for the release and Runtime manifests and for
 delegating provisioning authority. It requires no UKI signing secret.
 
 Work in a private directory outside the checkout on a trusted workstation.
@@ -109,14 +109,14 @@ read-only repository permissions and never signs or publishes.
 
 ## Publish a version
 
-1. Set `os_version` to the intended tag without the leading v. Pin the embedded
-   Runtime separately. Both Runtime package versions must match `runtime_bundle.version`.
+1. Set `os_version`, `runtime_bundle.version` and both Runtime package versions
+   to the intended tag without the leading v.
 2. After the [publication checks](../CONTRIBUTING.md), push a new tag selecting
-   that commit. This example uses OS version `0.1.0-rc.1` with its independently pinned Runtime.
+   that commit. This example uses OS version `0.1.0-alpha.34` with its independently pinned Runtime.
 
 ```bash
-git tag -a v0.1.0-rc.1 -m "Actrium OS 0.1.0-rc.1"
-git push origin refs/tags/v0.1.0-rc.1
+git tag -a v0.1.0-alpha.34 -m "Actrium OS 0.1.0-alpha.34"
+git push origin refs/tags/v0.1.0-alpha.34
 ```
 
 3. Follow the run in Actions. Tags ending in `-alpha.N` or `-rc.N` create

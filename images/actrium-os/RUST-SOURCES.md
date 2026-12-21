@@ -16,7 +16,7 @@ diagnostics. Supply absolute paths to real directories without symlinks.
 
 Capture a [Cargo artifact stream](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages)
 for each invocation. Build all three `actr` profiles, the guard, Provisioner
-and Collector from one approved Nahwa checkout for **0.1.0-alpha.2**.
+and Collector from one approved Nahwa checkout for **0.1.0-alpha.34**.
 The Collector has its own workspace and uses the pinned dstack sources.
 The OCI Supervisor comes from the public SDK commit in
 [runtime.toml](runtime.toml). The embedded Hyper Runtime, Agent and

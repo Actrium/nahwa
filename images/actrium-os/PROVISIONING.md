@@ -49,7 +49,7 @@ first accepted CSR. A locally restored disk cannot grant workload access.
 
 1. Independently [verify the OS release](dev/PRERELEASE.md#reverify-a-download)
    and qualify its [measured boot chain](../../docs/measured-boot.md) on the canary. Use the complete
-   Actrium OS `0.1.0-rc.1` disk with its own embedded and separately
+   Actrium OS `0.1.0-alpha.34` disk with its own embedded and separately
    signed Runtime. It boots offline without provisioning media.
 2. Issue a **separate read-only configuration disk** as described below.
    The control plane must present both the entire device and its partition

@@ -1,6 +1,6 @@
 # Actrium OS 构建方案
 
-Actrium OS 0.1.0-rc.1 面向 Linux x86-64，使用 Ubuntu 24.04 LTS 和 mkosi 26 离线组装。预发布镜像文件名为 `actrium-os-0.1.0-rc.1-x86_64.qcow2`。镜像验证范围覆盖磁盘、启动链和隔离 QEMU，原生 CVM 及硬件支持需要单独验收。[英文构建规范](../images/actrium-os/BUILD.md)
+Actrium OS 0.1.0-alpha.34 面向 Linux x86-64，使用 Ubuntu 24.04 LTS 和 mkosi 26 离线组装。预发布镜像文件名为 `actrium-os-0.1.0-alpha.34-x86_64.qcow2`。镜像验证范围覆盖磁盘、启动链和隔离 QEMU，原生 CVM 及硬件支持需要单独验收。[英文构建规范](../images/actrium-os/BUILD.md)
 
 ## 构建输入和签名
 
@@ -12,7 +12,7 @@ GitHub Actions 的 `actrium-os-release` 环境只需配置一个 Secret，即 `O
 
 ## 内置 Runtime 与权限隔离
 
-Actrium OS RC.1 内置的 Runtime 为 `0.1.0-alpha.2`。Runtime 保留单独的签名清单、只读分区和 dm-verity 完整性树。升级受度量的系统组件时必须[重新构建并验收完整 OS 镜像](runtime-update.md)，不在运行中的主机上替换二进制。
+Actrium OS Alpha.34 内置的 Runtime 为 `0.1.0-alpha.34`。Runtime 保留单独的签名清单、只读分区和 dm-verity 完整性树。升级受度量的系统组件时必须[重新构建并验收完整 OS 镜像](runtime-update.md)，不在运行中的主机上替换二进制。
 
 `nahwa-runtime` 使用同一套公开 CLI 接口，按职责分别构建三个 `actr`。Agent 用 `actr asp-agent run` 处理注册和调度。Launcher 分别通过 `actr confidential broker` 和 `actr confidential workload` 启动两个独立的特权进程。内置 Runtime 只提供 `actr oci managed-relay` 中继。Collector 在隔离子进程中取证，Loran 在独立的验证服务中作出准入决定。
 

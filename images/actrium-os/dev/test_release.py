@@ -4,6 +4,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -346,8 +347,12 @@ class SignedFileSetTests(unittest.TestCase):
             self.verify()
 
     def test_release_pins_both_os_and_embedded_runtime(self):
-        self.assertEqual(preview.OS_VERSION, "0.1.0-rc.1")
-        self.assertEqual(preview.RUNTIME_VERSION, "0.1.0-alpha.2")
+        self.assertEqual(preview.OS_VERSION, "0.1.0-alpha.34")
+        self.assertEqual(preview.RUNTIME_VERSION, "0.1.0-alpha.34")
+        root = Path(__file__).resolve().parents[3]
+        for manifest in ("bins/actr/Cargo.toml", "crates/nahwa-provision/Cargo.toml"):
+            with self.subTest(manifest=manifest), (root / manifest).open("rb") as file:
+                self.assertEqual(tomllib.load(file)["package"]["version"], preview.RUNTIME_VERSION)
         for name in ("os_version", "runtime_version", *RUNTIME_ABI):
             original = self.release[name]
             self.release[name] = "9.9.9"

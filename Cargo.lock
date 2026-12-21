@@ -3814,7 +3814,7 @@ dependencies = [
 
 [[package]]
 name = "nahwa-provision"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.34"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3835,7 +3835,7 @@ dependencies = [
 
 [[package]]
 name = "nahwa-runtime"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.34"
 dependencies = [
  "actr-cli",
  "actr-config",

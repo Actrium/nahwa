@@ -203,7 +203,12 @@ fn install(spec: &Launch<'_>) -> Result<IpAddr> {
     Ok(address)
 }
 
-fn command(spec: &Launch<'_>, unit: &str, addr: IpAddr, parent: Option<&str>) -> Command {
+pub(super) fn command(
+    spec: &Launch<'_>,
+    unit: &str,
+    addr: IpAddr,
+    parent: Option<&str>,
+) -> Command {
     let root = spec.root.display();
     let run = spec.run.display();
     let state = format!("{run}/hyper/state");
@@ -227,7 +232,6 @@ fn command(spec: &Launch<'_>, unit: &str, addr: IpAddr, parent: Option<&str>) ->
         "KillMode=control-group",
         "TimeoutStartSec=15",
         "TimeoutStopSec=12",
-        "RuntimeMaxSec=3600",
         "UMask=0027",
         "NoNewPrivileges=yes",
         "CapabilityBoundingSet=",

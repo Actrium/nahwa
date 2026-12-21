@@ -70,6 +70,96 @@ fn signed(mut p: Value) -> Vec<u8> {
     serde_json::to_vec(&p).unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn relay_has_no_fixed_lifetime_and_retains_workload_fencing() {
+    let spec = policy();
+    let (deployment, _) = fixture();
+    let key = SigningKey::from_bytes(&[3; 32]).verifying_key();
+    let launch = Launch {
+        spec: &spec,
+        root: Path::new("/data/nahwa-test"),
+        run: Path::new("/data/nahwa-test/run"),
+        credential: Path::new("/data/nahwa-test/control/realm-client.json"),
+        unit: "nahwa-test",
+        uid: 1001,
+        gid: 1001,
+        guest_uid: 1002,
+        guest_gid: 1002,
+        guest_log: false,
+        relay_sha256: [0; 32],
+        deployment: &deployment,
+        target_package: "solver",
+        profile: b"",
+        profile_sha256: [0; 32],
+        hardware_profile: [0; 32],
+        instance: uuid::Uuid::nil(),
+        deployment_digest: [0; 32],
+        publisher: &key,
+        verifier: &key,
+        manifest: b"",
+        signature: b"",
+        proto: b"",
+    };
+    let parent = "nahwa-test-parent.service";
+    for owner in [Some(parent), None] {
+        let command = linux::command(
+            &launch,
+            "nahwa-test-relay.service",
+            "192.0.2.1".parse().unwrap(),
+            owner,
+        );
+        let args: Vec<_> = command.as_std().get_args().collect();
+        for required in [
+            "--collect",
+            "--service-type=exec",
+            "--unit=nahwa-test-relay.service",
+            "--uid=1001",
+            "--gid=1001",
+        ] {
+            assert!(
+                args.iter().any(|arg| *arg == required),
+                "missing {required}"
+            );
+        }
+        let properties: Vec<_> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-p")
+            .map(|pair| pair[1].to_str().unwrap())
+            .collect();
+        assert!(!properties.iter().any(|p| p.starts_with("RuntimeMax")));
+        assert_eq!(
+            properties.iter().find(|p| p.starts_with("BindsTo=")),
+            owner.map(|_| &"BindsTo=nahwa-test-parent.service")
+        );
+        for required in [
+            "KillMode=control-group",
+            "TimeoutStartSec=15",
+            "TimeoutStopSec=12",
+            "UMask=0027",
+            "NoNewPrivileges=yes",
+            "CapabilityBoundingSet=",
+            "PrivateDevices=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "PrivateTmp=yes",
+            "ProtectProc=invisible",
+            "LimitCORE=0",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+            "IPAddressDeny=any",
+            "IPAddressAllow=localhost",
+            "IPAddressAllow=192.0.2.1",
+            "TemporaryFileSystem=/data:ro,nosuid,nodev,mode=0755",
+            "BindReadOnlyPaths=/data/nahwa-test/tools/actr /data/nahwa-test/run/managed /data/nahwa-test/control/test.hosts:/etc/hosts",
+            "BindPaths=/data/nahwa-test/run/hyper/state /data/nahwa-test/run/hyper/ipc /data/nahwa-test/actor-state",
+            "ReadWritePaths=/data/nahwa-test/run/hyper/state /data/nahwa-test/run/hyper/ipc /data/nahwa-test/actor-state",
+            "LoadCredential=realm-client.json:/data/nahwa-test/control/realm-client.json",
+        ] {
+            assert!(properties.contains(&required), "missing {required}");
+        }
+    }
+}
+
 #[test]
 fn deployment_is_bound_to_current_profile_and_service() {
     let (mut d, p) = fixture();
