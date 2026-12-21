@@ -226,6 +226,14 @@ pub(crate) fn environment(prefix: &str) -> Result<Vec<String>> {
         "ACTR_OCI_SOCKET=/run/actr/guest.sock",
         "HOME=/tmp",
         "TMPDIR=/tmp",
+        // JIT output can contain executable code or inference data. These
+        // defaults use fresh, bounded tmpfs; mount and Syd rules enforce the
+        // boundary even if a Guest process changes its own environment.
+        "XDG_CACHE_HOME=/tmp/.cache",
+        "CUDA_CACHE_PATH=/tmp/.nv/ComputeCache",
+        "TRITON_CACHE_DIR=/tmp/.triton/cache",
+        "TORCHINDUCTOR_CACHE_DIR=/tmp/torchinductor_guest",
+        "VLLM_CACHE_ROOT=/tmp/.cache/vllm",
         "VLLM_NO_USAGE_STATS=1",
         "DO_NOT_TRACK=1",
         "HF_HUB_OFFLINE=1",
@@ -658,6 +666,60 @@ mod tests {
         ] {
             assert!(engine_library(Path::new("/image"), bad).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn compilation_cache_defaults_use_private_volatile_scratch() -> Result<()> {
+        let env = environment(layout().runtime_dir)?;
+        let policy = policy(layout().entry, layout().runtime_dir)?;
+        for (name, value) in [
+            ("XDG_CACHE_HOME", "/tmp/.cache"),
+            ("CUDA_CACHE_PATH", "/tmp/.nv/ComputeCache"),
+            ("TRITON_CACHE_DIR", "/tmp/.triton/cache"),
+            ("TORCHINDUCTOR_CACHE_DIR", "/tmp/torchinductor_guest"),
+            ("VLLM_CACHE_ROOT", "/tmp/.cache/vllm"),
+        ] {
+            assert_eq!(
+                env.iter()
+                    .filter_map(|entry| entry.split_once('='))
+                    .filter_map(|(key, value)| (key == name).then_some(value))
+                    .collect::<Vec<_>>(),
+                [value]
+            );
+            assert!(policy.lines().any(|line| line == format!("passenv+{name}")));
+        }
+        let scratch = Layout::private_filesystems();
+        let tmp = scratch.iter().find(|m| m.destination == "/tmp").unwrap();
+        assert_eq!(tmp.kind, "tmpfs");
+        assert_eq!(tmp.source, Path::new("tmpfs"));
+        assert!(tmp.options.contains(&"nodev"));
+        assert!(tmp.options.contains(&"nosuid"));
+        assert_eq!(
+            scratch.iter().filter(|m| m.destination == "/tmp").count(),
+            1
+        );
+        assert!(
+            scratch
+                .iter()
+                .chain(layout().application_mounts().iter())
+                .all(|m| !m.destination.starts_with("/tmp/"))
+        );
+        assert!(
+            layout()
+                .application_mounts()
+                .iter()
+                .all(|m| m.options.contains(&"ro") && m.options.contains(&"nodev"))
+        );
+        assert!(
+            policy
+                .lines()
+                .any(|line| line == "default/read,write,exec,net:deny")
+        );
+        assert!(!policy.lines().any(|line| {
+            (line.starts_with("allow/write+") || line.starts_with("allow/read,write+"))
+                && (line.contains("+/data") || line.contains("+/run"))
+        }));
         Ok(())
     }
 

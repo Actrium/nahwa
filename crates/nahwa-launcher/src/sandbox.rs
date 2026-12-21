@@ -1512,6 +1512,34 @@ mod tests {
                 .push(json!(injected));
             assert!(expected(&extra, &cg, &policy, entry, runtime).is_err());
         }
+        for name in [
+            "XDG_CACHE_HOME",
+            "CUDA_CACHE_PATH",
+            "TRITON_CACHE_DIR",
+            "TORCHINDUCTOR_CACHE_DIR",
+            "VLLM_CACHE_ROOT",
+        ] {
+            for destination in ["/data/cache", "/run/cache", "/tmp/../data/cache"] {
+                let mut changed = config.clone();
+                let env = changed["process"]["env"].as_array_mut().unwrap();
+                let assignment = env
+                    .iter_mut()
+                    .find(|item| {
+                        item.as_str()
+                            .is_some_and(|item| item.starts_with(&format!("{name}=")))
+                    })
+                    .unwrap();
+                *assignment = json!(format!("{name}={destination}"));
+                assert!(expected(&changed, &cg, &policy, entry, runtime).is_err());
+
+                let mut duplicate = config.clone();
+                duplicate["process"]["env"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!(format!("{name}={destination}")));
+                assert!(expected(&duplicate, &cg, &policy, entry, runtime).is_err());
+            }
+        }
         let mut changed = allowed.clone();
         changed["annotations"]["org.exherbo.syd.config"] = json!("lock:on");
         assert!(applied(&serde_json::to_vec(&changed).unwrap(), &allowed).is_err());

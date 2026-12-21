@@ -71,6 +71,19 @@ before reporting a cache hit, and the launcher still checks the complete
 archive, signature, runtime and model resources. A browser retrieves the
 approved Front separately; do not upload a model archive to serve a Front.
 
+CUDA, Triton, TorchInductor and vLLM compilation caches are volatile in both
+Debug and production. The Launcher directs their cache locations to the
+Guest's fresh `/tmp` tmpfs. The read-only root and bind mounts, Syd policy and
+runtime mount checks enforce the boundary; environment settings alone do not
+authenticate cached contents. These caches do not survive a restart. The
+signed `.actr` spool is a separate cache and is reauthenticated at every
+launch. Do not promote Guest-written compilation artifacts to persistent
+storage: some formats contain executable code or inference data. Cross-restart
+reuse requires independently verified trusted provenance and authenticated
+artifacts, compatibility checks for the Service, runtime, GPU architecture,
+driver and compilation settings, and exclusion of inputs, outputs and KV cache.
+Ownership or a hash of a Guest-produced file does not establish provenance.
+
 Rebuild and re-sign an older Guest package against the matching standard Guest
 protocol. Rebuild older clients against the matching standard FFI and RPC
 path, re-sign any signed client packages, then reissue the affected signed
