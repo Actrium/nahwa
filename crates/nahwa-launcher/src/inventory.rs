@@ -200,15 +200,16 @@ fn measure_policy(control: &Path) -> Result<(String, String)> {
         Ok((bytes, digest))
     };
     let (raw, workload) = file("workload.json", 65536)?;
+    let config = policy_workload(&raw)?;
+    let policy = bundle::policy(&config.entry, &config.runtime_dir)?;
+    Ok((workload, hex::encode(hash_bytes(policy.as_bytes()))))
+}
+
+fn policy_workload(raw: &[u8]) -> Result<crate::spec::Workload> {
     let config: crate::spec::Workload =
-        serde_json::from_value(actr_protocol::signed_json::parse(&raw)?)?;
+        serde_json::from_value(actr_protocol::signed_json::parse(raw)?)?;
     config.validate()?;
-    let (actual, policy) = file("guest.syd-3", 128 * 1024)?;
-    ensure!(
-        actual == bundle::policy(&config.entry, &config.runtime_dir)?.as_bytes(),
-        "unapproved sandbox policy"
-    );
-    Ok((workload, policy))
+    Ok(config)
 }
 
 /// Snapshot only host-owned dependencies. The signed package independently
@@ -328,6 +329,88 @@ impl Inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn workload_fixture() -> Value {
+        json!({
+            "service": "example.org/caption-worker@3.2.1",
+            "entry": "/app/caption",
+            "runtime_dir": "/opt/engine",
+            "oci": "bin/caption.oci.tar",
+            "contract": "proto/caption.proto",
+            "index": "assets/index.sha256",
+            "model_prefix": "assets/model/",
+            "runtime": "assets/engine.squashfs",
+            "routes": ["demo.Caption.Generate"],
+        })
+    }
+
+    #[test]
+    fn inventory_requires_the_complete_canonical_policy_for_approved_inputs() -> Result<()> {
+        let check = |raw: &[u8], actual: &[u8]| {
+            let config = policy_workload(raw)?;
+            crate::sandbox::approved_policy(&config.entry, &config.runtime_dir, hash_bytes(actual))
+                .map(drop)
+        };
+        let workload = workload_fixture();
+        let raw = serde_json::to_vec(&workload)?;
+        let policy = bundle::policy("/app/caption", "/opt/engine")?;
+        check(&raw, policy.as_bytes())?;
+        assert_eq!(policy, bundle::policy("/app/caption", "/opt/engine")?);
+
+        for addition in [
+            "allow/net/connect+203.0.113.2/32!443\n",
+            "allow/read,write+/data/**\n",
+            "allow/lock/readdir,read,exec+/host\n",
+            "passenv+SYD_LOG\n",
+            "allow/write+/var/log/**\n",
+            "lock:off\n",
+        ] {
+            let altered = format!("{policy}{addition}");
+            assert!(check(&raw, altered.as_bytes()).is_err(), "{addition}");
+        }
+        assert!(check(&raw, policy.trim_end().as_bytes()).is_err());
+        assert!(
+            check(
+                &raw,
+                bundle::policy("/app/other", "/opt/engine")?.as_bytes()
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &raw,
+                bundle::policy("/app/caption", "/opt/other")?.as_bytes()
+            )
+            .is_err()
+        );
+
+        for (field, path) in [
+            (
+                "entry",
+                "/app/caption\nallow/net/connect+203.0.113.2/32!443",
+            ),
+            ("entry", "/app/../other"),
+            ("entry", "/app/*"),
+            ("runtime_dir", "/opt/engine\nlock:off"),
+            ("runtime_dir", "/opt/../host"),
+            ("runtime_dir", "/opt/engine/**"),
+        ] {
+            let mut changed = workload.clone();
+            changed[field] = json!(path);
+            assert!(check(&serde_json::to_vec(&changed)?, policy.as_bytes()).is_err());
+        }
+        let mut changed = workload;
+        changed["entry"] = json!("/app/other");
+        assert!(check(&serde_json::to_vec(&changed)?, policy.as_bytes()).is_err());
+        // A matching policy for another syntactically valid workload is not
+        // proof of approval: its inventory must still match the Deployment.
+        check(
+            &serde_json::to_vec(&changed)?,
+            bundle::policy("/app/other", "/opt/engine")?.as_bytes(),
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn snapshot_keeps_only_the_digest_of_one_device() -> Result<()> {

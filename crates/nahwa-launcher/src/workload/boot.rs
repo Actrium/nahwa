@@ -583,7 +583,6 @@ impl Boot {
         guest_log: bool,
     ) -> Result<(sandbox::Launch, [u8; 32])> {
         let a = &self.accounts;
-        let policy = self.root.join("control/guest.syd-3");
         let layout = bundle::Layout {
             entry: &self.spec.entry,
             runtime_dir: &self.spec.runtime_dir,
@@ -614,7 +613,6 @@ impl Boot {
                 runtime_dir: self.spec.runtime_dir.clone(),
                 run: self.run.clone(),
                 tools: self.root.join("tools"),
-                policy,
                 unit: self.unit.clone(),
                 uid: a.guest_uid,
                 gid: a.guest_gid,

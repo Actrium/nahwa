@@ -19,13 +19,26 @@ pub struct Launch {
     pub runtime_dir: String,
     pub run: PathBuf,
     pub tools: PathBuf,
-    pub policy: PathBuf,
     pub unit: String,
     pub uid: u32,
     pub gid: u32,
     pub approved: Value,
     pub guest_log: bool,
     pub pins: Pins,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn approved_policy(
+    entry: &str,
+    runtime_dir: &str,
+    digest: [u8; 32],
+) -> anyhow::Result<String> {
+    let policy = crate::bundle::policy(entry, runtime_dir)?;
+    anyhow::ensure!(
+        actr_protocol::verifier::hash_bytes(policy.as_bytes()) == digest,
+        "unapproved sandbox policy"
+    );
+    Ok(policy)
 }
 
 #[cfg(target_os = "linux")]
@@ -599,18 +612,13 @@ mod linux {
             );
             trusted_path(&self.run)?;
             trusted_path(&self.tools)?;
-            trusted_path(&self.policy)?;
             self.validate_directories()?;
             self.check_tools()?;
-            let policy = read(&self.policy, POLICY_LIMIT)?;
-            ensure!(
-                hash_bytes(&policy) == self.pins.policy,
-                "changed Syd policy"
-            );
+            let policy = super::approved_policy(&self.entry, &self.runtime_dir, self.pins.policy)?;
             let expected = checks::expected(
                 &self.approved,
                 group,
-                std::str::from_utf8(&policy)?,
+                &policy,
                 &self.entry,
                 &self.runtime_dir,
             )?;
@@ -633,7 +641,7 @@ mod linux {
             checks::applied(&bounded(&initial, CONFIG_LIMIT)?, &self.approved)?;
             let policy_dir = self.run.join("policy/syd/oci");
             trusted_path(&policy_dir)?;
-            new_file(&policy_dir.join("default.syd-3"), &policy, 0o644)?;
+            new_file(&policy_dir.join("default.syd-3"), policy.as_bytes(), 0o644)?;
             // Prepare the supervisor's private inputs before making the bundle
             // sticky and group writable. Do not reuse state from a prior run.
             for child in ["state", "run"] {
@@ -648,7 +656,11 @@ mod linux {
                 fs::create_dir(&target)?;
                 fs::set_permissions(&target, Permissions::from_mode(0o755))?;
             }
-            new_file(&bundle.join("config/syd/oci/default.syd-3"), &policy, 0o644)?;
+            new_file(
+                &bundle.join("config/syd/oci/default.syd-3"),
+                policy.as_bytes(),
+                0o644,
+            )?;
             new_file(
                 &bundle.join("launch.json"),
                 &serde_json::to_vec(&self.supervisor_record(group))?,
@@ -1547,6 +1559,62 @@ mod tests {
         changed["linux"]["devices"] = json!([]);
         assert!(applied(&serde_json::to_vec(&changed).unwrap(), &allowed).is_err());
         assert!(applied(br#"{"x":0,"x":1}"#, &json!({"x":1})).is_err());
+    }
+
+    #[test]
+    fn applied_config_cannot_widen_network_mounts_or_logging_environment() {
+        let group = cgroup("nahwa-test").unwrap();
+        let entry = "/app/service";
+        let runtime = "/opt/engine";
+        let policy = crate::bundle::policy(entry, runtime).unwrap();
+        let config = json!({
+            "root": {"readonly": true},
+            "process": {
+                "args": [entry],
+                "env": crate::bundle::environment(runtime).unwrap(),
+                "terminal": false,
+            },
+            "linux": {
+                "cgroupsPath": group,
+                "namespaces": [{"type":"network"}, {"type":"mount"}],
+            },
+            "mounts": [{
+                "type":"bind", "source":"/data/authorized/model", "destination":"/data",
+                "options":["rbind", "ro", "nosuid", "nodev"],
+            }],
+        });
+        let authorized = expected(&config, &group, &policy, entry, runtime).unwrap();
+        applied(&serde_json::to_vec(&authorized).unwrap(), &authorized).unwrap();
+
+        let mut changes = Vec::new();
+        let mut changed = authorized.clone();
+        changed["linux"]["namespaces"] = json!([{"type":"mount"}]);
+        changes.push(changed);
+        let mut changed = authorized.clone();
+        changed["mounts"][0]["options"] = json!(["rbind", "rw"]);
+        changes.push(changed);
+        let mut changed = authorized.clone();
+        changed["mounts"].as_array_mut().unwrap().push(json!({
+            "type":"bind", "source":"/", "destination":"/host", "options":["rbind", "ro"]
+        }));
+        changes.push(changed);
+        let mut changed = authorized.clone();
+        changed["process"]["env"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("SYD_LOG=trace"));
+        changes.push(changed);
+        let mut changed = authorized.clone();
+        changed["process"]["terminal"] = json!(true);
+        changes.push(changed);
+        let mut changed = authorized.clone();
+        changed["annotations"]["org.exherbo.syd.config"] =
+            json!(format!("{policy}allow/net/connect+203.0.113.2/32!443\n"));
+        changes.push(changed);
+
+        for changed in changes {
+            assert!(applied(&serde_json::to_vec(&changed).unwrap(), &authorized).is_err());
+        }
     }
 
     #[test]
