@@ -119,6 +119,29 @@ impl Lookup<'_> {
             "stale lookup or changed accelerator deployment"
         );
         o.verify(&a.authority, signature, &a.owner, self.challenge, now)?;
+        self.finish(o)
+    }
+
+    /// Accept an observation authenticated by the pinned ASP mTLS channel.
+    pub fn verify_authenticated(self, o: &Observation) -> Result<VerifiedSlot> {
+        let now = now_ms();
+        let a = self.approved;
+        ensure!(
+            self.started.elapsed().as_millis() < u128::from(MAX_OBSERVATION_MS),
+            "stale lookup or changed accelerator deployment"
+        );
+        o.verify_authenticated(
+            &a.owner,
+            a.device_digest,
+            a.deployment_digest,
+            self.challenge,
+            now,
+        )?;
+        self.finish(o)
+    }
+
+    fn finish(self, o: &Observation) -> Result<VerifiedSlot> {
+        let a = self.approved;
         let owner = &o.lease.owner;
         let assignment = a.fingerprint()?;
         let observed = Freshness {

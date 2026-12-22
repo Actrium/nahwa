@@ -281,8 +281,14 @@ def authenticate(work, tag, hashes):
             "runtime_verity_sha256": runtime["verity"]["hash"],
             "boot_reference": boot,
         }
+        fresh_profile_path = "etc/actrium/fresh-asp-profile.json"
+        has_fresh_profile = fresh_profile_path in inputs["os"]
+        if has_fresh_profile:
+            require(release_has_trust and valid_hash(inputs["os"][fresh_profile_path], 256),
+                    "invalid fresh ASP profile commitment")
         if "debug_enabled" in release:
-            require(release["debug_enabled"] is False, "unexpected signed release mode")
+            require(release["debug_enabled"] is has_fresh_profile,
+                    "unexpected signed release mode")
             data["debug_enabled"] = release["debug_enabled"]
         if release_has_trust:
             data[trust_field] = trust

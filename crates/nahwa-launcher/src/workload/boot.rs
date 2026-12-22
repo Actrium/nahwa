@@ -536,7 +536,7 @@ impl Boot {
     }
     pub(super) async fn package(&self, cancelled: &AtomicBool) -> Result<Package> {
         let d = &self.deployment;
-        let r = &self.approval.release;
+        let r = self.approval.release();
         let current = || {
             ensure!(!cancelled.load(Ordering::Acquire), "verification cancelled");
             self.check()
@@ -562,19 +562,42 @@ impl Boot {
             },
             current,
         )?;
-        let operator = VerifyingKey::from_bytes(&hex_bytes(&self.accounts.operator)?)?;
-        let release = self
-            .approval
-            .verify(&operator, d.pool, &r.audience, now_ms())?;
-        release.verify_metadata(package.manifest(), package.signature())?;
-        let committed = release.verify_committed_profile(
-            &self.profile,
-            d,
-            &self.deployment_signature,
-            now_ms(),
-        )?;
-        committed.verify_deployment(&self.asp, d.service, d.pool)?;
-        package.verify_dependencies(&release, committed.selection())?;
+        match &self.approval {
+            Approval::Operator {
+                release: signed,
+                deployment_signature,
+                ..
+            } => {
+                let operator = VerifyingKey::from_bytes(&hex_bytes(&self.accounts.operator)?)?;
+                let release = signed.verify(&operator, d.pool, &r.audience, now_ms())?;
+                release.verify_metadata(package.manifest(), package.signature())?;
+                let committed = release.verify_committed_profile(
+                    &self.profile,
+                    d,
+                    deployment_signature,
+                    now_ms(),
+                )?;
+                committed.verify_deployment(&self.asp, d.service, d.pool)?;
+                package.verify_dependencies(&release, committed.selection())?;
+            }
+            Approval::Direct { approval, .. } => {
+                let manifest = r.verify_metadata(package.manifest(), package.signature())?;
+                ensure!(
+                    manifest.dependencies.is_empty(),
+                    "direct deployment does not allow dependencies"
+                );
+                let document = parse_profile(&self.profile, &self.asp)?;
+                let selection = document
+                    .selection
+                    .as_ref()
+                    .context("missing package selection")?;
+                r.verify_manifest_selection(selection, package.manifest(), package.signature())?;
+                ensure!(
+                    approval.matches_assignment(&self.asp) && approval.deployment == *d,
+                    "direct deployment changed"
+                );
+            }
+        }
         ensure!(
             package.model_digest() == d.model
                 && package.model_bytes() > 0
@@ -604,7 +627,7 @@ impl Boot {
         Ok(package)
     }
     pub(super) fn guest_log(&self, package: &Package) -> Result<bool> {
-        package.guest_log(self.approval.release.guest_log)
+        package.guest_log(self.approval.release().guest_log)
     }
 
     pub(super) async fn start_relay(&self, pkg: &Package, guest_log: bool) -> Result<Arc<Relay>> {

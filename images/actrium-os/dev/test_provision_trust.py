@@ -236,9 +236,13 @@ class ProvisionTrustTests(unittest.TestCase):
         self.assertEqual(profile_path.read_bytes(), raw_profile)
         self.assertEqual(stat.S_IMODE(profile_path.stat().st_mode), 0o644)
         self.assertEqual(check_provision_trust(self.root, self.runtime), digest)
-        release = {"provision_trust_sha256": digest}
+        release = {"provision_trust_sha256": digest, "debug_enabled": True}
         inputs = {"os": {PROVISION_TRUST: digest, FRESH_ASP_PROFILE: profile_digest}}
         verify_provision_trust(self.root, self.runtime, release, inputs)
+        with self.assertRaisesRegex(ValueError, "signed release"):
+            verify_provision_trust(
+                self.root, self.runtime, {"provision_trust_sha256": digest, "debug_enabled": False}, inputs
+            )
         with self.assertRaisesRegex(ValueError, "signed release"):
             verify_provision_trust(self.root, self.runtime, release, {"os": {PROVISION_TRUST: digest}})
         with self.assertRaisesRegex(ValueError, "signed release"):

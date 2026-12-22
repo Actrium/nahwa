@@ -14,7 +14,7 @@ use actr_protocol::{
         hash_bytes, now_ms,
     },
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use asp_protocol::accelerator::{Lease, Observation};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use nahwa_gpu::{Assignment, VerifiedSlot};
@@ -313,20 +313,67 @@ impl Client {
         if let Some(witness) = cleanup {
             payload["cleanup"] = json!(witness);
         }
-        let value = self.exchange(op, payload, NORMAL).await?;
-        // Serde also accepts positional arrays for structs. Require named
-        // objects throughout, as in the authority's signed schema.
-        ensure!(
-            value["observation"]["lease"]["owner"].is_object(),
-            "invalid accelerator observation"
-        );
-        let reply: SlotReply =
-            serde_json::from_value(value).map_err(|_| anyhow!("invalid accelerator reply"))?;
-        let mut signature = [0; 64];
-        hex::decode_to_slice(&reply.signature, &mut signature)
-            .map_err(|_| anyhow!("invalid observation signature"))?;
-        let observation = reply.observation;
-        let slot = lookup.verify(&observation, &signature)?;
+        let fresh = match std::path::Path::new("/etc/actrium/fresh-asp-profile.json")
+            .symlink_metadata()
+        {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
+        let (slot, observation) = if fresh {
+            let encoded = serde_json::to_vec(&payload)?;
+            let mut child = tokio::process::Command::new("/usr/local/libexec/nahwa-provision")
+                .args(["accelerator-slot", op, &a.owner.service_id.to_string()])
+                .env_clear()
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .context("ASP accelerator authority unavailable")?;
+            {
+                use tokio::io::AsyncWriteExt;
+                let mut stdin = child.stdin.take().context("missing request pipe")?;
+                stdin.write_all(&encoded).await?;
+                stdin.shutdown().await?;
+            }
+            let output = tokio::time::timeout(NORMAL, child.wait_with_output())
+                .await
+                .map_err(|_| anyhow!("ASP accelerator request timed out"))??;
+            ensure!(
+                output.status.success() && (1..=16 * 1024).contains(&output.stdout.len()),
+                "ASP refused accelerator transition"
+            );
+            let value: Value = serde_json::from_value(
+                actr_protocol::signed_json::parse(&output.stdout)
+                    .map_err(|_| anyhow!("invalid ASP accelerator reply"))?,
+            )?;
+            ensure!(
+                value["observation"]["lease"]["owner"].is_object(),
+                "invalid accelerator observation"
+            );
+            let observation: asp_protocol::accelerator::Observation =
+                serde_json::from_value(value["observation"].clone())
+                    .map_err(|_| anyhow!("invalid ASP accelerator observation"))?;
+            let slot = lookup.verify_authenticated(&observation)?;
+            (slot, observation)
+        } else {
+            let value = self.exchange(op, payload, NORMAL).await?;
+            // Serde also accepts positional arrays for structs. Require named
+            // objects throughout, as in the authority's signed schema.
+            ensure!(
+                value["observation"]["lease"]["owner"].is_object(),
+                "invalid accelerator observation"
+            );
+            let reply: SlotReply =
+                serde_json::from_value(value).map_err(|_| anyhow!("invalid accelerator reply"))?;
+            let mut signature = [0; 64];
+            hex::decode_to_slice(&reply.signature, &mut signature)
+                .map_err(|_| anyhow!("invalid observation signature"))?;
+            let observation = reply.observation;
+            let slot = lookup.verify(&observation, &signature)?;
+            (slot, observation)
+        };
         let lease = observation.lease;
         ensure!(
             observation.revoked == !matches!(action, Reserve | Observe(_)),

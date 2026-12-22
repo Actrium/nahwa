@@ -30,6 +30,26 @@ fn main() -> std::process::ExitCode {
     let Some(cmd) = args.next() else {
         return std::process::ExitCode::FAILURE;
     };
+    if cmd == "accelerator-slot" && rustix::process::geteuid().is_root() {
+        use std::io::Read;
+        let op = args.next().and_then(|value| value.into_string().ok());
+        let service = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .and_then(|value| uuid::Uuid::parse_str(&value).ok());
+        if let (Some(op), Some(service), None) = (op, service, args.next()) {
+            let mut input = Vec::new();
+            if std::io::stdin().take(4097).read_to_end(&mut input).is_ok()
+                && input.len() <= 4096
+                && let Ok(reply) = fresh::accelerator_slot(&op, service, &input)
+            {
+                println!("{reply}");
+                return std::process::ExitCode::SUCCESS;
+            }
+        }
+        eprintln!("ACTRIUM_ACCELERATOR_SLOT_REJECTED");
+        return std::process::ExitCode::FAILURE;
+    }
     if cmd == "verify-direct-deployment" && rustix::process::geteuid().is_root() {
         let uuid = |arg: Option<std::ffi::OsString>| {
             arg.and_then(|value| value.into_string().ok()).and_then(|value| uuid::Uuid::parse_str(&value).ok())

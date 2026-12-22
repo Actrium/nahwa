@@ -9,7 +9,9 @@ use uuid::Uuid;
 #[cfg(target_os = "linux")]
 mod control;
 #[cfg(target_os = "linux")]
-pub(super) use control::{activate_volume, deployment_approval, public_boot_identity};
+pub(super) use control::{
+    accelerator_slot, activate_volume, deployment_approval, public_boot_identity,
+};
 
 pub(super) const INPUT_FORMAT: &str = "actrium.fresh-asp-bootstrap/1";
 const PROFILE_FORMAT: &str = "actrium.fresh-asp-profile/1";

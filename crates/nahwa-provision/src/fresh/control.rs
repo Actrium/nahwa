@@ -58,7 +58,13 @@ fn nonce() -> Result<[u8; 32]> {
     Ok(value)
 }
 
-fn request(profile: &Profile, identity: &BootIdentity, path: &str, query: &Value) -> Result<Value> {
+fn request_with_options(
+    profile: &Profile,
+    identity: &BootIdentity,
+    path: &str,
+    query: &Value,
+    check_query: bool,
+) -> Result<Value> {
     let certificates = reqwest::Certificate::from_pem_bundle(profile.ca_pem.as_bytes())?;
     ensure!(certificates.len()==1, "invalid measured ASP trust anchor");
     let url = format!("https://{}:{}/v1/agent/{}/{path}",profile.provider,profile.port,identity.pool);
@@ -76,9 +82,15 @@ fn request(profile: &Profile, identity: &BootIdentity, path: &str, query: &Value
             body.extend_from_slice(&chunk);
         }
         let value: Value = serde_json::from_slice(&body)?;
-        ensure!(&value["query"] == query, "ASP approval nonce or scope changed");
+        if check_query {
+            ensure!(&value["query"] == query, "ASP approval nonce or scope changed");
+        }
         Ok(value)
     })
+}
+
+fn request(profile: &Profile, identity: &BootIdentity, path: &str, query: &Value) -> Result<Value> {
+    request_with_options(profile, identity, path, query, true)
 }
 
 pub(crate) fn activate_volume() -> Result<()> {
@@ -123,4 +135,43 @@ pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64)
     let binding: Binding = serde_json::from_value(approval["volume"].clone())?;
     ensure!(binding == local, "deployment approval selected a different volume");
     Ok(approval.clone())
+}
+
+pub(crate) fn accelerator_slot(op: &str, service: Uuid, request_raw: &[u8]) -> Result<Value> {
+    ensure!(
+        matches!(
+            op,
+            "acquire" | "status" | "revoke" | "fence-generation" | "quarantine" | "release"
+        ) && (1..=4096).contains(&request_raw.len()),
+        "invalid accelerator transition"
+    );
+    let profile = load()?.context("missing measured fresh ASP profile")?;
+    let root = PathBuf::from(format!("/data/nahwa-{}", service.simple()));
+    let identity = local_identity(&root)?;
+    let raw = enrollment::read_fresh_volume_binding(&root)?;
+    let local: Binding = serde_json::from_slice(&raw)?;
+    ensure!(
+        local.service_id == service
+            && local.pool_id == identity.pool
+            && local.agent_spki_sha256 == identity.agent
+            && local.host_identity_sha256 == identity.host
+            && local.rootfs_sha256 == identity.rootfs,
+        "workload volume belongs to another boot"
+    );
+    let payload: Value = serde_json::from_slice(request_raw)?;
+    ensure!(
+        payload["owner"]["pool_id"] == json!(identity.pool)
+            && payload["owner"]["service_id"] == json!(service),
+        "unrelated accelerator owner"
+    );
+    let path = format!("accelerator/{op}");
+    let reply = request_with_options(&profile, &identity, &path, &payload, false)?;
+    ensure!(
+        reply["observation"]["lease"]["owner"] == payload["owner"]
+            && reply["observation"]["challenge"] == payload["challenge"]
+            && reply["observation"]["device_digest"] == payload["device_digest"]
+            && reply["observation"]["deployment_digest"] == payload["deployment_digest"],
+        "ASP accelerator observation changed scope"
+    );
+    Ok(reply)
 }

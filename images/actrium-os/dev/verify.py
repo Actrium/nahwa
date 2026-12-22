@@ -134,9 +134,11 @@ def verify_provision_trust(rootfs, runtime, desc, inputs):
             and inputs["os"].get(PROVISION_TRUST) == trust_digest
             and (
                 (manifest["format"] == PROVISION_TRUST_FORMAT_V2
-                 and inputs["os"].get(FRESH_ASP_PROFILE) == manifest["asp_profile_sha256"])
+                 and inputs["os"].get(FRESH_ASP_PROFILE) == manifest["asp_profile_sha256"]
+                 and desc.get("debug_enabled") is True)
                 or (manifest["format"] != PROVISION_TRUST_FORMAT_V2
-                    and FRESH_ASP_PROFILE not in inputs["os"])
+                    and FRESH_ASP_PROFILE not in inputs["os"]
+                    and desc.get("debug_enabled") is not True)
             )),
         "provisioning trust differs from the signed release",
     )
@@ -207,7 +209,7 @@ def verify_files(
         "unexpected release class",
     )
     if "debug_enabled" in desc:
-        require(prerelease and desc["debug_enabled"] is False,
+        require(prerelease and type(desc["debug_enabled"]) is bool,
                 "unexpected signed release mode")
     capacity = signed_capacity(desc)
     require(
