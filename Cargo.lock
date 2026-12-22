@@ -3093,6 +3093,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "subtle",
  "tempfile",
  "time",
@@ -3814,7 +3815,7 @@ dependencies = [
 
 [[package]]
 name = "nahwa-provision"
-version = "0.1.0-alpha.35"
+version = "0.1.0-alpha.36"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3835,7 +3836,7 @@ dependencies = [
 
 [[package]]
 name = "nahwa-runtime"
-version = "0.1.0-alpha.35"
+version = "0.1.0-alpha.36"
 dependencies = [
  "actr-cli",
  "actr-config",

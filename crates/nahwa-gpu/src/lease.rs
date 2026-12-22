@@ -425,11 +425,9 @@ impl DeviceLease {
             "lease scope changed"
         );
         if renewal {
-            ensure!(
-                current.issued_ms > self.grant.issued_ms
-                    && current.expires_ms > self.grant.expires_ms,
-                "stale renewal"
-            );
+            // An authenticated admission may shorten a boot reservation.
+            // Only a strictly newer grant can change the active deadline.
+            ensure!(current.issued_ms > self.grant.issued_ms, "stale renewal");
             record.issued_ms = current.issued_ms;
             record.observed_ms = self.last_ms;
             self.slot.persist(record)?;
@@ -464,23 +462,37 @@ impl DeviceLease {
         cleanup_probe: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         self.fence()?;
-        Self::clear(&mut self.slot, revoked, cleanup_probe)
+        Self::clear(&mut self.slot, revoked, false, cleanup_probe)
     }
 
-    /// Reconcile a crashed launcher or interrupted cleanup under a fresh lock.
-    pub fn recover(revoked: &LeaseGrant, cleanup_probe: impl FnOnce() -> Result<()>) -> Result<()> {
-        let mut slot = Slot::lock(Directory::host(), &revoked.device, true)?;
-        Self::clear(&mut slot, revoked, cleanup_probe)
+    /// Reconfirm the exact device after interruption, retaining the lock
+    /// until the caller receives the remote cleanup result.
+    pub(crate) fn recover(
+        revoked: &LeaseGrant,
+        cleanup_probe: impl FnOnce() -> Result<()>,
+    ) -> Result<Maintenance> {
+        Self::recover_in(Directory::host(), revoked, cleanup_probe)
+    }
+
+    fn recover_in(
+        root: Directory,
+        revoked: &LeaseGrant,
+        cleanup_probe: impl FnOnce() -> Result<()>,
+    ) -> Result<Maintenance> {
+        let mut slot = Slot::lock(root, &revoked.device, true)?;
+        Self::clear(&mut slot, revoked, true, cleanup_probe)?;
+        Ok(Maintenance { _slot: slot })
     }
 
     fn clear(
         slot: &mut Slot,
         revoked: &LeaseGrant,
+        reconcile_clean: bool,
         cleanup_probe: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut record = slot.check()?;
         ensure!(
-            record.phase != Phase::Clean
+            (record.phase != Phase::Clean || reconcile_clean)
                 && record.scope == revoked.scope()
                 && record.generation == revoked.generation
                 && record.issued_ms <= revoked.issued_ms,
@@ -560,7 +572,7 @@ mod tests {
 
         fn recover(&self, revoked: &LeaseGrant) -> Result<()> {
             let mut slot = Slot::lock(self.root(), &revoked.device, true)?;
-            DeviceLease::clear(&mut slot, revoked, || Ok(()))
+            DeviceLease::clear(&mut slot, revoked, false, || Ok(()))
         }
     }
 
@@ -696,6 +708,23 @@ mod tests {
     }
 
     #[test]
+    fn appraised_admission_shortens_a_provisional_deadline() {
+        let f = Fixture::new();
+        let reserved = f.grant(5);
+        let mut lease = f.acquire(reserved).unwrap();
+        let admitted = LeaseGrant {
+            issued_ms: reserved.issued_ms + 1,
+            expires_ms: reserved.expires_ms - 5_000,
+            ..reserved
+        };
+        lease.renew(admitted).unwrap();
+        lease.check(&admitted).unwrap();
+        assert!(lease.renew(reserved).is_err());
+        assert!(lease.check(&admitted).is_err());
+        lease.release(&revoked(admitted), || Ok(())).unwrap();
+    }
+
+    #[test]
     fn clock_rollback_or_revocation_ends_current_use() {
         for rollback in [false, true] {
             let f = Fixture::new();
@@ -763,6 +792,27 @@ mod tests {
             assert!(f.recover(&revoked(g)).is_err());
             drop(f.acquire(f.grant(10)).unwrap());
         }
+    }
+
+    #[test]
+    fn interrupted_release_rechecks_a_clean_device_and_holds_its_lock() {
+        let f = Fixture::new();
+        let grant = f.grant(9);
+        f.acquire(grant)
+            .unwrap()
+            .release(&revoked(grant), || Ok(()))
+            .unwrap();
+        assert!(DeviceLease::recover_in(f.root(), &revoked(f.grant(10)), || Ok(())).is_err());
+        assert!(
+            DeviceLease::recover_in(f.root(), &revoked(grant), || {
+                anyhow::bail!("device became busy")
+            })
+            .is_err()
+        );
+        let recovered = DeviceLease::recover_in(f.root(), &revoked(grant), || Ok(())).unwrap();
+        assert!(f.acquire(f.grant(10)).is_err());
+        drop(recovered);
+        assert!(f.acquire(f.grant(10)).is_ok());
     }
 
     #[test]

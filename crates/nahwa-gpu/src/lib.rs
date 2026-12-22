@@ -184,8 +184,9 @@ impl VerifiedSlot {
     }
 
     /// Require a freshly signed fence, empty workload cgroup, no surviving
-    /// mounts or private nodes and an idle device before clearing quarantine.
-    pub fn recover(self, drain: impl FnOnce() -> Result<()>) -> Result<()> {
+    /// mounts or private nodes and an idle device. Retain the lock while
+    /// confirming the release with the remote authority.
+    pub fn recover(self, drain: impl FnOnce() -> Result<()>) -> Result<impl Send + 'static> {
         ensure!(self.1.current(), "expired recovery observation");
         DeviceLease::recover(&self.0, || {
             drain()?;

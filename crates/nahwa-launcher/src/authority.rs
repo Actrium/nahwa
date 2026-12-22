@@ -244,21 +244,21 @@ impl Client {
 
     async fn verify(&self, wire: &[u8], request: &Request) -> Result<Value> {
         let now = now_ms();
-        let reply = match Response::verify(wire, request, &self.verifier, now) {
-            Ok(reply) => reply,
-            Err(_) => {
-                // A slightly fast peer can issue a valid response in our near future.
-                // Wait for its actual validity window, never extend an expired one.
-                let candidate = Response::verify(wire, request, &self.verifier, now + SKEW_MS)
-                    .map_err(|_| anyhow!("invalid verifier response"))?;
-                let wait = candidate.issued_ms().saturating_sub(now_ms());
-                ensure!(wait <= SKEW_MS, "verifier clock drift");
-                tokio::time::sleep(Duration::from_millis(wait)).await;
-                Response::verify(wire, request, &self.verifier, now_ms())
-                    .map_err(|_| anyhow!("invalid verifier response"))?
-            }
-        };
-        ensure!(now_ms() < reply.expires_ms(), "expired verifier response");
+        let reply = Response::verify(wire, request, &self.verifier, now)
+            .or_else(|_| {
+                Response::verify(wire, request, &self.verifier, now.saturating_add(SKEW_MS))
+            })
+            .map_err(|_| anyhow!("invalid verifier response"))?;
+        let wait = reply.issued_ms().saturating_sub(now_ms());
+        ensure!(wait <= SKEW_MS, "verifier clock drift");
+        if wait != 0 {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+        let now = now_ms();
+        ensure!(
+            reply.issued_ms() <= now && now < reply.expires_ms(),
+            "verifier response outside its validity window"
+        );
         Ok(reply.payload().clone())
     }
 
@@ -344,8 +344,7 @@ impl Client {
             if matches!(op, "status" | "fence-generation") {
                 ensure!(
                     lease.generation == old.generation
-                        && lease.issued_at_ms >= old.issued_at_ms
-                        && lease.expires_at_ms >= old.expires_at_ms,
+                        && (lease == old || lease.issued_at_ms > old.issued_at_ms),
                     "changed accelerator generation"
                 );
             } else {
@@ -471,6 +470,8 @@ mod tests {
         assert!(c.verify(&expired, &original).await.is_err());
         let future = signed(&original, json!({}), now + 4000, now + 5000);
         assert!(c.verify(&future, &original).await.is_err());
+        let too_early = signed(&original, json!({}), now_ms() + 800, now + 5000);
+        assert!(c.verify(&too_early, &original).await.is_err());
         let ahead = now_ms() + 70;
         let near = signed(&original, json!({}), ahead, now + 5000);
         assert!(c.verify(&near, &original).await.is_ok());
@@ -576,13 +577,29 @@ mod tests {
             generation: 3,
             ..renewed
         };
+        let shortened = Lease {
+            expires_at_ms: lease.expires_at_ms - 1000,
+            ..renewed
+        };
+        let ambiguous = Lease {
+            issued_at_ms: lease.issued_at_ms,
+            ..renewed
+        };
+        assert!(
+            client("example@example.invalid")
+                .unwrap()
+                .observe(&assignment, Some(lease), "renew")
+                .await
+                .is_err()
+        );
         for (op, result, revoked, ok) in [
             ("acquire", lease, false, true),
             ("status", lease, false, true),
-            ("status", renewed, false, false),
-            ("renew", renewed, false, true),
-            ("renew", changed, false, false),
-            ("renew", lease, false, false),
+            ("status", renewed, false, true),
+            ("status", shortened, false, true),
+            ("status", changed, false, false),
+            ("status", ambiguous, false, false),
+            ("fence-generation", shortened, true, true),
             ("revoke", lease, true, true),
             ("revoke", renewed, true, false),
             ("quarantine", lease, true, true),

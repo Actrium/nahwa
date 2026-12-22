@@ -163,7 +163,9 @@ pub async fn reconcile(root: &Path, lease_file: &Path) -> Result<()> {
         .observe(&assignment, Some(lease), "fence-generation")
         .await?;
     let worker = root.to_owned();
-    tokio::task::spawn_blocking(move || revoked.recover(|| drained(&worker, &lease))).await??;
+    let _device =
+        tokio::task::spawn_blocking(move || revoked.recover(move || drained(&worker, &lease)))
+            .await??;
     ensure!(
         control::offline_service(root).await? == service,
         "changed recovery scope"

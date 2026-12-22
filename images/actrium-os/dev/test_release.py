@@ -347,8 +347,8 @@ class SignedFileSetTests(unittest.TestCase):
             self.verify()
 
     def test_release_pins_both_os_and_embedded_runtime(self):
-        self.assertEqual(preview.OS_VERSION, "0.1.0-alpha.35")
-        self.assertEqual(preview.RUNTIME_VERSION, "0.1.0-alpha.35")
+        self.assertEqual(preview.OS_VERSION, "0.1.0-alpha.36")
+        self.assertEqual(preview.RUNTIME_VERSION, "0.1.0-alpha.36")
         root = Path(__file__).resolve().parents[3]
         for manifest in ("bins/actr/Cargo.toml", "crates/nahwa-provision/Cargo.toml"):
             with self.subTest(manifest=manifest), (root / manifest).open("rb") as file:
