@@ -382,7 +382,8 @@ def read_fresh_asp_profile(path, *, allowed_uids=None, required_mode=None):
         allowed_uids=uids,
         required_mode=required_mode,
     )
-    require(value.get("format") == FRESH_ASP_PROFILE_FORMAT, "invalid fresh ASP profile")
+    require(value.get("format") == FRESH_ASP_PROFILE_FORMAT
+            and "provider" not in value, "invalid fresh ASP profile")
     _check_provision_tool_map(value.get("tools"), "fresh ASP profile")
     return raw, value
 

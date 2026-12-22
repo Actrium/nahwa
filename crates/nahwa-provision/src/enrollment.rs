@@ -493,6 +493,15 @@ pub(super) fn read_fresh_volume_binding(root: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn read_fresh_provider(root: &Path) -> Result<String> {
+    let agent = install::identity("asp-agent")?;
+    let raw = install::read(&root.join("agent/provider"), (0, agent.1), 0o640, 255)?;
+    let provider = String::from_utf8(raw)?.trim().to_owned();
+    ensure!(!provider.is_empty(), "missing enrolled ASP provider");
+    Ok(provider)
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn promote_fresh_storage(
     e: &Enrollment, volume: &crate::volume::Volume, pool: Uuid, spki: &[u8; 32], binding: &[u8],
 ) -> Result<()> {

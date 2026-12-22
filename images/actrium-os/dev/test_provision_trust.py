@@ -213,7 +213,6 @@ class ProvisionTrustTests(unittest.TestCase):
             "memory_bytes": 4 * 1024 * 1024 * 1024,
             "network": None,
             "port": 8443,
-            "provider": "pool.example",
             "tools": installed_provision_tools(self.root, self.runtime) if tools is None else tools,
         }
         raw = (json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
@@ -263,6 +262,17 @@ class ProvisionTrustTests(unittest.TestCase):
         profile_path.write_bytes(profile_path.read_bytes() + b"\n")
         with self.assertRaises(ValueError):
             check_provision_trust(self.root, self.runtime)
+
+    def test_fresh_asp_profile_rejects_embedded_provider(self):
+        self.operator.unlink()
+        path, raw = self.write_fresh_profile()
+        profile = json.loads(raw)
+        profile["provider"] = "pool.example"
+        path.write_bytes(
+            (json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+        )
+        with self.assertRaisesRegex(ValueError, "fresh ASP profile"):
+            self.stage()
 
 
 if __name__ == "__main__":

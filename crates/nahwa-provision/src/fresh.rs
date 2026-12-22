@@ -21,7 +21,6 @@ const PROFILE_FILE: &str = "fresh-asp-profile.json";
 #[serde(deny_unknown_fields)]
 pub(super) struct Profile {
     format: String,
-    provider: String,
     port: u16,
     ca_pem: String,
     agent_ca_pem: String,
@@ -39,6 +38,7 @@ pub(super) struct Profile {
 struct Input {
     format: String,
     invitation: String,
+    provider: String,
 }
 
 pub(super) struct Registration {
@@ -96,7 +96,7 @@ impl Profile {
             fresh_asp: true,
             operator: String::new(),
             invitation: Some(input.invitation),
-            provider: self.provider,
+            provider: input.provider,
             port: self.port,
             ca_pem: self.ca_pem,
             agent_ca_pem: Some(self.agent_ca_pem),
