@@ -30,6 +30,30 @@ class SourceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sources["validate"]()
 
+    def test_sdk_lock_must_match_the_runtime_and_archive(self):
+        root = HERE.parent
+        for name in ("Cargo.toml", "Cargo.lock", "images/actrium-os/runtime.toml",
+                     "images/actrium-os/sources.toml"):
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes((root / name).read_bytes())
+        checked = sources["SDK_CHECK"]["checked_sdk"]
+        revision, source = checked(self.root)
+        self.assertTrue(source.endswith("#" + revision))
+        lock = self.root / "Cargo.lock"
+        original_lock = lock.read_text()
+        lock.write_text(original_lock.replace("#" + revision, "#" + "f" * 40, 1))
+        with self.assertRaisesRegex(ValueError, "unapproved locked"):
+            checked(self.root)
+        lock.write_text(original_lock)
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace(
+            f'git = "https://github.com/Actrium/actrium.git", rev = "{revision}"',
+            'path = ".local/actrium"', 1,
+        ))
+        with self.assertRaisesRegex(ValueError, "missing Git-pinned"):
+            checked(self.root)
+
     def test_reverify_cache_hit_and_repair_corruption(self):
         url = "https://packages.example/source"
         def fetch(cmd, **kwargs):

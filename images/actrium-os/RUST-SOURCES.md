@@ -54,7 +54,7 @@ gcc -dumpfullversion
 getconf GNU_LIBC_VERSION
 mkdir -m 0700 "$RECORDS" "$TOOLS"
 cd "$NAHWA"
-scripts/link-actrium.sh "$ACTRIUM"
+python3 -IB scripts/sdk_source.py
 python3 -B crates/nahwa-collector/prepare.py --source "$DSTACK_SOURCE"
 
 cd "$ACTRIUM"

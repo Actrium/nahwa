@@ -67,7 +67,7 @@ def store(dest, subpath, data):
             file.write(data)
 
 
-def locked(data):
+def locked(data, sdk_source=None):
     entries = {}
     for item in tomllib.loads(data.decode())["package"]:
         name, version = item["name"], item["version"]
@@ -75,15 +75,20 @@ def locked(data):
         key = f"{name}-{version}"
         require(key not in entries, "duplicate lock entry")
         if "source" in item:
-            require(item["source"] == REGISTRY, "unsupported registry or Git dependency")
-            entries[key] = pin(item.get("checksum"))
+            source = item["source"]
+            if source == sdk_source:
+                require("checksum" not in item, "unexpected checksum for Git package")
+                entries[key] = source
+            else:
+                require(source == REGISTRY, "unsupported registry or Git dependency")
+                entries[key] = pin(item.get("checksum"))
         else:
             entries[key] = None
     require(entries, "empty dependency lock")
     return entries
 
 
-def active(path, entries, binaries, role=None):
+def active(path, entries, binaries, role=None, sdk_source=None):
     """Only consume Cargo IDs and features. Do not echo diagnostics or use paths from messages."""
     selected = {}
     found = set()
@@ -110,9 +115,14 @@ def active(path, entries, binaries, role=None):
             version = identity
         require(re.fullmatch(NAME, name) and re.fullmatch(VERSION, version), "invalid crate identifier")
         key = f"{name}-{version}"
-        require(key in entries and (
-            source == REGISTRY if entries[key] else source.startswith("path+file:///")
-        ), "unlocked crate or unsupported source")
+        require(key in entries, "unlocked crate or unsupported source")
+        locked_source = entries[key]
+        if sdk_source is not None and locked_source == sdk_source:
+            require(source == sdk_source.rsplit("#", 1)[0], "unapproved Actrium Git artifact")
+        elif locked_source is not None:
+            require(source == REGISTRY, "unlocked crate or unsupported source")
+        else:
+            require(source.startswith("path+file:///"), "unlocked crate or unsupported source")
         features = row["features"]
         require(isinstance(features, list) and all(re.fullmatch(r"[a-zA-Z0-9_.+-]+", f)
                                                   for f in features), "invalid feature name")
@@ -144,7 +154,8 @@ def active(path, entries, binaries, role=None):
                     "wrong target features")
             found.add(binary)
     require(not has_cli or host, "missing host CLI dependency")
-    require(done and found == binaries.keys() and any(entries[k] for k in selected),
+    require(done and found == binaries.keys()
+            and any(entries[k] is not None and entries[k] != sdk_source for k in selected),
             "incomplete build record")
     return selected
 
@@ -237,16 +248,19 @@ def inventory(args, dest=None):
     builds = {}
     for job, bins in jobs.items():
         origin = {"syd": "syd", "collector": "collector", "supervisor": "actrium"}.get(job, "nahwa")
-        entries = locked(locks[origin])
+        sdk_source = (f"git+https://github.com/Actrium/actrium.git?rev={config['actrium_revision']}"
+                      f"#{config['actrium_revision']}") if origin == "nahwa" else None
+        entries = locked(locks[origin], sdk_source)
         if job == "syd" and args.syd_deps:
             selected = dep_info(args.syd_deps, entries, syd)
         else:
-            selected = active(args.records / (job + ".jsonl"), entries, bins, role=job)
+            selected = active(args.records / (job + ".jsonl"), entries, bins, role=job,
+                              sdk_source=sdk_source)
         if "nahwa-runtime" in bins.values():
             require("nahwa-runtime-" + embedded["version"] in selected,
                     "Runtime build does not match image version")
         for key in selected:
-            if entries[key]:
+            if entries[key] is not None and entries[key] != sdk_source:
                 require(registry.setdefault(key, entries[key]) == entries[key],
                         "conflicting registry checksums")
         builds[job] = {"lock": origin, "targets": sorted(bins), "packages": selected}

@@ -43,8 +43,8 @@ exec >"$work/compile.log" 2>&1
 trap 'echo "Host compilation failed at line $LINENO." >&3' ERR
 
 # All dependencies are verified before entering this networkless namespace.
-mkdir -p .local crates/nahwa-collector/upstream "$HOME/.cargo"
-ln -s /inputs/sdk .local/actrium
+mkdir -p crates/nahwa-collector/upstream "$HOME/.cargo"
+cp -R /inputs/cargo-git "$HOME/.cargo/git"
 ln -s /inputs/dstack/dstack crates/nahwa-collector/upstream/dstack
 cat >"$HOME/.cargo/config.toml" <<'EOF'
 [source.crates-io]

@@ -8,8 +8,11 @@ on:
       - '.github/workflows/actrium-os-release.yml'
       - 'scripts/os_*'
       - 'scripts/test_os_*'
+      - 'scripts/sdk_source.py'
       - 'images/actrium-os/**'
+      - '**/Cargo.toml'
       - '**/Cargo.lock'
+      - 'bins/actr/build.rs'
 
 env:
   OS_CACHE: ${{ github.workspace }}/.local/os-downloads
@@ -56,6 +59,8 @@ jobs:
         run: |
           /usr/bin/python3 -IB scripts/test_os_release.py
           /usr/bin/python3 -IB scripts/test_os_sources.py
+          /usr/bin/python3 -IB scripts/sdk_source.py
+          /usr/bin/python3 -IB -m unittest discover -s images/actrium-os/dev -p test_rust_sources.py
           bash -n scripts/os_compile.sh
           bash -n scripts/os_sandbox.sh
 

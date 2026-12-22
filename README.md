@@ -49,14 +49,11 @@ Missing or invalid evidence, stale challenges, invalid or revoked certificates, 
 
 ## Build from source
 
-Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C toolchain, pkg-config, OpenSSL development files and protoc. Use an empty directory for the public Actrium checkout. The [image contract](images/actrium-os/runtime.toml) pins both Actrium and the unmodified dstack sources. The commands below describe that earlier pinned release baseline, not the measured RPC protocol above. For measured RPC, select matching revisions from both repositories and rebuild and re-sign the Guest package, clients and affected authorizations together. Actrium builds independently of Nahwa.
+Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C toolchain, pkg-config, OpenSSL development files and protoc. Cargo resolves Actrium at the full Git commit recorded in the [image contract](images/actrium-os/runtime.toml). The Collector uses its independently pinned dstack sources. Rebuild and re-sign the Guest package, clients and affected authorizations when changing the SDK revision. Actrium builds independently of Nahwa.
 
 ```sh
-export ACTRIUM="$PWD/../actrium-sdk"
-git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git fe2c9811c7e856c532b53e83dc60837aabd56a50
-git -C "$ACTRIUM" checkout --detach fe2c9811c7e856c532b53e83dc60837aabd56a50
-scripts/link-actrium.sh "$ACTRIUM"
+python3 -IB scripts/sdk_source.py
+cargo fetch --locked
 python3 -B crates/nahwa-collector/prepare.py
 cargo build --release --locked -p nahwa-runtime --no-default-features --features runtime
 for role in agent launcher; do

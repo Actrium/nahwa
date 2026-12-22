@@ -20,19 +20,36 @@ fn main() {
         &root.join("images/actrium-os/runtime.toml"),
         "actrium_revision",
     );
-    let hyper = field(
-        &root.join(".local/actrium/crates/actr-hyper/Cargo.toml"),
-        "version",
-    );
     assert!(
         rev.len() == 40
             && rev
                 .bytes()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
     );
+    let lock_path = root.join("Cargo.lock");
+    println!("cargo:rerun-if-changed={}", lock_path.display());
+    let text = fs::read_to_string(lock_path).expect("missing Cargo lockfile");
+    let lock: toml::Value =
+        toml::from_str(&text).unwrap_or_else(|_| panic!("invalid Cargo lockfile"));
+    let mut packages = lock["package"]
+        .as_array()
+        .expect("missing locked Cargo packages")
+        .iter()
+        .filter(|package| package["name"].as_str() == Some("actr-hyper"));
+    let package = packages.next().expect("missing locked Actrium Hyper");
+    assert!(packages.next().is_none(), "ambiguous locked Actrium Hyper");
+    let source = format!("git+https://github.com/Actrium/actrium.git?rev={rev}#{rev}");
+    assert_eq!(package["source"].as_str(), Some(source.as_str()));
+    let hyper = package["version"].as_str().expect("missing Hyper version");
+    assert_eq!(
+        hyper,
+        field(
+            &root.join("images/actrium-os/runtime.toml"),
+            "hyper_version"
+        )
+    );
     assert!(hyper.split('.').count() == 3 && hyper.split('.').all(|p| p.parse::<u32>().is_ok()));
-    // The source verifier checks the actual Git commit and clean working tree.
-    // Reuse the same value in the read-only identity marker and the version CLI.
+    // Use the matching image and Cargo lock identity for the read-only marker.
     println!("cargo:rustc-env=ACTR_SDK_REVISION={rev}");
     println!("cargo:rustc-env=ACTR_HYPER_VERSION={hyper}");
 }

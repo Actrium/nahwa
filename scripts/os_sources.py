@@ -21,6 +21,7 @@ IMAGE = ROOT / "images/actrium-os"
 LOCK = tomllib.loads((IMAGE / "sources.toml").read_text())
 SPEC = tomllib.loads((IMAGE / "runtime.toml").read_text())
 VENDOR = runpy.run_path(str(IMAGE / "dev/vendor_materials.py"))
+SDK_CHECK = runpy.run_path(str(ROOT / "scripts/sdk_source.py"))
 MIB = 1024 * 1024
 
 
@@ -109,6 +110,48 @@ def archives(cache, data):
     require((data / "dstack/dstack/tdx-attest/Cargo.toml").is_file(), "missing collector input")
 
 
+def sdk_files(archive, *, strip=0):
+    files = {}
+    for member in archive:
+        path = PurePosixPath(member.name)
+        require(path.parts and not path.is_absolute() and ".." not in path.parts,
+                "unsafe SDK archive path")
+        if member.isdir():
+            continue
+        name = PurePosixPath(*path.parts[strip:]).as_posix()
+        require(name != "." and name not in files, "duplicate or empty SDK archive entry")
+        if member.isfile():
+            with archive.extractfile(member) as blob:
+                digest = hashlib.file_digest(blob, "sha256").hexdigest()
+        else:
+            require(member.issym(), "unsupported SDK archive entry")
+            digest = member.linkname
+        files[name] = (member.type, member.mode, digest)
+    return files
+
+
+def cargo_sdk(cache, data):
+    revision, _ = SDK_CHECK["checked_sdk"](ROOT)
+    # This is the normal Cargo 1.99 Git cache key for the canonical SDK URL.
+    db = data / "cargo-git/db/actrium-dc44fd8f0fc7d88e"
+    db.parent.mkdir(parents=True)
+    subprocess.run(["git", "init", "--bare", "--quiet", db], check=True)
+    subprocess.run(["git", "-C", db, "fetch", "--depth=1", "--no-tags", SDK_CHECK["SDK_URL"],
+                    revision], timeout=900, check=True)
+    fetched = subprocess.check_output(["git", "-C", db, "rev-parse", "FETCH_HEAD"], text=True).strip()
+    require(fetched == revision, "unexpected Actrium Git commit")
+    subprocess.run(["git", "-C", db, "fsck", "--full"], check=True)
+    source = LOCK["archives"]["sdk"]
+    approved = cache.get(source["url"].format(version=revision), source["sha256"])
+    with tarfile.open(approved, "r:gz") as archive:
+        expected = sdk_files(archive, strip=1)
+    with subprocess.Popen(["git", "-C", db, "archive", "--format=tar", revision],
+                          stdout=subprocess.PIPE) as proc:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+            actual = sdk_files(archive)
+        require(proc.wait() == 0 and expected == actual, "Actrium Git and approved archive differ")
+
+
 def rust(cache, data):
     lock = LOCK["rust"]
     manifest = cache.get(f"https://static.rust-lang.org/dist/channel-rust-{lock['version']}.toml",
@@ -129,9 +172,12 @@ def rust(cache, data):
 
 def vendor(cache, data):
     crates = {}
+    _, sdk_source = SDK_CHECK["checked_sdk"](ROOT)
     for project in (ROOT, ROOT / "crates/nahwa-collector", data / "sdk", data / "syd"):
         for pkg in tomllib.loads((project / "Cargo.lock").read_text())["package"]:
             if "source" not in pkg:
+                continue
+            if project == ROOT and pkg["source"] == sdk_source:
                 continue
             name, version = pkg["name"], pkg["version"]
             key = f"{name}-{version}"
@@ -232,6 +278,7 @@ def main():
     data.mkdir()
     cache = Cache(Path(os.environ["OS_CACHE"]))
     archives(cache, data)
+    cargo_sdk(cache, data)
     rust(cache, data)
     vendor(cache, data)
     accelerator(cache, data)

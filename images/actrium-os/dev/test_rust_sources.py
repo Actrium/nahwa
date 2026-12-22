@@ -94,6 +94,29 @@ version="1.0.0"
             with self.assertRaises(ValueError):
                 rs.locked(raw)
 
+    def test_git_artifacts_require_the_exact_approved_source(self):
+        revision = "a" * 40
+        repo = f"git+https://github.com/Actrium/actrium.git?rev={revision}"
+        source = f"{repo}#{revision}"
+        entry = f'\n[[package]]\nname="sdk-helper"\nversion="0.1.0"\nsource="{source}"\n'
+        lock = self.lock + entry.encode()
+        trace = self.root / "sdk.jsonl"
+        first, tool, done = self.artifacts
+        artifact = dict(first, package_id=f"{repo}#sdk-helper@0.1.0")
+
+        def selected(logged_source):
+            rows = [first, dict(artifact, package_id=f"{logged_source}#sdk-helper@0.1.0"), tool, done]
+            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return rs.active(trace, rs.locked(lock, source), {"tool": "tool"}, sdk_source=source)
+
+        self.assertIn("sdk-helper-0.1.0", selected(repo))
+        for wrong in (repo.replace(revision, "b" * 40), repo.replace("github.com", "example.org"),
+                      "path+file:///builder/actrium/sdk-helper"):
+            with self.subTest(source=wrong), self.assertRaises(ValueError):
+                selected(wrong)
+        with self.assertRaises(ValueError):
+            rs.locked(lock.replace(revision.encode(), ("b" * 40).encode()), source)
+
     def test_crate_identity_notices_and_immutable_payload(self):
         output = self.root / "out"
         output.mkdir()

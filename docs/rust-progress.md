@@ -4,14 +4,11 @@ Use the [migration plan](rust-migration.md) for ownership and the full qualifica
 
 ## Build prerequisites
 
-Use Rust 1.95 or newer, Cargo, Python 3.12 or newer, protoc and separate Actrium and Nahwa source trees. Follow the [Linux build recipe](../images/actrium-os/RUST-SOURCES.md#capture-the-actual-build) for image inputs. The following commands target the earlier public commit pinned in [runtime.toml](../images/actrium-os/runtime.toml), not the measured RPC protocol. That protocol requires matching newer revisions, rebuilt and re-signed Guests and clients, and fresh affected approvals. Qualify the complete pairing before distribution. The selector checks the exact Git commit, tracked changes and untracked source before creating the ignored link. It never changes the selected checkout. Ordinary Actrium builds resolve no Nahwa dependency. Review ignored build inputs independently.
+Use Rust 1.95 or newer, Cargo, Python 3.12 or newer and protoc. Follow the [Linux build recipe](../images/actrium-os/RUST-SOURCES.md#capture-the-actual-build) for image inputs. Cargo fetches the exact Actrium commit pinned in [runtime.toml](../images/actrium-os/runtime.toml). Qualify the SDK, Guests, clients and affected approvals together before distribution. Ordinary Actrium builds resolve no Nahwa dependency.
 
 ```sh
-# ACTRIUM names a new, empty destination outside the Nahwa checkout.
-git init "$ACTRIUM"
-git -C "$ACTRIUM" fetch --no-tags --depth=1 https://github.com/Actrium/actrium.git fe2c9811c7e856c532b53e83dc60837aabd56a50
-git -C "$ACTRIUM" checkout --detach fe2c9811c7e856c532b53e83dc60837aabd56a50
-scripts/link-actrium.sh "$ACTRIUM"
+python3 -IB scripts/sdk_source.py
+cargo fetch --locked
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
