@@ -1,7 +1,7 @@
 //! Operator reconciliation of a fenced launch. Failure never creates an
 //! accelerator authorization. ASP still owns the latest-generation decision.
 use crate::{
-    authority::{Cleanup, Client},
+    authority::{AcceleratorAction, Cleanup, Client},
     control, slot,
 };
 use actr_protocol::{
@@ -160,7 +160,7 @@ pub async fn reconcile(root: &Path, lease_file: &Path) -> Result<()> {
     let profile = private(&ctrl.join("release/profile.json"), 512 * 1024)?;
     let client = Client::from_profile(&approved, &profile, secret)?;
     let (revoked, lease) = client
-        .observe(&assignment, Some(lease), "fence-generation")
+        .accelerator(&assignment, AcceleratorAction::FenceGeneration(lease))
         .await?;
     let worker = root.to_owned();
     let _device =
@@ -171,14 +171,16 @@ pub async fn reconcile(root: &Path, lease_file: &Path) -> Result<()> {
         "changed recovery scope"
     );
     client
-        .release(
+        .accelerator(
             &assignment,
-            lease,
-            Cleanup {
-                cgroup_drained: true,
-                nodes_removed: true,
-                engine_idle: true,
-            },
+            AcceleratorAction::Release(
+                lease,
+                Cleanup {
+                    cgroup_drained: true,
+                    nodes_removed: true,
+                    engine_idle: true,
+                },
+            ),
         )
         .await?;
     control::recovered_release(root, &lease.owner)
@@ -203,7 +205,9 @@ pub(crate) async fn reconcile_automatic(root: &Path, lease: Lease) -> Result<()>
     let assignment = assignment(&approved, &lease)?;
     let profile = private(&ctrl.join("release/profile.json"), 512 * 1024)?;
     let client = Client::from_profile(&approved, &profile, secret)?;
-    client.observe(&assignment, Some(lease), "revoke").await?;
+    client
+        .accelerator(&assignment, AcceleratorAction::Revoke(lease))
+        .await?;
     let worker = root.to_owned();
     let local_assignment = self::assignment(&approved, &lease)?;
     let guard = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -220,14 +224,16 @@ pub(crate) async fn reconcile_automatic(root: &Path, lease: Lease) -> Result<()>
         "changed recovery scope"
     );
     client
-        .release(
+        .accelerator(
             &assignment,
-            lease,
-            Cleanup {
-                cgroup_drained: true,
-                nodes_removed: true,
-                engine_idle: true,
-            },
+            AcceleratorAction::Release(
+                lease,
+                Cleanup {
+                    cgroup_drained: true,
+                    nodes_removed: true,
+                    engine_idle: true,
+                },
+            ),
         )
         .await?;
     let worker = root.to_owned();

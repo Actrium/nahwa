@@ -1,6 +1,6 @@
 //! Keep the signed ASP grant and host lock together through teardown.
 //! Dropping a live slot stops the watcher but leaves durable quarantine.
-use crate::authority::{Cleanup, Client};
+use crate::authority::{AcceleratorAction, Cleanup, Client};
 use anyhow::{Context, Result, anyhow, ensure};
 use asp_protocol::accelerator::Lease;
 #[cfg(target_os = "linux")]
@@ -103,7 +103,9 @@ async fn refresh(client: &Client, assignment: &Assignment, state: &Shared) -> Re
         state.lease
     };
     // Only the appraised admission advances this generation's deadline.
-    let (observation, lease) = client.observe(assignment, Some(prior), "status").await?;
+    let (observation, lease) = client
+        .accelerator(assignment, AcceleratorAction::Observe(prior))
+        .await?;
     let mut state = lock(state)?;
     state.active.observe(observation)?;
     state.lease = lease;
@@ -166,7 +168,9 @@ impl Slot {
             "wrong GPU assignment"
         );
         let start = Instant::now();
-        let (observation, lease) = client.observe(&assignment, None, "acquire").await?;
+        let (observation, lease) = client
+            .accelerator(&assignment, AcceleratorAction::Reserve)
+            .await?;
         let selected = plan.clone();
         let acquired = spawn_blocking(move || observation.acquire(selected, idle))
             .await
@@ -176,7 +180,7 @@ impl Slot {
             Ok(active) => active,
             Err(error) => {
                 client
-                    .observe(&assignment, Some(lease), "quarantine")
+                    .accelerator(&assignment, AcceleratorAction::Quarantine(lease))
                     .await
                     .context("accelerator lock failed and quarantine was not confirmed")?;
                 return Err(error);
@@ -258,7 +262,7 @@ impl Slot {
             // Recover a newer token only by fencing the same owner and
             // generation, including if a renewal response was lost.
             let (revoked, fenced_lease) = client
-                .observe(assignment, Some(lease), "fence-generation")
+                .accelerator(assignment, AcceleratorAction::FenceGeneration(lease))
                 .await?;
             lease = fenced_lease;
             fenced?;
@@ -272,14 +276,16 @@ impl Slot {
                         .context("accelerator cleanup worker failed")?
                 },
                 || {
-                    client.release(
+                    client.accelerator(
                         assignment,
-                        lease,
-                        Cleanup {
-                            cgroup_drained: drained,
-                            nodes_removed: drained,
-                            engine_idle: true,
-                        },
+                        AcceleratorAction::Release(
+                            lease,
+                            Cleanup {
+                                cgroup_drained: drained,
+                                nodes_removed: drained,
+                                engine_idle: true,
+                            },
+                        ),
                     )
                 },
                 || checkpoint(lease),
@@ -290,7 +296,7 @@ impl Slot {
         .await;
         if let Err(error) = result {
             client
-                .observe(assignment, Some(lease), "quarantine")
+                .accelerator(assignment, AcceleratorAction::Quarantine(lease))
                 .await
                 .context("accelerator cleanup and quarantine both unconfirmed")?;
             return Err(error);

@@ -46,6 +46,18 @@ pub struct Cleanup {
     pub engine_idle: bool,
 }
 
+/// Accelerator transitions within the compute authority. A reservation has
+/// no prior generation; every later transition must name the original one.
+#[derive(Clone, Copy)]
+pub(crate) enum AcceleratorAction {
+    Reserve,
+    Observe(Lease),
+    Revoke(Lease),
+    FenceGeneration(Lease),
+    Quarantine(Lease),
+    Release(Lease, Cleanup),
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SlotReply {
@@ -262,48 +274,29 @@ impl Client {
         Ok(reply.payload().clone())
     }
 
-    pub async fn observe(
+    pub(crate) async fn accelerator(
         &self,
         a: &Assignment,
-        previous: Option<Lease>,
-        op: &str,
+        action: AcceleratorAction,
     ) -> Result<(VerifiedSlot, Lease)> {
+        use AcceleratorAction::*;
+        let (op, previous, cleanup) = match action {
+            Reserve => ("acquire", None, None),
+            Observe(lease) => ("status", Some(lease), None),
+            Revoke(lease) => ("revoke", Some(lease), None),
+            FenceGeneration(lease) => ("fence-generation", Some(lease), None),
+            Quarantine(lease) => ("quarantine", Some(lease), None),
+            Release(lease, cleanup) => {
+                ensure!(
+                    cleanup.cgroup_drained && cleanup.nodes_removed && cleanup.engine_idle,
+                    "incomplete accelerator cleanup"
+                );
+                ("release", Some(lease), Some(cleanup))
+            }
+        };
         ensure!(
-            matches!(
-                op,
-                "acquire" | "status" | "revoke" | "fence-generation" | "quarantine"
-            ),
-            "invalid observation operation"
-        );
-        self.slot(a, previous, op, None).await
-    }
-
-    /// First revoke the exact lease, then collect all three cleanup results.
-    /// If cleanup cannot be confirmed, use quarantine instead.
-    pub async fn release(
-        &self,
-        a: &Assignment,
-        previous: Lease,
-        cleanup: Cleanup,
-    ) -> Result<(VerifiedSlot, Lease)> {
-        ensure!(
-            cleanup.cgroup_drained && cleanup.nodes_removed && cleanup.engine_idle,
-            "incomplete accelerator cleanup"
-        );
-        self.slot(a, Some(previous), "release", Some(cleanup)).await
-    }
-
-    async fn slot(
-        &self,
-        a: &Assignment,
-        previous: Option<Lease>,
-        op: &str,
-        cleanup: Option<Cleanup>,
-    ) -> Result<(VerifiedSlot, Lease)> {
-        ensure!(
-            a.owner.service_id.to_string() == self.scope.identity
-                && previous.is_none() == (op == "acquire"),
-            "wrong accelerator service or missing lease"
+            a.owner.service_id.to_string() == self.scope.identity,
+            "wrong accelerator service"
         );
         if let Some(old) = previous {
             old.validate()?;
@@ -336,12 +329,11 @@ impl Client {
         let slot = lookup.verify(&observation, &signature)?;
         let lease = observation.lease;
         ensure!(
-            observation.revoked
-                == matches!(op, "revoke" | "fence-generation" | "release" | "quarantine"),
+            observation.revoked == !matches!(action, Reserve | Observe(_)),
             "unexpected accelerator state"
         );
         if let Some(old) = previous {
-            if matches!(op, "status" | "fence-generation") {
+            if matches!(action, Observe(_) | FenceGeneration(_)) {
                 ensure!(
                     lease.generation == old.generation
                         && (lease == old || lease.issued_at_ms > old.issued_at_ms),
@@ -588,22 +580,82 @@ mod tests {
         assert!(
             client("example@example.invalid")
                 .unwrap()
-                .observe(&assignment, Some(lease), "renew")
+                .call("renew", json!({}))
                 .await
                 .is_err()
         );
-        for (op, result, revoked, ok) in [
-            ("acquire", lease, false, true),
-            ("status", lease, false, true),
-            ("status", renewed, false, true),
-            ("status", shortened, false, true),
-            ("status", changed, false, false),
-            ("status", ambiguous, false, false),
-            ("fence-generation", shortened, true, true),
-            ("revoke", lease, true, true),
-            ("revoke", renewed, true, false),
-            ("quarantine", lease, true, true),
-            ("quarantine", lease, false, false),
+        for (op, action, result, revoked, ok) in [
+            ("acquire", AcceleratorAction::Reserve, lease, false, true),
+            (
+                "status",
+                AcceleratorAction::Observe(lease),
+                lease,
+                false,
+                true,
+            ),
+            (
+                "status",
+                AcceleratorAction::Observe(lease),
+                renewed,
+                false,
+                true,
+            ),
+            (
+                "status",
+                AcceleratorAction::Observe(lease),
+                shortened,
+                false,
+                true,
+            ),
+            (
+                "status",
+                AcceleratorAction::Observe(lease),
+                changed,
+                false,
+                false,
+            ),
+            (
+                "status",
+                AcceleratorAction::Observe(lease),
+                ambiguous,
+                false,
+                false,
+            ),
+            (
+                "fence-generation",
+                AcceleratorAction::FenceGeneration(lease),
+                shortened,
+                true,
+                true,
+            ),
+            (
+                "revoke",
+                AcceleratorAction::Revoke(lease),
+                lease,
+                true,
+                true,
+            ),
+            (
+                "revoke",
+                AcceleratorAction::Revoke(lease),
+                renewed,
+                true,
+                false,
+            ),
+            (
+                "quarantine",
+                AcceleratorAction::Quarantine(lease),
+                lease,
+                true,
+                true,
+            ),
+            (
+                "quarantine",
+                AcceleratorAction::Quarantine(lease),
+                lease,
+                false,
+                false,
+            ),
         ] {
             let previous = (op != "acquire").then_some(lease);
             let (c, server) = mock(op, move |req| {
@@ -612,11 +664,7 @@ mod tests {
                 slot_reply(req, result, revoked, true)
             })
             .await;
-            assert_eq!(
-                c.observe(&assignment, previous, op).await.is_ok(),
-                ok,
-                "{op}"
-            );
+            assert_eq!(c.accelerator(&assignment, action).await.is_ok(), ok, "{op}");
             server.await.unwrap();
         }
     }
@@ -645,9 +693,18 @@ mod tests {
                 nodes_removed: true,
                 engine_idle: false,
             };
-            assert!(c.release(&assignment, lease, cleanup).await.is_err());
+            assert!(
+                c.accelerator(&assignment, AcceleratorAction::Release(lease, cleanup))
+                    .await
+                    .is_err()
+            );
             cleanup.engine_idle = true;
-            assert_eq!(c.release(&assignment, lease, cleanup).await.is_ok(), ok);
+            assert_eq!(
+                c.accelerator(&assignment, AcceleratorAction::Release(lease, cleanup))
+                    .await
+                    .is_ok(),
+                ok
+            );
             server.await.unwrap();
         }
     }
