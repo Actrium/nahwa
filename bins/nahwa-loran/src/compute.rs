@@ -69,11 +69,11 @@ use actr_protocol::{
     signed_json,
     verifier::{compute::execution::Deployment, hash_bytes},
 };
-use asp_protocol::local::SignedRelease;
+use asp_protocol::{authorization::DirectDeploymentApproval, local::SignedRelease};
 use ed25519_dalek::VerifyingKey;
 use loran_asp::store::Store;
 use loran_server::service::http::attestation::{
-    live::{self, Settings},
+    live::{self, DeploymentAuthorization, Settings},
     provider::{Measurements, Policy, launch_digest},
 };
 use nahwa_appraiser::{Config, PinnedFile};
@@ -83,6 +83,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::{sync::Arc, time::Duration};
 
 mod approved_release;
+use crate::release_baseline::TrustBinding;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -137,7 +138,8 @@ pub(super) async fn serve(
     config: &Path,
     dir: &Path,
     vendor: &Path,
-    operator: &str,
+    operator: Option<&str>,
+    fresh_asp_profile_sha256: Option<&str>,
     asp_audience: &str,
     release_baseline: Option<(PathBuf, u64)>,
 ) -> Result<()> {
@@ -155,19 +157,45 @@ pub(super) async fn serve(
             && vendor.canonicalize()? == vendor,
         "unexpected Test service layout"
     );
-    let operator = VerifyingKey::from_bytes(&hex_bytes(operator)?)?;
     let deployment: Deployment = json(dir, "deployment.json")?;
-    let signature = read(dir, "deployment.sig")?;
-    deployment
-        .verify(&operator, &signature, actr_protocol::verifier::now_ms())
-        .map_err(anyhow::Error::msg)?;
+    let (authorization, trust) = match (operator, fresh_asp_profile_sha256) {
+        (Some(operator), None) => {
+            let operator = VerifyingKey::from_bytes(&hex_bytes(operator)?)?;
+            let signature = read(dir, "deployment.sig")?;
+            deployment.verify(&operator, &signature, actr_protocol::verifier::now_ms())
+                .map_err(anyhow::Error::msg)?;
+            let trust = TrustBinding::Operator(operator);
+            let authorization = DeploymentAuthorization::Operator {
+                operator, deployment_signature: signature.as_slice().try_into()?,
+                release: json::<SignedRelease>(dir, "approval.json")?,
+            };
+            (authorization, trust)
+        }
+        (None, Some(profile_digest)) => {
+            let profile_sha256 = hex_bytes(profile_digest)?;
+            let approval: DirectDeploymentApproval = json(dir, "direct-approval.json")?;
+            ensure!(
+                approval.deployment == deployment
+                    && profile_sha256 != [0; 32]
+                    && release_baseline.is_some()
+                    && approval.release.audience == asp_audience
+                    && deployment
+                        .realm
+                        .split_once('@')
+                        .is_some_and(|(_, domain)| domain == asp_audience),
+                "unapproved direct Test deployment"
+            );
+            (DeploymentAuthorization::DirectTest { approval: Box::new(approval), bootstrap_profile_sha256: profile_sha256 },
+             TrustBinding::FreshAsp { profile_sha256 })
+        }
+        _ => anyhow::bail!("select exactly one deployment authority"),
+    };
     let reference: Reference = json(dir, "reference.json")?;
     let endorsements: Endorsements = json(dir, "endorsements.json")?;
     ensure!(
         hash_bytes(jcs(&serde_json::json!(reference)).as_bytes()) == deployment.reference,
         "different measured reference"
     );
-    let release: SignedRelease = json(dir, "approval.json")?;
     let profile = read(dir, "profile.json")?;
     let (profiles, public) = authority(config, &deployment.realm).await?;
     ensure!(
@@ -210,7 +238,7 @@ pub(super) async fn serve(
             approved_release::Authority::new(
                 &directory,
                 minimum,
-                &operator,
+                trust,
                 &deployment,
                 &reference,
                 &policy,
@@ -264,10 +292,8 @@ pub(super) async fn serve(
     let asp = Arc::new(Store::open_existing(&asp_path)?);
     let settings = Settings {
         asp_audience: asp_audience.to_owned(),
-        operator,
         deployment,
-        deployment_signature: signature.as_slice().try_into()?,
-        release,
+        authorization,
         profile,
         policy,
         profiles,

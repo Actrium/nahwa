@@ -34,8 +34,11 @@ enum Mode {
         approval: PathBuf,
         #[arg(long)]
         vendor: PathBuf,
-        #[arg(long)]
-        operator: String,
+        #[arg(long, required_unless_present = "fresh_asp_profile_sha256", conflicts_with = "fresh_asp_profile_sha256")]
+        operator: Option<String>,
+        /// Independently approved, measured bootstrap profile for direct Test deployments.
+        #[arg(long, requires = "release_baseline")]
+        fresh_asp_profile_sha256: Option<String>,
         /// Locally trusted ASP domain for signed release approvals.
         #[arg(long)]
         asp_audience: String,
@@ -78,6 +81,7 @@ async fn main() -> Result<()> {
             approval,
             vendor,
             operator,
+            fresh_asp_profile_sha256,
             asp_audience,
             release_baseline,
             minimum_baseline_generation,
@@ -91,7 +95,8 @@ async fn main() -> Result<()> {
                 &config,
                 &approval,
                 &vendor,
-                &operator,
+                operator.as_deref(),
+                fresh_asp_profile_sha256.as_deref(),
                 &asp_audience,
                 release_baseline.zip(minimum_baseline_generation),
             )

@@ -71,6 +71,17 @@ fn optional_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Stri
 }
 
 impl Volume {
+    #[cfg(target_os = "linux")]
+    pub(super) fn fresh_partition(filesystem: Uuid, partition: Uuid, bytes: u64, free_bytes: u64) -> Result<Self> {
+        let volume = Self {
+            filesystem_uuid: filesystem, partition_uuid: Some(partition), kind: None,
+            wwid_sha256: None, volume_uuid: None, minimum_bytes: bytes,
+            free_bytes,
+        };
+        volume.validate()?;
+        Ok(volume)
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             !self.filesystem_uuid.is_nil()
@@ -402,8 +413,19 @@ pub(super) fn mount(volume: &Volume, service: &str, binding: &[u8; 32]) -> Resul
     if volume.whole() {
         whole::attach(volume, service, binding, true)
     } else {
-        linux::attach(volume, service, binding, true)
+        linux::attach(volume, service, binding, linux::MountPolicy::Initialize)
     }
+}
+
+/// Initialize only the preformatted partition named by the current approval.
+/// The caller verifies the host and the control-plane attachment separately.
+#[cfg(target_os = "linux")]
+pub(super) fn mount_fresh(volume: &Volume, service: &str, binding: &[u8; 32]) -> Result<()> {
+    ensure!(
+        !volume.whole(),
+        "fresh enrollment requires a dedicated ext4 partition"
+    );
+    linux::attach(volume, service, binding, linux::MountPolicy::Fresh)
 }
 
 #[cfg(target_os = "linux")]
@@ -433,7 +455,7 @@ pub(super) fn resume(volume: &Volume, service: &str, binding: &[u8; 32]) -> Resu
     if volume.whole() {
         whole::attach(volume, service, binding, false)
     } else {
-        linux::attach(volume, service, binding, false)
+        linux::attach(volume, service, binding, linux::MountPolicy::Resume)
     }
 }
 
@@ -670,12 +692,20 @@ mod linux {
         Ok(())
     }
 
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    pub(super) enum MountPolicy {
+        Initialize,
+        Fresh,
+        Resume,
+    }
+
     pub(super) fn attach(
         volume: &Volume,
         service: &str,
         binding: &[u8; 32],
-        initialize: bool,
+        policy: MountPolicy,
     ) -> Result<()> {
+        let initialize = policy != MountPolicy::Resume;
         let scope = Binding {
             service,
             identity: binding,
@@ -705,7 +735,13 @@ mod linux {
             Ok(())
         };
         match dev.state()? {
-            Mount::Active => return active(),
+            Mount::Active => {
+                ensure!(
+                    policy != MountPolicy::Fresh,
+                    "fresh volume is already mounted"
+                );
+                return active();
+            }
             Mount::Probe => anyhow::bail!("existing read-only data mount"),
             Mount::Absent => {}
         }
@@ -714,6 +750,10 @@ mod linux {
         let checked = dev.inspect(volume, &scope, Mount::Probe);
         dev.detach()?;
         let existing = checked?;
+        ensure!(
+            policy != MountPolicy::Fresh || (!existing && !recovery),
+            "fresh volume already has an enrollment or needs offline recovery"
+        );
         ensure!(
             recovery == dev.metadata(volume)? && (!recovery || existing),
             "unbound or changed volume needs offline recovery"

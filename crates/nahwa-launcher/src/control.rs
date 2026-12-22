@@ -172,6 +172,16 @@ struct Broker {
     starts: Semaphore,
 }
 
+const FRESH_PROFILE: &str = "/etc/actrium/fresh-asp-profile.json";
+
+fn fresh_mode() -> Result<bool> {
+    match Path::new(FRESH_PROFILE).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 impl Broker {
     fn ticket(&self, request: &Request, uid: u32) -> Result<(Ticket, Vec<u8>)> {
         let raw = files::agent_deployment(&self.root, self.service, uid)?;
@@ -185,7 +195,7 @@ impl Broker {
     }
 
     async fn verify_workload_grant(&self) -> Result<()> {
-        if !Path::new("/run/actrium/registration-profile.json").exists() {
+        if fresh_mode()? || !Path::new("/run/actrium/registration-profile.json").exists() {
             return Ok(());
         }
         let accepted = timeout(
@@ -204,6 +214,28 @@ impl Broker {
         Ok(())
     }
 
+    async fn verify_direct_grant(&self, ticket: &Ticket) -> Result<()> {
+        let accepted = timeout(
+            Duration::from_secs(15),
+            tokio::process::Command::new("/usr/local/libexec/nahwa-provision")
+                .args([
+                    "verify-direct-deployment",
+                    &self.service.to_string(),
+                    &ticket.operation_id.to_string(),
+                    &ticket.revision.to_string(),
+                ])
+                .env_clear()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await??;
+        ensure!(accepted.success(), "direct deployment authorization refused");
+        Ok(())
+    }
+
     async fn start(&self, request: &Request, uid: u32) -> Result<()> {
         // Keep room for status and stop even when the Agent retries a cold start.
         let _permit = self
@@ -218,6 +250,9 @@ impl Broker {
             );
             self.verify_workload_grant().await?;
             let (ticket, raw) = self.ticket(request, uid)?;
+            if fresh_mode()? {
+                self.verify_direct_grant(&ticket).await?;
+            }
             let previous = files::current(&self.root)?;
             let state = unit::show(self.service).await?;
             let start = should_start(previous.as_ref(), &ticket, state.live())?;
@@ -344,13 +379,22 @@ impl Broker {
             Action::PackageStatus => {
                 self.verify_workload_grant().await?;
                 let (ticket, raw) = self.ticket(&req, uid)?;
+                if fresh_mode()? {
+                    self.verify_direct_grant(&ticket).await?;
+                }
                 let previous = files::current(&self.root)?;
                 should_start(
                     previous.as_ref(),
                     &ticket,
                     unit::show(self.service).await?.live(),
                 )?;
-                let cached = crate::workload::cache_status(&self.root, self.service, &raw)?;
+                let cached = crate::workload::cache_status(
+                    &self.root,
+                    self.service,
+                    ticket.operation_id,
+                    ticket.revision,
+                    &raw,
+                )?;
                 return Ok(json!({"ok":true,"cached":cached}));
             }
             Action::Start => self.start(&req, uid).await?,

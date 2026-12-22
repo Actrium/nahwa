@@ -23,10 +23,12 @@ from stage import (
     BUILD,
     DRIVER,
     ELF_INPUTS,
+    FRESH_ASP_PROFILE,
     KERNEL,
     MOUNT_INPUTS,
     OS_RELEASE,
     PROVISION_TRUST,
+    PROVISION_TRUST_FORMAT_V2,
     RUNTIME_ABI,
     SYD_SECCOMP,
     check_components,
@@ -35,6 +37,7 @@ from stage import (
     launcher_inputs,
     provision_inputs,
     output,
+    read_provision_trust,
     require,
     run,
 )
@@ -121,12 +124,20 @@ def signed_capacity(desc):
 def verify_provision_trust(rootfs, runtime, desc, inputs):
     """Bind readback contents to both independently signed release records."""
     trust_digest = check_provision_trust(rootfs, runtime)
+    manifest = read_provision_trust(rootfs)
     require(
         (trust_digest is None and "provision_trust_sha256" not in desc
-         and PROVISION_TRUST not in inputs["os"])
+         and PROVISION_TRUST not in inputs["os"]
+         and FRESH_ASP_PROFILE not in inputs["os"])
         or (trust_digest is not None
             and desc.get("provision_trust_sha256") == trust_digest
-            and inputs["os"].get(PROVISION_TRUST) == trust_digest),
+            and inputs["os"].get(PROVISION_TRUST) == trust_digest
+            and (
+                (manifest["format"] == PROVISION_TRUST_FORMAT_V2
+                 and inputs["os"].get(FRESH_ASP_PROFILE) == manifest["asp_profile_sha256"])
+                or (manifest["format"] != PROVISION_TRUST_FORMAT_V2
+                    and FRESH_ASP_PROFILE not in inputs["os"])
+            )),
         "provisioning trust differs from the signed release",
     )
 

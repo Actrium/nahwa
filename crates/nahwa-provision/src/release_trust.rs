@@ -12,6 +12,8 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, fs::File, io::Read, os::unix::fs::MetadataExt};
 
 const FORMAT: &str = "nahwa.provision-trust/1";
+#[cfg(target_os = "linux")]
+const FRESH_FORMAT: &str = "nahwa.provision-trust/2";
 const MANIFEST_NAME: &str = "provision-trust.json";
 const MAX_BYTES: usize = 16 * 1024;
 
@@ -20,6 +22,15 @@ const MAX_BYTES: usize = 16 * 1024;
 struct Manifest {
     format: String,
     operator: String,
+    tools: BTreeMap<String, String>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FreshManifest {
+    format: String,
+    asp_profile_sha256: String,
     tools: BTreeMap<String, String>,
 }
 
@@ -60,18 +71,7 @@ impl ReleaseTrust {
             !raw.is_empty() && raw.len() <= MAX_BYTES,
             "invalid provisioning trust manifest size"
         );
-        let body = raw
-            .strip_suffix(b"\n")
-            .context("missing manifest terminator")?;
-        ensure!(body.is_ascii(), "non-ASCII provisioning trust manifest");
-        // The byte-for-byte canonical round trip also rejects duplicate keys.
-        let mut value: serde_json::Value = serde_json::from_slice(body)?;
-        value.sort_all_objects();
-        ensure!(
-            serde_json::to_vec(&value)? == body,
-            "noncanonical provisioning trust manifest"
-        );
-        let manifest: Manifest = serde_json::from_value(value)?;
+        let manifest: Manifest = parse_manifest(raw)?;
         ensure!(
             manifest.format == FORMAT,
             "unsupported provisioning trust format"
@@ -80,21 +80,39 @@ impl ReleaseTrust {
         let operator = pin(&manifest.operator)?;
         let key = VerifyingKey::from_bytes(&operator).context("invalid operator key")?;
         ensure!(!key.is_weak(), "weak operator key");
-        ensure!(
-            manifest.tools.len() == TOOLS.len()
-                && TOOLS
-                    .iter()
-                    .all(|(name, _)| manifest.tools.contains_key(*name)),
-            "unexpected provisioning tool set"
-        );
-        for digest in manifest.tools.values() {
-            pin(digest).context("invalid provisioning tool pin")?;
-        }
+        check_tools(&manifest.tools)?;
         Ok(Self {
             operator: manifest.operator,
             tools: manifest.tools,
         })
     }
+}
+
+fn parse_manifest<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T> {
+    ensure!((1..=MAX_BYTES).contains(&raw.len()), "invalid provisioning trust manifest size");
+    let body = raw.strip_suffix(b"\n").context("missing manifest terminator")?;
+    ensure!(body.is_ascii(), "non-ASCII provisioning trust manifest");
+    let mut value: serde_json::Value = serde_json::from_slice(body)?;
+    value.sort_all_objects();
+    ensure!(serde_json::to_vec(&value)? == body, "noncanonical provisioning trust manifest");
+    Ok(serde_json::from_value(value)?)
+}
+
+fn check_tools(tools: &BTreeMap<String, String>) -> Result<()> {
+    ensure!(tools.len() == TOOLS.len() && TOOLS.iter().all(|(name, _)| tools.contains_key(*name)),
+        "unexpected provisioning tool set");
+    for digest in tools.values() {
+        pin(digest).context("invalid provisioning tool pin")?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn verify_fresh_profile(root: &File, digest: [u8; 32], tools: &BTreeMap<String, String>) -> Result<()> {
+    let trust: FreshManifest = parse_manifest(&read_manifest(root, 0, true)?)?;
+    ensure!(trust.format == FRESH_FORMAT && pin(&trust.asp_profile_sha256)? == digest && &trust.tools == tools,
+        "fresh ASP profile differs from the measured OS provisioning trust");
+    check_tools(tools)
 }
 
 fn pin(value: &str) -> Result<[u8; 32]> {
@@ -146,6 +164,17 @@ pub(super) fn read_protected(
     readonly: bool,
     name: &str,
 ) -> Result<Vec<u8>> {
+    read_optional_protected(root, owner, readonly, name)?
+        .context("missing protected provisioning file")
+}
+
+/// Check the parent directories even when the optional file is absent.
+pub(super) fn read_optional_protected(
+    root: &File,
+    owner: u32,
+    readonly: bool,
+    name: &str,
+) -> Result<Option<Vec<u8>>> {
     let device = root.metadata()?.dev();
     check_directory(root, device, owner, readonly)?;
     let directory_flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
@@ -153,12 +182,16 @@ pub(super) fn read_protected(
     check_directory(&etc, device, owner, readonly)?;
     let actrium = File::from(openat(&etc, "actrium", directory_flags, Mode::empty())?);
     check_directory(&actrium, device, owner, readonly)?;
-    let mut file = File::from(openat(
+    let mut file = match openat(
         &actrium,
         name,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
-    )?);
+    ) {
+        Ok(file) => File::from(file),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let before = file.metadata()?;
     ensure!(
         before.is_file()
@@ -196,7 +229,7 @@ pub(super) fn read_protected(
             ),
         "provisioning trust manifest changed while reading"
     );
-    Ok(raw)
+    Ok(Some(raw))
 }
 
 #[cfg(test)]

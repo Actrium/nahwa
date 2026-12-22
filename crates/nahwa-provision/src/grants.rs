@@ -236,6 +236,7 @@ fn release_key() -> Result<VerifyingKey> {
 #[cfg(target_os = "linux")]
 pub(super) fn resume(raw: &[u8]) -> Result<()> {
     use crate::{boot, enrollment, registration};
+    crate::fresh::require_legacy()?;
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Resume {
@@ -285,6 +286,7 @@ pub(super) fn resume(raw: &[u8]) -> Result<()> {
 pub(super) fn verify_delivery(activate: bool) -> Result<()> {
     use crate::{boot, enrollment};
     use std::{fs, path::Path};
+    crate::fresh::require_legacy()?;
     let lock = fs::File::open("/run/actrium")?;
     lock.try_lock().context("pool provisioning busy")?;
     let state = fs::read(Path::new("/run/actrium/provision.state"))?;
@@ -331,6 +333,7 @@ pub(super) fn verify_delivery(activate: bool) -> Result<()> {
 pub(super) fn verify_broker(service: Uuid, expected: Option<&str>) -> Result<()> {
     use crate::{boot, enrollment};
     use std::path::Path;
+    crate::fresh::require_legacy()?;
     ensure!(uuid(&service.to_string()), "invalid Broker service");
     let root = Path::new("/data").join(format!("nahwa-{}", service.simple()));
     let (pool, agent) = enrollment::pool_identity(&root)?;
@@ -360,6 +363,7 @@ pub(super) fn verify_local(storage_only: bool) -> Result<()> {
     use crate::{boot, enrollment, release_trust::ReleaseTrust};
     use rustix::fs::{Mode, OFlags, openat};
     use std::{fs::File, io::Read, os::unix::fs::MetadataExt, path::Path};
+    crate::fresh::require_legacy()?;
     let root_path = Path::new("/run/actrium/authorization");
     let dir = File::from(openat(
         rustix::fs::CWD,

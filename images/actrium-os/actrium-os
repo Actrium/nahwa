@@ -125,21 +125,72 @@ def read_provision_operator(keys):
     return raw
 
 
+def read_fresh_asp_profile(keys):
+    path = keys / "fresh-asp-profile.json"
+    if not os.path.lexists(path):
+        return None
+    require(keys.resolve(strict=True) == keys.absolute(), "invalid fresh ASP profile directory")
+    require(stat.S_ISREG(path.lstat().st_mode), "invalid fresh ASP profile input")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                and 0 < before.st_size <= 16384 and before.st_uid in (0, os.geteuid())
+                and not before.st_mode & 0o022, "invalid fresh ASP profile input")
+        raw = stream.read(16385)
+        after = os.fstat(stream.fileno())
+        current = path.lstat()
+        require(len(raw) == before.st_size and before.st_ctime_ns == after.st_ctime_ns
+                and after.st_ctime_ns == current.st_ctime_ns
+                and os.path.samestat(after, current), "changed fresh ASP profile input")
+    return raw
+
+
+def fresh_asp_profile(keys):
+    raw = read_fresh_asp_profile(keys)
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
 def provision_operator(keys):
     raw = read_provision_operator(keys)
     return hashlib.sha256(raw).hexdigest() if raw is not None else None
 
 
-def check_release_operator(readback, release, keys, approved):
+def check_release_operator(readback, release, keys, approved, approved_fresh=None):
     """Compare the protected readback against the independently approved input."""
     from provision_media import public
     from verify import canonical
 
     raw = read_provision_operator(keys)
+    fresh_raw = read_fresh_asp_profile(keys)
+    require(not (raw is not None and fresh_raw is not None),
+            "cannot combine operator key and fresh ASP profile")
+    require(not (approved is not None and approved_fresh is not None),
+            "cannot approve both operator key and fresh ASP profile")
     trust = readback / "root/etc/actrium/provision-trust.json"
-    if approved is None:
-        require(raw is None and not os.path.lexists(trust), "unexpected provision trust")
+    fresh = readback / "root/etc/actrium/fresh-asp-profile.json"
+    if approved_fresh is not None:
+        require(raw is None and fresh_raw is not None
+                and hashlib.sha256(fresh_raw).hexdigest() == approved_fresh,
+                "fresh ASP profile input changed after approval")
+        for path in (trust, fresh):
+            md = path.lstat()
+            require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1 and 0 < md.st_size <= 65536
+                    and not md.st_mode & 0o022 and path.resolve(strict=True) == path.absolute(),
+                    "invalid fresh ASP trust readback")
+        manifest = canonical(trust)
+        desc = canonical(release / "release.json")
+        require(isinstance(manifest, dict) and manifest.get("format") == "nahwa.provision-trust/2"
+                and manifest.get("asp_profile_sha256") == approved_fresh
+                and digest(fresh) == approved_fresh
+                and desc.get("provision_trust_sha256") == digest(trust),
+                "provision trust differs from approved fresh ASP profile")
         return
+    if approved is None:
+        require(raw is None and fresh_raw is None
+                and not os.path.lexists(trust) and not os.path.lexists(fresh),
+                "unexpected provision trust")
+        return
+    require(fresh_raw is None and not os.path.lexists(fresh), "unexpected fresh ASP profile")
     require(raw is not None and hashlib.sha256(raw).hexdigest() == approved,
             "provision operator input changed after approval")
     md = trust.lstat()
@@ -163,8 +214,13 @@ def inventory(config):
     if "build" in config:
         b = config["build"]
         operator = provision_operator(b["keys"])
+        fresh = fresh_asp_profile(b["keys"])
+        require(not (operator is not None and fresh is not None),
+                "cannot combine operator key and fresh ASP profile")
         if operator is not None:
             pins["provision_operator"] = operator
+        if fresh is not None:
+            pins["fresh_asp_profile"] = fresh
         if "metadata_profile" in b:
             pins["metadata_profile"] = digest(b["metadata_profile"])
         seed = b["seed"]
@@ -369,7 +425,8 @@ def qualify(config, release, pin):
     def check(source, verified, raw):
         if "keys" in build:
             check_release_operator(verified, source, build["keys"],
-                                   config.get("digests", {}).get("provision_operator"))
+                                   config.get("digests", {}).get("provision_operator"),
+                                   config.get("digests", {}).get("fresh_asp_profile"))
         return boot(host, source, raw, build.get("keys"), build.get("metadata_profile"))
 
     if "build" in config:

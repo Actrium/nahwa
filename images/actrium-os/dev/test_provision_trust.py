@@ -13,10 +13,15 @@ from pathlib import Path
 
 from provision_media import public
 from stage import (
+    FRESH_ASP_PROFILE,
+    FRESH_ASP_PROFILE_FORMAT,
+    FRESH_ASP_PROFILE_INPUT,
     PROVISION_TOOLS,
     PROVISION_TRUST,
     PROVISION_TRUST_FORMAT,
+    PROVISION_TRUST_FORMAT_V2,
     check_provision_trust,
+    installed_provision_tools,
     stage_provision_trust,
 )
 from verify import verify_provision_trust
@@ -198,6 +203,62 @@ class ProvisionTrustTests(unittest.TestCase):
         os.link(file, self.base / "extra-hardlink")
         with self.assertRaisesRegex(ValueError, "tool"):
             self.stage()
+
+    def write_fresh_profile(self, *, tools=None):
+        profile = {
+            "agent_ca_pem": "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n",
+            "ca_pem": "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n",
+            "cpu_millis": 2000,
+            "format": FRESH_ASP_PROFILE_FORMAT,
+            "memory_bytes": 4 * 1024 * 1024 * 1024,
+            "network": None,
+            "port": 8443,
+            "provider": "pool.example",
+            "tools": installed_provision_tools(self.root, self.runtime) if tools is None else tools,
+        }
+        raw = (json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+        path = self.keys / FRESH_ASP_PROFILE_INPUT
+        path.write_bytes(raw)
+        path.chmod(0o644)
+        return path, raw
+
+    def test_fresh_asp_profile_stages_trust_v2_without_operator(self):
+        self.operator.unlink()
+        _, raw_profile = self.write_fresh_profile()
+        profile_digest = hashlib.sha256(raw_profile).hexdigest()
+        digest = self.stage()
+        trust_path = self.root / PROVISION_TRUST
+        profile_path = self.root / FRESH_ASP_PROFILE
+        manifest = json.loads(trust_path.read_bytes())
+        self.assertEqual(manifest["format"], PROVISION_TRUST_FORMAT_V2)
+        self.assertEqual(manifest["asp_profile_sha256"], profile_digest)
+        self.assertNotIn("operator", manifest)
+        self.assertEqual(profile_path.read_bytes(), raw_profile)
+        self.assertEqual(stat.S_IMODE(profile_path.stat().st_mode), 0o644)
+        self.assertEqual(check_provision_trust(self.root, self.runtime), digest)
+        release = {"provision_trust_sha256": digest}
+        inputs = {"os": {PROVISION_TRUST: digest, FRESH_ASP_PROFILE: profile_digest}}
+        verify_provision_trust(self.root, self.runtime, release, inputs)
+        with self.assertRaisesRegex(ValueError, "signed release"):
+            verify_provision_trust(self.root, self.runtime, release, {"os": {PROVISION_TRUST: digest}})
+        with self.assertRaisesRegex(ValueError, "signed release"):
+            verify_provision_trust(
+                self.root,
+                self.runtime,
+                release,
+                {"os": {PROVISION_TRUST: digest, FRESH_ASP_PROFILE: "0" * 64}},
+            )
+
+    def test_fresh_asp_profile_rejects_operator_mix_and_tampering(self):
+        self.write_fresh_profile()
+        with self.assertRaisesRegex(ValueError, "cannot combine"):
+            self.stage()
+        self.operator.unlink()
+        self.stage()
+        profile_path = self.root / FRESH_ASP_PROFILE
+        profile_path.write_bytes(profile_path.read_bytes() + b"\n")
+        with self.assertRaises(ValueError):
+            check_provision_trust(self.root, self.runtime)
 
 
 if __name__ == "__main__":

@@ -403,7 +403,7 @@ pub(super) fn prepare_promotion(e: &Enrollment, verified_external_leases: bool) 
     e.validate()?;
     ensure!(
         e.invitation.is_none()
-            && e.registration_profile.is_none()
+            && (e.registration_profile.is_none() || e.fresh_asp)
             && !e.service.is_nil()
             && e.storage_bytes > 0,
         "invalid promotion enrollment"

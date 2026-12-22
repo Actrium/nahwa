@@ -12,6 +12,7 @@ fn seed() -> Enrollment {
     .join("\n");
     Enrollment {
         registration_profile: None,
+        fresh_asp: false,
         service: Uuid::from_u128(1),
         provider: "pool.example".into(),
         port: 8443,

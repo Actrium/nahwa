@@ -11,6 +11,7 @@ pub enum Input {
     Seed(Vec<u8>),
     Registration(Vec<u8>),
     Recovery(Vec<u8>),
+    Fresh(Vec<u8>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,6 +68,12 @@ pub fn select(
         (Some(v), None) => Ok(Some(Input::Seed(v))),
         (None, Some(v)) if v.iter().all(u8::is_ascii_whitespace) => Ok(None),
         (None, Some(v)) => {
+            if v.len() <= crate::registration::MAX_REGISTRATION_BYTES
+                && serde_json::from_slice::<serde_json::Value>(&v)
+                    .is_ok_and(|obj| obj["format"] == crate::fresh::INPUT_FORMAT)
+            {
+                return Ok(Some(Input::Fresh(v)));
+            }
             if v.len() <= crate::registration::MAX_REGISTRATION_BYTES
                 && serde_json::from_slice::<serde_json::Value>(&v)
                     .is_ok_and(|obj| obj["format"] == crate::registration::FORMAT)

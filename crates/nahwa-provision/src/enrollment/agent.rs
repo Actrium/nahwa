@@ -44,6 +44,16 @@ pub(super) fn credentials(
     owner: (u32, u32),
     has_invitation: bool,
 ) -> Result<Option<Uuid>> {
+    Ok(credential_snapshot(root, owner, has_invitation)?.map(|snapshot| snapshot.issued.pool_id))
+}
+
+struct CredentialSnapshot {
+    issued: Issued,
+    key: Vec<u8>,
+    spki: Vec<u8>,
+}
+
+fn credential_snapshot(root: &Path, owner: (u32, u32), has_invitation: bool) -> Result<Option<CredentialSnapshot>> {
     let pinned = root.join("control/pool.id");
     let dir = root.join("agent/state");
     let record = dir.join("agent-enrollment.json");
@@ -98,7 +108,8 @@ pub(super) fn credentials(
     )?;
     let public = checked(SSL, &["x509", "-pubkey", "-noout"], cert)?;
     let public = checked(SSL, &["pkey", "-pubin", "-outform", "DER"], &public)?;
-    let actual = agent_public_key(&read(&key, owner, 0o600, 8192)?)?;
+    let key = read(&key, owner, 0o600, 8192)?;
+    let actual = agent_public_key(&key)?;
     ensure!(
         subject == format!("subject=CN={}\n", issued.pool_id).as_bytes() && public == actual,
         "mismatched Agent credentials"
@@ -107,8 +118,21 @@ pub(super) fn credentials(
         ensure!(has_invitation && exists(&pinned)?, "unapproved recovery");
         Ok(None)
     } else {
-        Ok(Some(issued.pool_id))
+        Ok(Some(CredentialSnapshot { issued, key, spki: actual }))
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn tls_identity(root: &Path, owner: (u32, u32)) -> Result<(Uuid, [u8; 32], reqwest::Identity)> {
+    let snapshot = credential_snapshot(root, owner, false)?.context("missing current pool identity")?;
+    let mut bundle = snapshot.key;
+    if !bundle.ends_with(b"\n") {
+        bundle.push(b'\n');
+    }
+    bundle.extend_from_slice(snapshot.issued.certificate.as_bytes());
+    let identity = reqwest::Identity::from_pem(&bundle)?;
+    bundle.fill(0);
+    Ok((snapshot.issued.pool_id, Sha256::digest(&snapshot.spki).into(), identity))
 }
 
 #[cfg(target_os = "linux")]
@@ -211,7 +235,7 @@ pub(super) fn migrate_credentials(
     volatile_root()?;
     ensure!(
         e.invitation.is_none()
-            && e.registration_profile.is_none()
+            && (e.registration_profile.is_none() || e.fresh_asp)
             && !e.service.is_nil()
             && e.storage_bytes > 0,
         "invalid promotion enrollment"

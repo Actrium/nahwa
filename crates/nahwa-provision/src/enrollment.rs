@@ -51,6 +51,8 @@ pub(super) struct Enrollment {
     pub service: Uuid,
     #[serde(skip)]
     pub(super) registration_profile: Option<[u8; 32]>,
+    #[serde(skip)]
+    pub(super) fresh_asp: bool,
     pub operator: String,
     pub invitation: Option<String>,
     pub(super) provider: String,
@@ -104,7 +106,9 @@ fn source_origin(origin: &str) -> bool {
     }
 }
 
-fn tool_pins<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+pub(super) fn tool_pins<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
     struct Pins;
     impl<'de> serde::de::Visitor<'de> for Pins {
         type Value = BTreeMap<String, String>;
@@ -181,6 +185,10 @@ impl Enrollment {
         &self,
         trust: &crate::release_trust::ReleaseTrust,
     ) -> Result<()> {
+        ensure!(
+            !self.fresh_asp,
+            "fresh registration has no Operator authority"
+        );
         trust.authorize(&self.operator, &self.tools)
     }
 
@@ -206,23 +214,33 @@ impl Enrollment {
 
     pub(super) fn validate(&self) -> Result<()> {
         let domain = &self.provider;
+        let fresh_storage = self.fresh_asp && !self.service.is_nil() && self.registration_profile.is_some()
+            && self.storage_bytes > 0 && self.invitation.is_none() && self.package_origin.is_none();
         ensure!(
             ((!self.service.is_nil() && self.registration_profile.is_none())
                 || (self.service.is_nil()
                     && self.registration_profile.is_some()
                     && self.storage_bytes == 0
                     && self.package_origin.is_none()
-                    && self.invitation.is_some()))
-                && pin(&self.operator)
+                    && self.invitation.is_some())
+                || fresh_storage)
+                && (if self.fresh_asp {
+                    self.operator.is_empty() && (fresh_storage || (self.service.is_nil()
+                        && self.registration_profile.is_some() && self.storage_bytes == 0))
+                } else {
+                    pin(&self.operator)
+                })
                 && self.invitation.as_deref().is_none_or(pin)
                 && certificate(&self.ca_pem)
                 && self.agent_ca_pem.as_deref().is_none_or(certificate),
             "invalid enrollment material"
         );
-        let mut operator = [0; 32];
-        hex::decode_to_slice(&self.operator, &mut operator)?;
-        let public = ed25519_dalek::VerifyingKey::from_bytes(&operator)?;
-        ensure!(!public.is_weak(), "weak operator key");
+        if !self.fresh_asp {
+            let mut operator = [0; 32];
+            hex::decode_to_slice(&self.operator, &mut operator)?;
+            let public = ed25519_dalek::VerifyingKey::from_bytes(&operator)?;
+            ensure!(!public.is_weak(), "weak operator key");
+        }
         ensure!(
             matches!(self.port, 8443 | 18443) && dns(domain),
             "invalid provider"
@@ -363,7 +381,7 @@ fn authority(e: &Enrollment) -> Result<()> {
 fn lock(e: &Enrollment) -> Result<File> {
     authority(e)?;
     ensure!(
-        e.registration_profile.is_none() && e.storage_bytes > 0,
+        (e.registration_profile.is_none() || (e.fresh_asp && !e.service.is_nil())) && e.storage_bytes > 0,
         "workload storage not authorized"
     );
     let volume = File::options()
@@ -464,6 +482,34 @@ pub(super) fn pool_identity(root: &Path) -> Result<(Uuid, [u8; 32])> {
     Ok((pool, Sha256::digest(public).into()))
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn fresh_tls_identity(root: &Path) -> Result<(Uuid, [u8; 32], reqwest::Identity)> {
+    agent::tls_identity(root, install::identity("asp-agent")?)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn read_fresh_volume_binding(root: &Path) -> Result<Vec<u8>> {
+    install::read(&root.join("control/fresh-volume.json"), (0, 0), 0o600, 8192)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn promote_fresh_storage(
+    e: &Enrollment, volume: &crate::volume::Volume, pool: Uuid, spki: &[u8; 32], binding: &[u8],
+) -> Result<()> {
+    let enrollment_lock = File::open(LIMITED)?;
+    enrollment_lock.try_lock().context("pool enrollment busy")?;
+    ensure!(e.fresh_asp && registered_pool()? == (pool, *spki), "fresh registration changed");
+    for unit in ["actrium-check.service", "actrium-h20.service"] {
+        checked("/usr/bin/systemctl", &["is-active", "--quiet", unit], &[])?;
+    }
+    let scope = format!("nahwa-{}", e.service.simple());
+    crate::volume::mount_fresh(volume, &scope, &e.binding()?)?;
+    let _volume = lock(e)?;
+    install::prepare_promotion(e, false)?;
+    install::exact(&e.root().join("control/fresh-volume.json"), binding, 0o600, 0, true)?;
+    agent::promote(e, pool, spki)
+}
+
 pub(super) fn prepare(e: &Enrollment, volume: &crate::volume::Volume) -> Result<()> {
     let _volume = lock(e)?;
     install::materialize(e, true, volume.whole())
@@ -494,6 +540,7 @@ pub(super) fn resume_storage(
     generation: u64,
 ) -> Result<()> {
     use crate::{boot, registration::storage_enrollment};
+    crate::fresh::require_legacy()?;
     let scope = storage.service_scope.context("missing original scope")?;
     let service = storage.service.context("missing Service")?;
     let e = storage_enrollment(service, storage.storage_bytes)?;
@@ -549,6 +596,7 @@ pub(super) fn promote_storage(
     spki: &[u8; 32],
     signed_grant: &[u8],
 ) -> Result<()> {
+    crate::fresh::require_legacy()?;
     let scope = storage
         .service_scope
         .context("missing signed volume scope")?;

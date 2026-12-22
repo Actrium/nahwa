@@ -23,6 +23,7 @@ mod packages;
 
 const LIMITED: &str = "/run/actrium/registration";
 const SPLIT_PROFILE: &str = "/run/actrium/registration-profile.json";
+const FRESH_PROFILE: &str = "/etc/actrium/fresh-asp-profile.json";
 
 struct Control {
     root: PathBuf,
@@ -78,7 +79,12 @@ impl Control {
 
 impl VmControl for Control {
     fn accepts_authorizations(&self) -> bool {
-        self.root == Path::new(LIMITED) || Path::new(SPLIT_PROFILE).exists()
+        !Path::new(FRESH_PROFILE).exists()
+            && (self.root == Path::new(LIMITED) || Path::new(SPLIT_PROFILE).exists())
+    }
+
+    fn accepts_direct_deployments(&self) -> bool {
+        self.root != Path::new(LIMITED) && Path::new(FRESH_PROFILE).exists()
     }
 
     fn stage_authorizations(

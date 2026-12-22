@@ -8,6 +8,8 @@ mod bootstrap_net;
 #[cfg(any(test, target_os = "linux"))]
 mod enrollment;
 #[cfg(any(test, target_os = "linux"))]
+mod fresh;
+#[cfg(any(test, target_os = "linux"))]
 mod grants;
 #[cfg(any(test, target_os = "linux"))]
 mod metadata;
@@ -28,6 +30,22 @@ fn main() -> std::process::ExitCode {
     let Some(cmd) = args.next() else {
         return std::process::ExitCode::FAILURE;
     };
+    if cmd == "verify-direct-deployment" && rustix::process::geteuid().is_root() {
+        let uuid = |arg: Option<std::ffi::OsString>| {
+            arg.and_then(|value| value.into_string().ok()).and_then(|value| uuid::Uuid::parse_str(&value).ok())
+        };
+        let service = uuid(args.next());
+        let operation = uuid(args.next());
+        let revision = args.next().and_then(|value| value.into_string().ok()).and_then(|value| value.parse::<u64>().ok());
+        if let (Some(service), Some(operation), Some(revision), None) = (service, operation, revision, args.next())
+            && let Ok(approval) = fresh::deployment_approval(service, operation, revision)
+        {
+            println!("{approval}");
+            return std::process::ExitCode::SUCCESS;
+        }
+        eprintln!("ACTRIUM_DIRECT_DEPLOYMENT_REJECTED");
+        return std::process::ExitCode::FAILURE;
+    }
     if (cmd == "verify-broker" || cmd == "verify-current") && rustix::process::geteuid().is_root() {
         let service = args
             .next()
@@ -67,6 +85,12 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     if cmd == "pool-identity" && rustix::process::geteuid().is_root() {
+        if let Ok(Some(_)) = fresh::load() {
+            return match fresh::public_boot_identity() {
+                Ok(identity) => { println!("{identity}"); std::process::ExitCode::SUCCESS }
+                Err(_) => std::process::ExitCode::FAILURE,
+            };
+        }
         return match enrollment::registered_pool() {
             Ok((pool, agent)) => {
                 println!(
@@ -80,6 +104,15 @@ fn main() -> std::process::ExitCode {
             }
             Err(_) => {
                 eprintln!("ACTRIUM_POOL_IDENTITY_UNAVAILABLE");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if cmd == "activate-fresh-volume" && rustix::process::geteuid().is_root() {
+        return match fresh::activate_volume() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(_) => {
+                eprintln!("ACTRIUM_FRESH_VOLUME_REJECTED");
                 std::process::ExitCode::FAILURE
             }
         };

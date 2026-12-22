@@ -1,7 +1,7 @@
 //! Only the broker snapshot and root-owned trust directory select a workload.
 use super::*;
 use actr_protocol::{app_profile::jcs, signed_json, verifier::compute::POLICY_VERSION};
-use asp_protocol::local::SignedRelease;
+use asp_protocol::{authorization::DirectDeploymentApproval, local::{Release, SignedRelease}};
 use nahwa_integrity::tree::trusted_file_digest;
 use serde::Deserialize;
 use std::{
@@ -171,11 +171,9 @@ pub(super) struct Boot {
     pub spec: crate::spec::Workload,
     pub client: Client,
     pub verifier: VerifyingKey,
-    pub deployment_signature: [u8; 64],
     pub asp: asp_protocol::Deployment,
     profile: Vec<u8>,
-    approval: SignedRelease,
-    signed_files: [[u8; 32]; 4],
+    approval: Approval,
     authority: CurrentAuthority,
 }
 fn read(path: &Path, limit: u64, secret: bool) -> Result<Vec<u8>> {
@@ -235,12 +233,101 @@ fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
 struct Approved {
     accounts: Accounts,
     deployment: Deployment,
-    deployment_signature: [u8; 64],
-    approval: SignedRelease,
+    approval: Approval,
     profile: Vec<u8>,
 }
 
-fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Result<Approved> {
+enum Approval {
+    Operator { release: Box<SignedRelease>, deployment_signature: [u8; 64], signed_files: [[u8; 32]; 4] },
+    Direct { approval: Box<DirectDeploymentApproval>, marker: [u8; 32] },
+}
+
+impl Approval {
+    fn release(&self) -> &Release {
+        match self {
+            Self::Operator { release, .. } => &release.release,
+            Self::Direct { approval, .. } => &approval.release,
+        }
+    }
+
+    fn check_local(&self, root: &Path, service: Uuid) -> Result<()> {
+        match self {
+            Self::Operator { signed_files, .. } => check_local_authorization(root, service, signed_files),
+            Self::Direct { marker, .. } => {
+                ensure!(hash_bytes(&read(&root.join("control/fresh-volume.json"), 8192, true)?) == *marker,
+                    "fresh volume binding changed");
+                Ok(())
+            }
+        }
+    }
+
+    fn check_online(&self, service: Uuid, operation: Uuid, revision: u64) -> Result<()> {
+        match self {
+            Self::Operator { signed_files, .. } => verify_current(service, &signed_files[1]),
+            Self::Direct { approval, .. } => {
+                ensure!(&direct_approval(service, operation, revision)? == approval.as_ref(),
+                    "direct deployment approval changed");
+                Ok(())
+            }
+        }
+    }
+}
+
+fn direct_approval(service: Uuid, operation: Uuid, revision: u64) -> Result<DirectDeploymentApproval> {
+    let output = Command::new("/usr/bin/timeout")
+        .args(["-k", "1", "4", "/usr/local/libexec/nahwa-provision", "verify-direct-deployment",
+               &service.to_string(), &operation.to_string(), &revision.to_string()])
+        .env_clear().stdin(Stdio::null()).stderr(Stdio::null()).output()?;
+    ensure!(output.status.success() && (1..=144 * 1024).contains(&output.stdout.len()),
+        "direct deployment approval unavailable");
+    Ok(serde_json::from_value(signed_json::parse(&output.stdout)?)?)
+}
+
+fn authorize_direct(root: &Path, service: Uuid, operation: Uuid, revision: u64, asp: &asp_protocol::Deployment) -> Result<Approved> {
+    let control = root.join("control");
+    let accounts: Accounts = decode(&control.join("accounts.json"))?;
+    accounts.validate()?;
+    ensure!(accounts.operator.is_empty(), "unexpected Operator configuration for fresh volume");
+    let marker = hash_bytes(&read(&control.join("fresh-volume.json"), 8192, true)?);
+    let approval = direct_approval(service, operation, revision)?;
+    let deployment = approval.deployment.clone();
+    ensure!(approval.matches_assignment(asp) && deployment.service == service
+        && deployment.generation != 0 && !asp.open_join && asp.generate_peer_acl,
+        "task differs from the current direct deployment approval");
+    let profile = asp.realm_profile.as_deref().context("missing signed Test App Profile")?.as_bytes().to_vec();
+    let document = parse_profile(&profile, asp)?;
+    approval.release.verify_selection(document.selection.as_ref().context("missing package selection")?)?;
+    let provider = String::from_utf8(read(&root.join("agent/provider"), 255, false)?)?;
+    let provider = provider.trim();
+    ensure!(
+        approval.release.audience == provider
+            && deployment
+                .realm
+                .split_once('@')
+                .is_some_and(|(_, domain)| domain == provider),
+        "direct deployment does not match the measured ASP provider"
+    );
+    Ok(Approved { accounts, deployment, profile, approval: Approval::Direct { approval: Box::new(approval), marker } })
+}
+
+fn parse_profile(raw: &[u8], asp: &asp_protocol::Deployment) -> Result<actr_protocol::app_profile::AppProfile> {
+    let document: actr_protocol::app_profile::AppProfile = serde_json::from_value(signed_json::parse(raw)?)?;
+    document.validate_fields(&asp.realm).map_err(anyhow::Error::msg)?;
+    let domain = actr_protocol::uri::parse_realm_name(&asp.realm)?;
+    ensure!(document.app.name == asp.realm && document.provider.id == domain.domain()
+        && document.app.status == actr_protocol::app_profile::AppStatus::Active
+        && document.policy.membership == actr_protocol::app_profile::MembershipMode::InviteOnly
+        && document.sequence == asp.profile_sequence, "unrelated App Profile");
+    Ok(document)
+}
+
+fn authorize(root: &Path, service: Uuid, operation: Uuid, revision: u64, asp: &asp_protocol::Deployment) -> Result<Approved> {
+    match Path::new("/etc/actrium/fresh-asp-profile.json").symlink_metadata() {
+        Ok(_) => return authorize_direct(root, service, operation, revision, asp),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let signed_files = signed_files(root)?;
     let control = root.join("control");
     let release = control.join("release");
     let c = release.symlink_metadata()?;
@@ -259,9 +346,6 @@ fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Resu
     deployment
         .verify(&operator, &deployment_signature, now)
         .map_err(anyhow::Error::msg)?;
-    let domain = actr_protocol::uri::parse_realm_name(&deployment.realm)?
-        .domain()
-        .to_owned();
     let approval: SignedRelease = decode(&release.join("approval.json"))?;
     let authorized = approval.verify(
         &operator,
@@ -290,24 +374,12 @@ fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Resu
             && r.policy == POLICY_VERSION,
         "unapproved assignment"
     );
-    let document: actr_protocol::app_profile::AppProfile =
-        serde_json::from_value(signed_json::parse(&profile)?)?;
-    document
-        .validate_fields(&asp.realm)
-        .map_err(anyhow::Error::msg)?;
+    let document = parse_profile(&profile, asp)?;
     let selection = document
         .selection
         .as_ref()
         .context("missing package selection")?;
     r.verify_selection(selection)?;
-    ensure!(
-        document.app.name == asp.realm
-            && document.provider.id == domain
-            && document.app.status == actr_protocol::app_profile::AppStatus::Active
-            && document.policy.membership == actr_protocol::app_profile::MembershipMode::InviteOnly
-            && document.sequence == asp.profile_sequence,
-        "unrelated App Profile"
-    );
     // This authenticates the operator's commitment, not the Realm signature.
     // Hyper and Loran must independently authenticate the Realm before use.
     authorized
@@ -317,34 +389,34 @@ fn authorize(root: &Path, service: Uuid, asp: &asp_protocol::Deployment) -> Resu
     Ok(Approved {
         accounts,
         deployment,
-        deployment_signature,
-        approval,
+        approval: Approval::Operator { release: Box::new(approval), deployment_signature, signed_files },
         profile,
     })
 }
 
 /// Presence is only a transfer hint. Every launch authenticates the full archive.
-pub(crate) fn cache_status(root: &Path, service: Uuid, raw: &[u8]) -> Result<bool> {
+pub(crate) fn cache_status(root: &Path, service: Uuid, operation: Uuid, revision: u64, raw: &[u8]) -> Result<bool> {
     let asp = serde_json::from_value(signed_json::parse(raw)?)?;
-    let files = signed_files(root)?;
-    let a = authorize(root, service, &asp)?;
-    check_current(root, service, &files)?;
-    package::incoming::present(root, a.deployment.archive, a.approval.release.size)
+    let a = authorize(root, service, operation, revision, &asp)?;
+    a.approval.check_local(root, service)?;
+    if matches!(a.approval, Approval::Operator { .. }) {
+        a.approval.check_online(service, operation, revision)?;
+        a.approval.check_local(root, service)?;
+    }
+    package::incoming::present(root, a.deployment.archive, a.approval.release().size)
 }
 
 impl Boot {
     pub(super) fn prepare(root: &Path, snapshot: &Path) -> Result<Self> {
         let (service, operation, revision, asp) = control::assignment(root, snapshot)?;
-        let files = signed_files(root)?;
         let Approved {
             accounts,
             deployment,
-            deployment_signature,
             approval,
             profile,
-        } = authorize(root, service, &asp)?;
+        } = authorize(root, service, operation, revision, &asp)?;
         let authority = CurrentAuthority::default();
-        authority.check(true, || Ok(()), || check_current(root, service, &files))?;
+        authority.check(true, || approval.check_local(root, service), || approval.check_online(service, operation, revision))?;
         let control = root.join("control");
         let key = SigningKey::from_bytes(
             read(&control.join("launcher.key"), 32, true)?
@@ -404,11 +476,9 @@ impl Boot {
             spec,
             profile,
             client,
-            deployment_signature,
             verifier,
             asp,
             approval,
-            signed_files: files,
             authority,
         })
     }
@@ -432,9 +502,9 @@ impl Boot {
                         && revision == self.revision,
                     "operation superseded"
                 );
-                check_local_authorization(&self.root, service, &self.signed_files)
+                self.approval.check_local(&self.root, service)
             },
-            || verify_current(self.deployment.service, &self.signed_files[1]),
+            || self.approval.check_online(self.deployment.service, self.operation, self.revision),
         )
     }
 

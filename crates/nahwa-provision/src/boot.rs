@@ -138,6 +138,8 @@ pub(super) fn freshness(dir: &Path, generation: u64, digest: &[u8; 32]) -> Resul
 }
 
 fn provision(phase: &mut &'static str) -> Result<&'static str> {
+    *phase = "fresh-profile";
+    let fresh = crate::fresh::load()?;
     *phase = "media";
     let Some(input) = crate::bootstrap::select(
         &crate::bootstrap::ConfigDriveProvider,
@@ -146,7 +148,24 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
     else {
         return Ok("unenrolled");
     };
+    if let Some(profile) = fresh {
+        let crate::bootstrap::Input::Fresh(bytes) = input else {
+            anyhow::bail!("fresh mode rejects legacy provisioning");
+        };
+        *phase = "fresh-root";
+        root_hash()?;
+        *phase = "fresh-registration";
+        let registration = profile.registration(&bytes)?;
+        enrollment::prepare_limited(&registration.enrollment)?;
+        *phase = "network";
+        registration.network.connect()?;
+        *phase = "fresh-enrollment";
+        enrollment::activate_limited(&registration.enrollment)?;
+        // No storage timer or workload authorization exists in this mode.
+        return Ok("registered-storage-offline");
+    }
     let bytes = match input {
+        crate::bootstrap::Input::Fresh(_) => anyhow::bail!("fresh mode is not enabled"),
         crate::bootstrap::Input::Registration(bytes) => {
             *phase = "registration-authority";
             let reg = crate::registration::verify(&bytes, &root_hash()?, now()?)?;

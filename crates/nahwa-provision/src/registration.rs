@@ -108,6 +108,7 @@ pub(super) fn storage_enrollment(service: Uuid, storage_bytes: u64) -> Result<En
     let enrollment = Enrollment {
         service,
         registration_profile: None,
+        fresh_asp: false,
         invitation: None,
         operator: trust.operator().into(),
         provider: profile.provider,
@@ -193,6 +194,7 @@ fn authenticate(
     let enrollment = Enrollment {
         service: Uuid::nil(),
         registration_profile: Some(profile_digest),
+        fresh_asp: false,
         invitation: Some(req.invitation),
         operator: trust.operator().to_owned(),
         provider: profile.provider,

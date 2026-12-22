@@ -15,12 +15,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Chosen by independent verifier configuration, never by the release itself.
+#[derive(Clone, Copy)]
+pub(super) enum TrustBinding {
+    Operator(VerifyingKey),
+    FreshAsp { profile_sha256: [u8; 32] },
+}
+
 /// Values obtained from the authenticated deployment and independently
 /// approved reference. The generation floor must survive verifier restarts.
 pub(super) struct Expected {
     pub reference_sha256: [u8; 32],
     pub inventory_sha256: [u8; 32],
-    pub operator: VerifyingKey,
+    pub trust: TrustBinding,
     /// UKI, kernel, load options, and initrd, in this order.
     pub boot_pins: [[u8; 48]; 4],
     pub minimum_generation: u64,
@@ -113,6 +120,14 @@ struct Attestation {
 struct ProvisionTrust {
     format: String,
     operator: String,
+    tools: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FreshAspProvisionTrust {
+    format: String,
+    asp_profile_sha256: String,
     tools: BTreeMap<String, String>,
 }
 
@@ -313,7 +328,10 @@ impl BaselinePolicy {
             expected.minimum_generation > 0
                 && expected.reference_sha256 != [0; 32]
                 && expected.inventory_sha256 != [0; 32]
-                && !expected.operator.is_weak()
+                && match expected.trust {
+                    TrustBinding::Operator(operator) => !operator.is_weak(),
+                    TrustBinding::FreshAsp { profile_sha256 } => profile_sha256 != [0; 32],
+                }
                 && expected.boot_pins.iter().all(|pin| *pin != [0; 48]),
             "missing independent approval"
         );
@@ -358,7 +376,10 @@ impl BaselinePolicy {
         let release_key = VerifyingKey::from_bytes(&digest::<32>(encoded)?)?;
         ensure!(
             !release_key.is_weak()
-                && release_key != expected.operator
+                && match expected.trust {
+                    TrustBinding::Operator(operator) => release_key != operator,
+                    TrustBinding::FreshAsp { .. } => true,
+                }
                 && hash_bytes(release_key.as_bytes())
                     == digest::<32>(&approval.release_key_sha256)?,
             "unapproved OS release key"
@@ -413,16 +434,31 @@ impl BaselinePolicy {
             hash_bytes(&manifest) == manifest_sha256,
             "unapproved provision trust manifest"
         );
-        let trust: ProvisionTrust = canonical(&manifest)?;
-        let operator = VerifyingKey::from_bytes(&digest::<32>(&trust.operator)?)?;
+        let tools = match expected.trust {
+            TrustBinding::Operator(expected_operator) => {
+                let trust: ProvisionTrust = canonical(&manifest)?;
+                let operator = VerifyingKey::from_bytes(&digest::<32>(&trust.operator)?)?;
+                ensure!(
+                    trust.format == "nahwa.provision-trust/1"
+                        && !operator.is_weak()
+                        && operator == expected_operator,
+                    "unapproved deployment operator"
+                );
+                trust.tools
+            }
+            TrustBinding::FreshAsp { profile_sha256 } => {
+                let trust: FreshAspProvisionTrust = canonical(&manifest)?;
+                ensure!(
+                    att.debug_enabled == Some(true)
+                        && trust.format == "nahwa.provision-trust/2"
+                        && digest::<32>(&trust.asp_profile_sha256)? == profile_sha256,
+                    "unapproved fresh ASP profile or non-debug release"
+                );
+                trust.tools
+            }
+        };
         ensure!(
-            trust.format == "nahwa.provision-trust/1"
-                && !operator.is_weak()
-                && operator == expected.operator,
-            "unapproved deployment operator"
-        );
-        ensure!(
-            trust.tools.get("actr") == Some(&att.runtime_binary_sha256),
+            tools.get("actr") == Some(&att.runtime_binary_sha256),
             "runtime executable differs from the signed OS release"
         );
         let inventory = read(&self.directory, "inventory.json", self.owner, 524288)?;
@@ -434,7 +470,7 @@ impl BaselinePolicy {
             calculated == digest::<32>(&wrapper.sha256)? && calculated == expected.inventory_sha256,
             "inventory digest differs from deployment"
         );
-        verify_inventory(&trust, &wrapper.inventory)?;
+        verify_inventory(&tools, &wrapper.inventory)?;
 
         ensure!(
             read(&self.directory, "approval.json", self.owner, 8192)? == approval_raw
@@ -458,7 +494,7 @@ impl BaselinePolicy {
     }
 }
 
-fn verify_inventory(trust: &ProvisionTrust, inventory: &Inventory) -> Result<()> {
+fn verify_inventory(trusted_tools: &BTreeMap<String, String>, inventory: &Inventory) -> Result<()> {
     let roles = [
         "actr",
         "agent/actr",
@@ -473,14 +509,13 @@ fn verify_inventory(trust: &ProvisionTrust, inventory: &Inventory) -> Result<()>
         "nvat/usr/lib/x86_64-linux-gnu/libnvat.so.2",
     ];
     ensure!(
-        trust.tools.len() == roles.len()
+        trusted_tools.len() == roles.len()
             && inventory.tools.len() == roles.len() + 1
             && inventory.tools.contains_key("cdi.json"),
         "incomplete or unexpected host tool inventory"
     );
     for name in roles {
-        let pin = trust
-            .tools
+        let pin = trusted_tools
             .get(name)
             .context("missing approved host tool")?;
         digest::<32>(pin)?;
@@ -648,7 +683,7 @@ mod tests {
                 expected: Expected {
                     reference_sha256: reference,
                     inventory_sha256,
-                    operator: operator.verifying_key(),
+                    trust: TrustBinding::Operator(operator.verifying_key()),
                     boot_pins: boots,
                     minimum_generation: 1,
                 },
@@ -749,7 +784,10 @@ mod tests {
                 )?,
                 3 => f.expected.boot_pins[2][0] ^= 1,
                 4 => f.expected.reference_sha256[0] ^= 1,
-                5 => f.expected.operator = SigningKey::from_bytes(&[25; 32]).verifying_key(),
+                5 => {
+                    f.expected.trust =
+                        TrustBinding::Operator(SigningKey::from_bytes(&[25; 32]).verifying_key())
+                }
                 6 => f.expected.inventory_sha256[0] ^= 1,
                 _ => unreachable!(),
             }

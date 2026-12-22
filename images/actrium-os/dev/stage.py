@@ -237,6 +237,9 @@ ELF_INPUTS = (
 PROBE = "usr/local/libexec/actrium-profiles"
 
 PROVISION_TRUST = "etc/actrium/provision-trust.json"
+FRESH_ASP_PROFILE = "etc/actrium/fresh-asp-profile.json"
+FRESH_ASP_PROFILE_INPUT = "fresh-asp-profile.json"
+FRESH_ASP_PROFILE_FORMAT = "actrium.fresh-asp-profile/1"
 PROVISION_TOOLS = {
     "actr": ("runtime", "bin/actr"),
     "agent/actr": ("root", "opt/actr/agent/actr"),
@@ -251,6 +254,7 @@ PROVISION_TOOLS = {
     "nvat/usr/lib/x86_64-linux-gnu/libnvat.so.2": ("root", NVAT),
 }
 PROVISION_TRUST_FORMAT = "nahwa.provision-trust/1"
+PROVISION_TRUST_FORMAT_V2 = "nahwa.provision-trust/2"
 
 
 def check_pins(pins):
@@ -327,46 +331,90 @@ def guest_assets():
     return assets
 
 
-def read_provision_trust(tree):
-    """Parse the exact optional manifest stored in the verified OS root."""
-    path = tree / PROVISION_TRUST
-    if not os.path.lexists(path):
-        return None
+def _read_canonical_json(path, *, limit, description, allowed_uids, required_mode=None):
     parent = path.parent.lstat()
     md = path.lstat()
     require(path.parent.resolve(strict=True) == path.parent.absolute()
-            and stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.geteuid()
+            and stat.S_ISDIR(parent.st_mode) and parent.st_uid in allowed_uids
             and not parent.st_mode & 0o022
             and path.resolve(strict=True) == path.absolute()
-            and stat.S_ISREG(md.st_mode) and stat.S_IMODE(md.st_mode) == 0o644
-            and md.st_nlink == 1 and md.st_uid == os.geteuid()
-            and 0 < md.st_size <= 16384, "invalid provisioning trust manifest")
+            and stat.S_ISREG(md.st_mode)
+            and (required_mode is None or stat.S_IMODE(md.st_mode) == required_mode)
+            and not md.st_mode & 0o022
+            and md.st_nlink == 1 and md.st_uid in allowed_uids
+            and 0 < md.st_size <= limit, f"invalid {description}")
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
         opened = os.fstat(src.fileno())
-        require(os.path.samestat(md, opened), "changed provisioning trust manifest")
-        raw = src.read(16385)
+        require(os.path.samestat(md, opened), f"changed {description}")
+        raw = src.read(limit + 1)
         after = os.fstat(src.fileno())
         require(len(raw) == opened.st_size and opened.st_ctime_ns == after.st_ctime_ns
                 and os.path.samestat(after, path.lstat()),
-                "changed provisioning trust manifest")
+                f"changed {description}")
     try:
         value = json.loads(raw)
         canonical = (json.dumps(value, sort_keys=True, separators=(",", ":"),
                                 allow_nan=False, ensure_ascii=True) + "\n").encode("ascii")
     except (ValueError, UnicodeError, TypeError) as error:
-        raise ValueError("invalid provisioning trust manifest") from error
-    require(raw == canonical and isinstance(value, dict)
-            and set(value) == {"format", "operator", "tools"}
-            and value["format"] == PROVISION_TRUST_FORMAT
-            and isinstance(value["operator"], str)
-            and re.fullmatch("[a-f0-9]{64}", value["operator"])
-            and value["operator"] != "0" * 64
-            and isinstance(value["tools"], dict)
-            and set(value["tools"]) == set(PROVISION_TOOLS)
+        raise ValueError(f"invalid {description}") from error
+    require(raw == canonical and isinstance(value, dict), f"invalid {description}")
+    return raw, value
+
+
+def _check_provision_tool_map(tools, description):
+    require(isinstance(tools, dict)
+            and set(tools) == set(PROVISION_TOOLS)
             and all(isinstance(pin, str) and re.fullmatch("[a-f0-9]{64}", pin)
-                    and pin != "0" * 64 for pin in value["tools"].values())
-            and len(set(value["tools"].values())) == len(PROVISION_TOOLS),
-            "invalid provisioning trust manifest")
+                    and pin != "0" * 64 for pin in tools.values())
+            and len(set(tools.values())) == len(PROVISION_TOOLS),
+            f"invalid {description}")
+
+
+def read_fresh_asp_profile(path, *, allowed_uids=None, required_mode=None):
+    """Parse a canonical fresh ASP profile without modifying it."""
+    if not os.path.lexists(path):
+        return None
+    uids = (os.geteuid(),) if allowed_uids is None else allowed_uids
+    raw, value = _read_canonical_json(
+        path,
+        limit=16384,
+        description="fresh ASP profile",
+        allowed_uids=uids,
+        required_mode=required_mode,
+    )
+    require(value.get("format") == FRESH_ASP_PROFILE_FORMAT, "invalid fresh ASP profile")
+    _check_provision_tool_map(value.get("tools"), "fresh ASP profile")
+    return raw, value
+
+
+def read_provision_trust(tree):
+    """Parse the exact optional manifest stored in the verified OS root."""
+    path = tree / PROVISION_TRUST
+    if not os.path.lexists(path):
+        return None
+    _, value = _read_canonical_json(
+        path,
+        limit=16384,
+        description="provisioning trust manifest",
+        allowed_uids=(os.geteuid(),),
+        required_mode=0o644,
+    )
+    fmt = value.get("format")
+    if fmt == PROVISION_TRUST_FORMAT:
+        require(set(value) == {"format", "operator", "tools"}
+                and isinstance(value["operator"], str)
+                and re.fullmatch("[a-f0-9]{64}", value["operator"])
+                and value["operator"] != "0" * 64,
+                "invalid provisioning trust manifest")
+    elif fmt == PROVISION_TRUST_FORMAT_V2:
+        require(set(value) == {"format", "asp_profile_sha256", "tools"}
+                and isinstance(value["asp_profile_sha256"], str)
+                and re.fullmatch("[a-f0-9]{64}", value["asp_profile_sha256"])
+                and value["asp_profile_sha256"] != "0" * 64,
+                "invalid provisioning trust manifest")
+    else:
+        raise ValueError("invalid provisioning trust manifest")
+    _check_provision_tool_map(value.get("tools"), "provisioning trust manifest")
     return value
 
 
@@ -394,13 +442,39 @@ def installed_provision_tools(tree, runtime):
 
 
 def stage_provision_trust(tree, runtime, keys):
-    """Commit the reviewed public key and installed tool bytes into the OS root."""
+    """Commit the reviewed trust input and installed tool bytes into the OS root."""
     from provision_media import public
 
     target = tree / PROVISION_TRUST
+    fresh_target = tree / FRESH_ASP_PROFILE
     key = keys / "provision-operator.pub"
-    require(not os.path.lexists(target), "unexpected provisioning trust manifest")
-    if not os.path.lexists(key):
+    fresh_input = keys / FRESH_ASP_PROFILE_INPUT
+    require(not os.path.lexists(target) and not os.path.lexists(fresh_target),
+            "unexpected provisioning trust manifest")
+    has_operator = os.path.lexists(key)
+    has_fresh = os.path.lexists(fresh_input)
+    require(not (has_operator and has_fresh),
+            "cannot combine operator key and fresh ASP profile")
+    if has_fresh:
+        raw_profile, profile = read_fresh_asp_profile(
+            fresh_input, allowed_uids=(0, os.geteuid())
+        )
+        parent = target.parent.lstat()
+        require(target.parent.resolve(strict=True) == target.parent.absolute()
+                and stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.geteuid()
+                and not parent.st_mode & 0o022,
+                "unsafe provisioning trust directory")
+        tools = installed_provision_tools(tree, runtime)
+        require(profile["tools"] == tools,
+                "fresh ASP profile does not match installed tools")
+        save(fresh_target, raw_profile.decode("ascii"), 0o644)
+        document(target, {
+            "asp_profile_sha256": hashlib.sha256(raw_profile).hexdigest(),
+            "format": PROVISION_TRUST_FORMAT_V2,
+            "tools": tools,
+        })
+        return check_provision_trust(tree, runtime)
+    if not has_operator:
         return None
     md = key.lstat()
     require(key.resolve(strict=True) == key.absolute() and stat.S_ISREG(md.st_mode)
@@ -438,8 +512,21 @@ def stage_provision_trust(tree, runtime, keys):
 def check_provision_trust(tree, runtime):
     """Recompute all installed digests from independently read filesystem trees."""
     manifest = read_provision_trust(tree)
+    fresh_path = tree / FRESH_ASP_PROFILE
     if manifest is None:
+        require(not os.path.lexists(fresh_path), "unexpected fresh ASP profile")
         return None
+    if manifest["format"] == PROVISION_TRUST_FORMAT_V2:
+        fresh = read_fresh_asp_profile(fresh_path, required_mode=0o644)
+        require(fresh is not None, "missing fresh ASP profile")
+        raw_profile, profile = fresh
+        require(hashlib.sha256(raw_profile).hexdigest() == manifest["asp_profile_sha256"],
+                "fresh ASP profile digest mismatch")
+        tools = installed_provision_tools(tree, runtime)
+        require(manifest["tools"] == tools and profile["tools"] == tools,
+                "provisioning trust does not match installed tools")
+        return digest(tree / PROVISION_TRUST)
+    require(not os.path.lexists(fresh_path), "unexpected fresh ASP profile")
     from provision_media import public
 
     release_key = tree / "etc/actrium/runtime.pub"
@@ -459,6 +546,8 @@ def provision_inputs(tree):
     trust = read_provision_trust(tree)
     if trust is not None:
         assets[PROVISION_TRUST] = ((tree / PROVISION_TRUST).read_text(encoding="ascii"), 0o644)
+        if trust["format"] == PROVISION_TRUST_FORMAT_V2:
+            assets[FRESH_ASP_PROFILE] = ((tree / FRESH_ASP_PROFILE).read_text(encoding="ascii"), 0o644)
     extra = HERE.parent / "mkosi/assembly/mkosi.extra"
     for rel in ("etc/tmpfiles.d/actrium.conf", "etc/fstab"):
         assets[rel] = ((extra / rel).read_text(), 0o644)
