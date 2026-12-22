@@ -23,6 +23,7 @@ struct Binding {
     filesystem_uuid: Uuid,
     partition_uuid: Uuid,
     bytes: u64,
+    free_bytes: u64,
 }
 
 struct BootIdentity {
@@ -112,7 +113,7 @@ pub(crate) fn activate_volume() -> Result<()> {
             && binding.rootfs_sha256 == identity.rootfs && binding.host_identity_sha256 == identity.host
             && !binding.service_id.is_nil(), "ASP volume approval does not match this boot");
     let record = serde_json::to_vec(&binding)?;
-    let free_bytes = binding.bytes.saturating_sub(binding.bytes / 16);
+    let free_bytes = binding.free_bytes;
     let volume = crate::volume::Volume::fresh_partition(
         binding.filesystem_uuid,
         binding.partition_uuid,
