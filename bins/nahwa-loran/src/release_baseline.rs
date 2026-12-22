@@ -38,7 +38,6 @@ pub(super) struct Snapshot {
     pub generation: u64,
     pub version: String,
     pub statement_sha256: [u8; 32],
-    pub debug_enabled: Option<bool>,
     pub manifest_sha256: [u8; 32],
     pub manifest: Vec<u8>,
     pub inventory: Vec<u8>,
@@ -101,7 +100,6 @@ struct Attestation {
     platform: String,
     profile: String,
     admission: String,
-    debug_enabled: Option<bool>,
     os_release_sha256: String,
     image_sha256: String,
     rootfs_verity_sha256: String,
@@ -118,14 +116,6 @@ struct Attestation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProvisionTrust {
-    format: String,
-    operator: String,
-    tools: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FreshAspProvisionTrust {
     format: String,
     asp_profile_sha256: String,
     tools: BTreeMap<String, String>,
@@ -435,24 +425,15 @@ impl BaselinePolicy {
             "unapproved provision trust manifest"
         );
         let tools = match expected.trust {
-            TrustBinding::Operator(expected_operator) => {
-                let trust: ProvisionTrust = canonical(&manifest)?;
-                let operator = VerifyingKey::from_bytes(&digest::<32>(&trust.operator)?)?;
-                ensure!(
-                    trust.format == "nahwa.provision-trust/1"
-                        && !operator.is_weak()
-                        && operator == expected_operator,
-                    "unapproved deployment operator"
-                );
-                trust.tools
+            TrustBinding::Operator(_) => {
+                anyhow::bail!("legacy operator provision trust is no longer supported");
             }
             TrustBinding::FreshAsp { profile_sha256 } => {
-                let trust: FreshAspProvisionTrust = canonical(&manifest)?;
+                let trust: ProvisionTrust = canonical(&manifest)?;
                 ensure!(
-                    att.debug_enabled == Some(true)
-                        && trust.format == "nahwa.provision-trust/2"
+                    trust.format == "nahwa.provision-trust/1"
                         && digest::<32>(&trust.asp_profile_sha256)? == profile_sha256,
-                    "unapproved fresh ASP profile or non-debug release"
+                    "unapproved fresh ASP profile"
                 );
                 trust.tools
             }
@@ -486,7 +467,6 @@ impl BaselinePolicy {
             generation: approval.generation,
             version: approval.os_version,
             statement_sha256: hash_bytes(&statement),
-            debug_enabled: att.debug_enabled,
             manifest_sha256,
             manifest,
             inventory,
@@ -617,7 +597,6 @@ mod tests {
                 fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
             }
             let signer = SigningKey::from_bytes(&[23; 32]);
-            let operator = SigningKey::from_bytes(&[24; 32]);
             let tools = [
                 "actr",
                 "agent/actr",
@@ -634,9 +613,10 @@ mod tests {
             .into_iter()
             .map(|name| (name.to_string(), pin(name)))
             .collect::<BTreeMap<_, _>>();
+            let profile_sha256 = [24u8; 32];
             let manifest = json!({
                 "format":"nahwa.provision-trust/1",
-                "operator":hex::encode(operator.verifying_key().as_bytes()),
+                "asp_profile_sha256":hex::encode(profile_sha256),
                 "tools":tools,
             });
             let mut actual_tools = tools.clone();
@@ -683,7 +663,7 @@ mod tests {
                 expected: Expected {
                     reference_sha256: reference,
                     inventory_sha256,
-                    trust: TrustBinding::Operator(operator.verifying_key()),
+                    trust: TrustBinding::FreshAsp { profile_sha256 },
                     boot_pins: boots,
                     minimum_generation: 1,
                 },
@@ -785,8 +765,9 @@ mod tests {
                 3 => f.expected.boot_pins[2][0] ^= 1,
                 4 => f.expected.reference_sha256[0] ^= 1,
                 5 => {
-                    f.expected.trust =
-                        TrustBinding::Operator(SigningKey::from_bytes(&[25; 32]).verifying_key())
+                    f.expected.trust = TrustBinding::FreshAsp {
+                        profile_sha256: [25; 32],
+                    }
                 }
                 6 => f.expected.inventory_sha256[0] ^= 1,
                 _ => unreachable!(),

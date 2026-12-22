@@ -52,7 +52,7 @@ class ProbeTests(unittest.TestCase):
             cli["provision_operator"](keys)
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL required")
-    def test_release_readback_binds_the_reviewed_operator_input(self):
+    def test_release_readback_binds_the_reviewed_fresh_profile_and_rejects_operator(self):
         keys = self.root / "keys"
         keys.mkdir(mode=0o700)
         private = probe.new_key(keys / "fixture.pem")
@@ -69,17 +69,29 @@ class ProbeTests(unittest.TestCase):
         release.mkdir()
         document(release / "release.json", {"provision_trust_sha256": digest(trust)})
         check = cli["check_release_operator"]
-        check(readback, release, keys, approved)
+        with self.assertRaisesRegex(ValueError, "no longer supported"):
+            check(readback, release, keys, approved)
         with self.assertRaisesRegex(ValueError, "unexpected provision trust"):
             check(readback, release, keys, None)
+        public.unlink()
+        fresh = keys / "fresh-asp-profile.json"
+        fresh.write_bytes(b'{"format":"actrium.fresh-asp-profile/1"}\n')
+        fresh.chmod(0o644)
+        approved_fresh = cli["fresh_asp_profile"](keys)
+        rb_fresh = readback / "root/etc/actrium/fresh-asp-profile.json"
+        rb_fresh.write_bytes(fresh.read_bytes())
+        rb_fresh.chmod(0o644)
+        document(trust, {"asp_profile_sha256": approved_fresh, "format": "nahwa.provision-trust/1",
+                         "tools": {}})
+        document(release / "release.json", {"provision_trust_sha256": digest(trust)})
+        check(readback, release, keys, None, approved_fresh)
         with self.assertRaisesRegex(ValueError, "input changed"):
-            check(readback, release, keys, "0" * 64)
-        other = probe.new_key(keys / "other.pem")
-        document(trust, {"format": "nahwa.provision-trust/1", "operator": media.public_hex(other),
+            check(readback, release, keys, None, "0" * 64)
+        document(trust, {"asp_profile_sha256": "0" * 64, "format": "nahwa.provision-trust/1",
                          "tools": {}})
         document(release / "release.json", {"provision_trust_sha256": digest(trust)})
         with self.assertRaisesRegex(ValueError, "differs"):
-            check(readback, release, keys, approved)
+            check(readback, release, keys, None, approved_fresh)
 
     def test_qemu_runs_signed_and_metadata_probes_only_with_a_fixture_key(self):
         release = self.root / "release"

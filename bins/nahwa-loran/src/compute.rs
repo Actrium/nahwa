@@ -178,11 +178,7 @@ pub(super) async fn serve(
                 approval.deployment == deployment
                     && profile_sha256 != [0; 32]
                     && release_baseline.is_some()
-                    && approval.release.audience == asp_audience
-                    && deployment
-                        .realm
-                        .split_once('@')
-                        .is_some_and(|(_, domain)| domain == asp_audience),
+                    && approval.release.audience == asp_audience,
                 "unapproved direct Test deployment"
             );
             (DeploymentAuthorization::DirectTest { approval: Box::new(approval), bootstrap_profile_sha256: profile_sha256 },

@@ -179,7 +179,7 @@ def check_release_operator(readback, release, keys, approved, approved_fresh=Non
                     "invalid fresh ASP trust readback")
         manifest = canonical(trust)
         desc = canonical(release / "release.json")
-        require(isinstance(manifest, dict) and manifest.get("format") == "nahwa.provision-trust/2"
+        require(isinstance(manifest, dict) and manifest.get("format") == "nahwa.provision-trust/1"
                 and manifest.get("asp_profile_sha256") == approved_fresh
                 and digest(fresh) == approved_fresh
                 and desc.get("provision_trust_sha256") == digest(trust),
@@ -190,19 +190,7 @@ def check_release_operator(readback, release, keys, approved, approved_fresh=Non
                 and not os.path.lexists(trust) and not os.path.lexists(fresh),
                 "unexpected provision trust")
         return
-    require(fresh_raw is None and not os.path.lexists(fresh), "unexpected fresh ASP profile")
-    require(raw is not None and hashlib.sha256(raw).hexdigest() == approved,
-            "provision operator input changed after approval")
-    md = trust.lstat()
-    require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1 and 0 < md.st_size <= 65536
-            and not md.st_mode & 0o022 and trust.resolve(strict=True) == trust.absolute(),
-            "invalid provision trust readback")
-    manifest = canonical(trust)
-    desc = canonical(release / "release.json")
-    require(isinstance(manifest, dict) and manifest.get("format") == "nahwa.provision-trust/1"
-            and manifest.get("operator") == public(raw).hex()
-            and desc.get("provision_trust_sha256") == digest(trust),
-            "provision trust differs from approved operator")
+    raise ValueError("legacy provision-operator.pub is no longer supported; use fresh-asp-profile.json")
 
 
 def inventory(config):

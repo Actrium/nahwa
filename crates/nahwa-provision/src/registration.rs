@@ -97,33 +97,8 @@ pub(super) fn verify(input: &[u8], rootfs: &str, now: u64) -> Result<Registratio
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn storage_enrollment(service: Uuid, storage_bytes: u64) -> Result<Enrollment> {
-    let profile: Profile = serde_json::from_slice(&crate::enrollment::read_active_profile()?)?;
-    ensure!(
-        profile.format == "actrium.pool-profile/1" && storage_bytes > 0,
-        "invalid measured storage profile"
-    );
-    profile.network.validate()?;
-    let trust = ReleaseTrust::load()?;
-    let enrollment = Enrollment {
-        service,
-        registration_profile: None,
-        fresh_asp: false,
-        invitation: None,
-        operator: trust.operator().into(),
-        provider: profile.provider,
-        port: profile.port,
-        ca_pem: profile.ca_pem,
-        agent_ca_pem: Some(profile.agent_ca_pem),
-        package_origin: None,
-        package_ca_pem: None,
-        cpu_millis: profile.cpu_millis,
-        memory_bytes: profile.memory_bytes,
-        storage_bytes,
-        tools: trust.tools().clone(),
-    };
-    enrollment.validate()?;
-    Ok(enrollment)
+pub(super) fn storage_enrollment(_service: Uuid, _storage_bytes: u64) -> Result<Enrollment> {
+    anyhow::bail!("legacy operator provisioning is no longer supported")
 }
 
 fn canonical<T: for<'a> Deserialize<'a> + Serialize>(bytes: &[u8]) -> Result<T> {
@@ -136,87 +111,13 @@ fn canonical<T: for<'a> Deserialize<'a> + Serialize>(bytes: &[u8]) -> Result<T> 
 }
 
 fn authenticate(
-    input: &[u8],
-    profile: &[u8],
-    rootfs: &str,
-    now: u64,
-    trust: &ReleaseTrust,
+    _input: &[u8],
+    _profile: &[u8],
+    _rootfs: &str,
+    _now: u64,
+    _trust: &ReleaseTrust,
 ) -> Result<Registration> {
-    ensure!(
-        input.len() <= MAX_REGISTRATION_BYTES && (1..=16 * 1024).contains(&profile.len()),
-        "oversized pool registration"
-    );
-    let envelope: Envelope = canonical(input)?;
-    ensure!(envelope.format == FORMAT, "invalid registration format");
-    ensure!(
-        envelope
-            .profile
-            .as_deref()
-            .is_none_or(|encoded| STANDARD.encode(profile) == encoded),
-        "inline profile differs from approved registration profile"
-    );
-    let payload = STANDARD.decode(&envelope.payload)?;
-    ensure!(
-        payload.len() <= 4096 && STANDARD.encode(&payload) == envelope.payload,
-        "invalid registration payload"
-    );
-    let sig = hex::decode(&envelope.signature)?;
-    ensure!(
-        hex::encode(&sig) == envelope.signature,
-        "invalid signature encoding"
-    );
-    let key = VerifyingKey::from_bytes(
-        &hex::decode(trust.operator())?
-            .try_into()
-            .ok()
-            .context("invalid operator")?,
-    )?;
-    key.verify_strict(&payload, &Signature::from_slice(&sig)?)?;
-    let req: Request = canonical(&payload)?;
-    let profile_digest: [u8; 32] = Sha256::digest(profile).into();
-    ensure!(
-        req.format == FORMAT
-            && req.rootfs == rootfs
-            && req.profile == hex::encode(profile_digest)
-            && req.generation > 0
-            && req.issued_ms > 0
-            && (req.issued_ms..req.expires_ms).contains(&now)
-            && req.expires_ms - req.issued_ms <= WINDOW_MS,
-        "unapproved pool registration"
-    );
-    let profile_bytes = profile.to_vec();
-    let profile: Profile = serde_json::from_slice(profile)?;
-    ensure!(
-        profile.format == "actrium.pool-profile/1",
-        "unknown registration profile"
-    );
-    profile.network.validate()?;
-    let enrollment = Enrollment {
-        service: Uuid::nil(),
-        registration_profile: Some(profile_digest),
-        fresh_asp: false,
-        invitation: Some(req.invitation),
-        operator: trust.operator().to_owned(),
-        provider: profile.provider,
-        port: profile.port,
-        ca_pem: profile.ca_pem,
-        agent_ca_pem: Some(profile.agent_ca_pem),
-        package_origin: None,
-        package_ca_pem: None,
-        cpu_millis: profile.cpu_millis,
-        memory_bytes: profile.memory_bytes,
-        storage_bytes: 0,
-        tools: trust.tools().clone(),
-    };
-    enrollment.validate()?;
-    Ok(Registration {
-        enrollment,
-        network: profile.network,
-        generation: req.generation,
-        digest: Sha256::digest(input).into(),
-        profile: profile_bytes,
-        expires_ms: req.expires_ms,
-    })
+    anyhow::bail!("legacy operator provisioning is no longer supported")
 }
 
 /// The endpoint and CA bundle are committed by the operator's Storage Grant.
@@ -247,77 +148,32 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn registration_cannot_request_storage_or_change_the_measured_profile() -> Result<()> {
-        let key = SigningKey::from_bytes(&[7; 32]);
+    fn legacy_operator_registration_is_rejected() -> Result<()> {
         let tools: BTreeMap<_, _> = TOOLS
             .iter()
             .enumerate()
             .map(|(index, (name, _))| (*name, hex::encode([index as u8 + 1; 32])))
             .collect();
-        let trust = ReleaseTrust::parse(
-            format!(
-                "{}\n",
-                json!({
-                    "format":"nahwa.provision-trust/1",
-                    "operator":hex::encode(key.verifying_key().as_bytes()),
-                    "tools":tools,
-                })
-            )
-            .as_bytes(),
-        )?;
-        let cert = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n";
-        let profile = serde_json::to_vec(&json!({
-            "format":"actrium.pool-profile/1", "provider":"pool.example.org", "port":8443,
-            "ca_pem":cert, "agent_ca_pem":cert, "cpu_millis":500, "memory_bytes":8192,
-            "network":{"mac":"auto","dns":"192.0.2.1","ntp":"192.0.2.2"},
-        }))?;
-        let pack = |body: &serde_json::Value| -> Result<Vec<u8>> {
-            let body = serde_json::to_vec(body)?;
-            Ok(serde_json::to_vec(&Envelope {
-                format: FORMAT.into(),
-                payload: STANDARD.encode(&body),
-                profile: None,
-                signature: hex::encode(key.sign(&body).to_bytes()),
-            })?)
-        };
-        let rootfs = "01".repeat(32);
-        let mut req = json!({
-            "expires_ms":900, "format":FORMAT, "generation":1, "invitation":"02".repeat(32),
-            "issued_ms":100, "profile":hex::encode(Sha256::digest(&profile)), "rootfs":rootfs,
+        let mut legacy = serde_json::json!({
+            "format": "nahwa.provision-trust/1",
+            "operator": hex::encode([7u8; 32]),
+            "tools": tools,
         });
-        let envelope = pack(&req)?;
-        let valid = authenticate(&envelope, &profile, &rootfs, 100, &trust)?;
-        assert!(valid.enrollment.service.is_nil());
-        assert_eq!(valid.enrollment.storage_bytes, 0);
-        valid.network.validate()?;
-        assert_eq!(valid.generation, 1);
-        assert_eq!(valid.digest, <[u8; 32]>::from(Sha256::digest(&envelope)));
-        assert!(valid.check_window(900).is_err());
-        let mut inline: Envelope = canonical(&envelope)?;
-        inline.profile = Some(STANDARD.encode(&profile));
-        let with_profile = serde_json::to_vec(&inline)?;
-        assert_eq!(
-            authenticate(&with_profile, &profile, &rootfs, 100, &trust)?.profile,
-            profile
-        );
-        inline.profile = Some(STANDARD.encode(b"substituted profile"));
-        assert!(
-            authenticate(
-                &serde_json::to_vec(&inline)?,
-                &profile,
-                &rootfs,
-                100,
-                &trust
-            )
-            .is_err()
-        );
-        assert!(authenticate(&envelope, &profile, &rootfs, 900, &trust).is_err());
-        assert!(authenticate(&envelope, &profile, &"03".repeat(32), 100, &trust).is_err());
-        let mut changed_profile = profile.clone();
-        changed_profile.push(b'\n');
-        assert!(authenticate(&envelope, &changed_profile, &rootfs, 100, &trust).is_err());
-        req["storage_bytes"] = json!(8192);
-        assert!(authenticate(&pack(&req)?, &profile, &rootfs, 100, &trust).is_err());
+        legacy.sort_all_objects();
+        let mut raw = serde_json::to_vec(&legacy)?;
+        raw.push(b'\n');
+        assert!(ReleaseTrust::parse(&raw).is_err());
+
+        let mut fresh = serde_json::json!({
+            "asp_profile_sha256": hex::encode([7u8; 32]),
+            "format": "nahwa.provision-trust/1",
+            "tools": tools,
+        });
+        fresh.sort_all_objects();
+        let mut raw = serde_json::to_vec(&fresh)?;
+        raw.push(b'\n');
+        let trust = ReleaseTrust::parse(&raw)?;
+        assert!(authenticate(b"{}", b"{}", &"01".repeat(32), 100, &trust).is_err());
         Ok(())
     }
 }

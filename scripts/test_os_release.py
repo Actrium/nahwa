@@ -187,22 +187,15 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(Error):
                 ci["verify_attestation"](work, self.tag, hashes)
 
-    def test_compact_attestation_preserves_only_the_explicit_non_debug_mode(self):
+    def test_compact_attestation_omits_debug_enabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name, mode in (("legacy", ABSENT), ("non-debug", False)):
+            for name, mode in (("legacy", ABSENT), ("non-debug", False), ("debug", True)):
                 work = root / name
                 work.mkdir()
                 make_fixture(work, debug_enabled=mode)
                 statement = json.loads((work / "delivery/attestation.json").read_bytes())
-                if mode is ABSENT:
-                    self.assertNotIn("debug_enabled", statement)
-                else:
-                    self.assertIs(statement["debug_enabled"], False)
-            debug = root / "debug"
-            debug.mkdir()
-            with self.assertRaises(Error):
-                make_fixture(debug, debug_enabled=True)
+                self.assertNotIn("debug_enabled", statement)
 
     def test_reject_inconsistent_or_invalid_signed_provision_trust(self):
         good = "a1" * 32

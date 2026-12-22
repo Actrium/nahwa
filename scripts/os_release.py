@@ -286,10 +286,6 @@ def authenticate(work, tag, hashes):
         if has_fresh_profile:
             require(release_has_trust and valid_hash(inputs["os"][fresh_profile_path], 256),
                     "invalid fresh ASP profile commitment")
-        if "debug_enabled" in release:
-            require(release["debug_enabled"] is has_fresh_profile,
-                    "unexpected signed release mode")
-            data["debug_enabled"] = release["debug_enabled"]
         if release_has_trust:
             data[trust_field] = trust
         require(all(valid_hash(data[n], 256) for n in (

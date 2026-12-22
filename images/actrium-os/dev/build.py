@@ -517,8 +517,6 @@ def build(args):
             "admission": "none",
             "boot_reference": boot_reference(out / "boot"),
             "private_release": False,
-            **({"debug_enabled": FRESH_ASP_PROFILE in inputs["os"]}
-               if args.prerelease else {}),
             "checksums": digest(out / "SHA256SUMS"),
             "partitions": partitions,
             "rootfs": root,

@@ -28,7 +28,7 @@ from stage import (
     MOUNT_INPUTS,
     OS_RELEASE,
     PROVISION_TRUST,
-    PROVISION_TRUST_FORMAT_V2,
+    PROVISION_TRUST_FORMAT,
     RUNTIME_ABI,
     SYD_SECCOMP,
     check_components,
@@ -132,14 +132,8 @@ def verify_provision_trust(rootfs, runtime, desc, inputs):
         or (trust_digest is not None
             and desc.get("provision_trust_sha256") == trust_digest
             and inputs["os"].get(PROVISION_TRUST) == trust_digest
-            and (
-                (manifest["format"] == PROVISION_TRUST_FORMAT_V2
-                 and inputs["os"].get(FRESH_ASP_PROFILE) == manifest["asp_profile_sha256"]
-                 and desc.get("debug_enabled") is True)
-                or (manifest["format"] != PROVISION_TRUST_FORMAT_V2
-                    and FRESH_ASP_PROFILE not in inputs["os"]
-                    and desc.get("debug_enabled") is not True)
-            )),
+            and manifest["format"] == PROVISION_TRUST_FORMAT
+            and inputs["os"].get(FRESH_ASP_PROFILE) == manifest["asp_profile_sha256"]),
         "provisioning trust differs from the signed release",
     )
 
@@ -208,9 +202,6 @@ def verify_files(
         and desc["private_release"] is False,
         "unexpected release class",
     )
-    if "debug_enabled" in desc:
-        require(prerelease and type(desc["debug_enabled"]) is bool,
-                "unexpected signed release mode")
     capacity = signed_capacity(desc)
     require(
         (qcow_only or (out / image).stat().st_size == capacity)

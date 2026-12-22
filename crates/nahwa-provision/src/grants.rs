@@ -224,13 +224,7 @@ impl Delivery {
 
 #[cfg(target_os = "linux")]
 fn release_key() -> Result<VerifyingKey> {
-    let trust = crate::release_trust::ReleaseTrust::load()?;
-    Ok(VerifyingKey::from_bytes(
-        &hex::decode(trust.operator())?
-            .try_into()
-            .ok()
-            .context("invalid operator")?,
-    )?)
+    anyhow::bail!("legacy operator provisioning is no longer supported")
 }
 
 #[cfg(target_os = "linux")]
@@ -403,13 +397,7 @@ pub(super) fn verify_local(storage_only: bool) -> Result<()> {
         ensure!(bytes.len() as u64 == md.len(), "changed authorization file");
         Ok(bytes)
     };
-    let trust = ReleaseTrust::load()?;
-    let key = VerifyingKey::from_bytes(
-        &hex::decode(trust.operator())?
-            .try_into()
-            .ok()
-            .context("invalid operator")?,
-    )?;
+    let key = release_key()?;
     let (pool, agent) = enrollment::registered_pool()?;
     let storage_bytes = read("storage.json", MAX_ENVELOPE as u64)?;
     let storage = verify_storage(

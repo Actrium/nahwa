@@ -6,14 +6,11 @@
 
 use crate::enrollment::TOOLS;
 use anyhow::{Context, Result, ensure};
-use ed25519_dalek::VerifyingKey;
 use rustix::fs::{Mode, OFlags, openat};
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs::File, io::Read, os::unix::fs::MetadataExt};
 
 const FORMAT: &str = "nahwa.provision-trust/1";
-#[cfg(target_os = "linux")]
-const FRESH_FORMAT: &str = "nahwa.provision-trust/2";
 const MANIFEST_NAME: &str = "provision-trust.json";
 const MAX_BYTES: usize = 16 * 1024;
 
@@ -21,22 +18,13 @@ const MAX_BYTES: usize = 16 * 1024;
 #[serde(deny_unknown_fields)]
 struct Manifest {
     format: String,
-    operator: String,
-    tools: BTreeMap<String, String>,
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FreshManifest {
-    format: String,
     asp_profile_sha256: String,
     tools: BTreeMap<String, String>,
 }
 
 /// A manifest loaded from the authenticated, read-only OS root.
 pub(super) struct ReleaseTrust {
-    operator: String,
+    asp_profile_sha256: [u8; 32],
     tools: BTreeMap<String, String>,
 }
 
@@ -48,22 +36,8 @@ impl ReleaseTrust {
         Self::parse(&read_manifest(&root, 0, true)?)
     }
 
-    #[cfg(any(test, target_os = "linux"))]
-    pub(super) fn operator(&self) -> &str {
-        &self.operator
-    }
-
     pub(super) fn tools(&self) -> &BTreeMap<String, String> {
         &self.tools
-    }
-
-    /// Match a provisioning request against the policy embedded in the image.
-    pub(super) fn authorize(&self, operator: &str, tools: &BTreeMap<String, String>) -> Result<()> {
-        ensure!(
-            self.operator == operator && &self.tools == tools,
-            "provisioning authority or tool pins differ from the OS release"
-        );
-        Ok(())
     }
 
     pub(super) fn parse(raw: &[u8]) -> Result<Self> {
@@ -77,12 +51,10 @@ impl ReleaseTrust {
             "unsupported provisioning trust format"
         );
 
-        let operator = pin(&manifest.operator)?;
-        let key = VerifyingKey::from_bytes(&operator).context("invalid operator key")?;
-        ensure!(!key.is_weak(), "weak operator key");
+        let asp_profile_sha256 = pin(&manifest.asp_profile_sha256)?;
         check_tools(&manifest.tools)?;
         Ok(Self {
-            operator: manifest.operator,
+            asp_profile_sha256,
             tools: manifest.tools,
         })
     }
@@ -109,10 +81,10 @@ fn check_tools(tools: &BTreeMap<String, String>) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn verify_fresh_profile(root: &File, digest: [u8; 32], tools: &BTreeMap<String, String>) -> Result<()> {
-    let trust: FreshManifest = parse_manifest(&read_manifest(root, 0, true)?)?;
-    ensure!(trust.format == FRESH_FORMAT && pin(&trust.asp_profile_sha256)? == digest && &trust.tools == tools,
+    let trust = ReleaseTrust::parse(&read_manifest(root, 0, true)?)?;
+    ensure!(trust.asp_profile_sha256 == digest && &trust.tools == tools,
         "fresh ASP profile differs from the measured OS provisioning trust");
-    check_tools(tools)
+    Ok(())
 }
 
 fn pin(value: &str) -> Result<[u8; 32]> {
@@ -235,7 +207,6 @@ pub(super) fn read_optional_protected(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
     use serde_json::{Value, json};
     use std::{
         fs,
@@ -251,7 +222,7 @@ mod tests {
             .collect();
         json!({
             "format": FORMAT,
-            "operator": hex::encode(SigningKey::from_bytes(&[7; 32]).verifying_key().as_bytes()),
+            "asp_profile_sha256": hex::encode([7u8; 32]),
             "tools": tools,
         })
     }
@@ -265,20 +236,12 @@ mod tests {
     }
 
     #[test]
-    fn canonical_manifest_authorizes_only_the_exact_key_and_tool_set() -> Result<()> {
+    fn canonical_manifest_binds_only_the_exact_profile_and_tool_set() -> Result<()> {
         let value = valid();
         let trust = ReleaseTrust::parse(&bytes(&value))?;
         let tools: BTreeMap<String, String> = serde_json::from_value(value["tools"].clone())?;
-        let operator = value["operator"].as_str().unwrap();
-        trust.authorize(operator, &tools)?;
-        assert!(trust.authorize(&"01".repeat(32), &tools).is_err());
-        let mut changed = tools.clone();
-        changed.insert("bwrap".into(), "42".repeat(32));
-        assert!(trust.authorize(operator, &changed).is_err());
-        changed.remove("bwrap");
-        assert!(trust.authorize(operator, &changed).is_err());
-        changed.insert("other".into(), "42".repeat(32));
-        assert!(trust.authorize(operator, &changed).is_err());
+        assert_eq!(trust.asp_profile_sha256, [7u8; 32]);
+        assert_eq!(trust.tools(), &tools);
         Ok(())
     }
 
@@ -286,6 +249,9 @@ mod tests {
     fn rejects_unknown_missing_duplicate_and_noncanonical_members() {
         let mut value = valid();
         value["extra"] = json!(true);
+        assert!(ReleaseTrust::parse(&bytes(&value)).is_err());
+        let mut value = valid();
+        value["operator"] = json!("ab".repeat(32));
         assert!(ReleaseTrust::parse(&bytes(&value)).is_err());
         let mut value = valid();
         value["tools"].as_object_mut().unwrap().remove("actr");
@@ -299,8 +265,8 @@ mod tests {
         let valid = bytes(&valid());
         let original = String::from_utf8(valid.clone()).unwrap();
         let duplicate = original.replacen(
-            "{\"format\":",
-            "{\"format\":\"nahwa.provision-trust/1\",\"format\":",
+            "{\"asp_profile_sha256\":",
+            "{\"asp_profile_sha256\":\"01\",\"asp_profile_sha256\":",
             1,
         );
         assert!(ReleaseTrust::parse(duplicate.as_bytes()).is_err());
@@ -317,15 +283,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_key_and_digest_encodings() {
-        for operator in [
+    fn rejects_invalid_profile_and_digest_encodings() {
+        for profile in [
             "00".repeat(32),
-            format!("01{}", "00".repeat(31)),
             "FF".repeat(32),
             "ab".repeat(31),
         ] {
             let mut value = valid();
-            value["operator"] = json!(operator);
+            value["asp_profile_sha256"] = json!(profile);
             assert!(ReleaseTrust::parse(&bytes(&value)).is_err());
         }
         for digest in [

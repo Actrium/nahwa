@@ -300,11 +300,7 @@ fn authorize_direct(root: &Path, service: Uuid, operation: Uuid, revision: u64, 
     let provider = String::from_utf8(read(&root.join("agent/provider"), 255, false)?)?;
     let provider = provider.trim();
     ensure!(
-        approval.release.audience == provider
-            && deployment
-                .realm
-                .split_once('@')
-                .is_some_and(|(_, domain)| domain == provider),
+        approval.release.audience == provider,
         "direct deployment does not match the measured ASP provider"
     );
     Ok(Approved { accounts, deployment, profile, approval: Approval::Direct { approval: Box::new(approval), marker } })

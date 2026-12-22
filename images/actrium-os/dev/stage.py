@@ -254,7 +254,6 @@ PROVISION_TOOLS = {
     "nvat/usr/lib/x86_64-linux-gnu/libnvat.so.2": ("root", NVAT),
 }
 PROVISION_TRUST_FORMAT = "nahwa.provision-trust/1"
-PROVISION_TRUST_FORMAT_V2 = "nahwa.provision-trust/2"
 
 
 def check_pins(pins):
@@ -401,20 +400,14 @@ def read_provision_trust(tree):
         required_mode=0o644,
     )
     fmt = value.get("format")
-    if fmt == PROVISION_TRUST_FORMAT:
-        require(set(value) == {"format", "operator", "tools"}
-                and isinstance(value["operator"], str)
-                and re.fullmatch("[a-f0-9]{64}", value["operator"])
-                and value["operator"] != "0" * 64,
-                "invalid provisioning trust manifest")
-    elif fmt == PROVISION_TRUST_FORMAT_V2:
-        require(set(value) == {"format", "asp_profile_sha256", "tools"}
-                and isinstance(value["asp_profile_sha256"], str)
-                and re.fullmatch("[a-f0-9]{64}", value["asp_profile_sha256"])
-                and value["asp_profile_sha256"] != "0" * 64,
-                "invalid provisioning trust manifest")
-    else:
-        raise ValueError("invalid provisioning trust manifest")
+    require(
+        fmt == PROVISION_TRUST_FORMAT
+        and set(value) == {"format", "asp_profile_sha256", "tools"}
+        and isinstance(value["asp_profile_sha256"], str)
+        and re.fullmatch("[a-f0-9]{64}", value["asp_profile_sha256"])
+        and value["asp_profile_sha256"] != "0" * 64,
+        "invalid provisioning trust manifest",
+    )
     _check_provision_tool_map(value.get("tools"), "provisioning trust manifest")
     return value
 
@@ -471,43 +464,13 @@ def stage_provision_trust(tree, runtime, keys):
         save(fresh_target, raw_profile.decode("ascii"), 0o644)
         document(target, {
             "asp_profile_sha256": hashlib.sha256(raw_profile).hexdigest(),
-            "format": PROVISION_TRUST_FORMAT_V2,
+            "format": PROVISION_TRUST_FORMAT,
             "tools": tools,
         })
         return check_provision_trust(tree, runtime)
     if not has_operator:
         return None
-    md = key.lstat()
-    require(key.resolve(strict=True) == key.absolute() and stat.S_ISREG(md.st_mode)
-            and md.st_nlink == 1 and md.st_uid in (0, os.geteuid())
-            and not md.st_mode & 0o022 and 0 < md.st_size <= 16384,
-            "invalid provisioning operator public key")
-    with os.fdopen(os.open(key, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
-        opened = os.fstat(src.fileno())
-        require(os.path.samestat(md, opened), "changed provisioning operator public key")
-        pem = src.read(16385)
-        after = os.fstat(src.fileno())
-        require(len(pem) == opened.st_size and opened.st_ctime_ns == after.st_ctime_ns
-                and os.path.samestat(after, key.lstat()),
-                "changed provisioning operator public key")
-    operator = public(pem)
-    parent = target.parent.lstat()
-    require(target.parent.resolve(strict=True) == target.parent.absolute()
-            and stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.geteuid()
-            and not parent.st_mode & 0o022,
-            "unsafe provisioning trust directory")
-    release_key = tree / "etc/actrium/runtime.pub"
-    require(release_key.resolve(strict=True) == release_key.absolute()
-            and release_key.is_file() and not release_key.is_symlink(),
-            "invalid release public key")
-    require(any(operator) and operator != public(release_key.read_bytes()),
-            "invalid or reused provisioning operator public key")
-    document(target, {
-        "format": PROVISION_TRUST_FORMAT,
-        "operator": operator.hex(),
-        "tools": installed_provision_tools(tree, runtime),
-    })
-    return check_provision_trust(tree, runtime)
+    raise ValueError("legacy provision-operator.pub is no longer supported; use fresh-asp-profile.json")
 
 
 def check_provision_trust(tree, runtime):
@@ -517,25 +480,13 @@ def check_provision_trust(tree, runtime):
     if manifest is None:
         require(not os.path.lexists(fresh_path), "unexpected fresh ASP profile")
         return None
-    if manifest["format"] == PROVISION_TRUST_FORMAT_V2:
-        fresh = read_fresh_asp_profile(fresh_path, required_mode=0o644)
-        require(fresh is not None, "missing fresh ASP profile")
-        raw_profile, profile = fresh
-        require(hashlib.sha256(raw_profile).hexdigest() == manifest["asp_profile_sha256"],
-                "fresh ASP profile digest mismatch")
-        tools = installed_provision_tools(tree, runtime)
-        require(manifest["tools"] == tools and profile["tools"] == tools,
-                "provisioning trust does not match installed tools")
-        return digest(tree / PROVISION_TRUST)
-    require(not os.path.lexists(fresh_path), "unexpected fresh ASP profile")
-    from provision_media import public
-
-    release_key = tree / "etc/actrium/runtime.pub"
-    require(release_key.resolve(strict=True) == release_key.absolute()
-            and release_key.is_file() and not release_key.is_symlink()
-            and manifest["operator"] != public(release_key.read_bytes()).hex(),
-            "invalid or reused provisioning operator public key")
-    require(manifest["tools"] == installed_provision_tools(tree, runtime),
+    fresh = read_fresh_asp_profile(fresh_path, required_mode=0o644)
+    require(fresh is not None, "missing fresh ASP profile")
+    raw_profile, profile = fresh
+    require(hashlib.sha256(raw_profile).hexdigest() == manifest["asp_profile_sha256"],
+            "fresh ASP profile digest mismatch")
+    tools = installed_provision_tools(tree, runtime)
+    require(manifest["tools"] == tools and profile["tools"] == tools,
             "provisioning trust does not match installed tools")
     return digest(tree / PROVISION_TRUST)
 
@@ -547,8 +498,7 @@ def provision_inputs(tree):
     trust = read_provision_trust(tree)
     if trust is not None:
         assets[PROVISION_TRUST] = ((tree / PROVISION_TRUST).read_text(encoding="ascii"), 0o644)
-        if trust["format"] == PROVISION_TRUST_FORMAT_V2:
-            assets[FRESH_ASP_PROFILE] = ((tree / FRESH_ASP_PROFILE).read_text(encoding="ascii"), 0o644)
+        assets[FRESH_ASP_PROFILE] = ((tree / FRESH_ASP_PROFILE).read_text(encoding="ascii"), 0o644)
     extra = HERE.parent / "mkosi/assembly/mkosi.extra"
     for rel in ("etc/tmpfiles.d/actrium.conf", "etc/fstab"):
         assets[rel] = ((extra / rel).read_text(), 0o644)

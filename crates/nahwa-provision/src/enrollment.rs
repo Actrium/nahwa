@@ -183,13 +183,9 @@ impl Enrollment {
     #[cfg(target_os = "linux")]
     pub(super) fn authorize_release(
         &self,
-        trust: &crate::release_trust::ReleaseTrust,
+        _trust: &crate::release_trust::ReleaseTrust,
     ) -> Result<()> {
-        ensure!(
-            !self.fresh_asp,
-            "fresh registration has no Operator authority"
-        );
-        trust.authorize(&self.operator, &self.tools)
+        anyhow::bail!("legacy operator provisioning is no longer supported")
     }
 
     pub(super) fn binding(&self) -> Result<[u8; 32]> {
