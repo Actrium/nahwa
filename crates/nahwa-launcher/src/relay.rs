@@ -51,6 +51,8 @@ pub struct Launch<'a> {
     pub manifest: &'a [u8],
     pub signature: &'a [u8],
     pub proto: &'a [u8],
+    pub privacy: &'a [u8],
+    pub lock: Option<&'a [u8]>,
 }
 
 fn test_url(url: &str, scheme: &str, audience: &str) -> bool {
@@ -162,11 +164,20 @@ fn selection(
                 .is_some_and(|digest| digest != [0; 32]),
         "unexpected protected deployment or package selection"
     );
-    // A protected Guest currently has no authorized dependency egress. Do
-    // not silently admit a task whose bindings cannot be enforced.
+    // Only explicitly bound, signed dependencies from the Realm selection are allowed.
     ensure!(
-        d.dependencies.is_empty() && target.dependencies.is_empty(),
-        "protected dependency egress is not supported"
+        target.dependencies.len() == d.dependencies.len()
+            && target.dependencies.iter().all(|(alias, dep_ref)| {
+                selection.packages.get(dep_ref).is_some_and(|dep_pkg| {
+                    d.dependencies.get(alias).is_some_and(|binding| {
+                        dep_pkg.fixed_digest() == Some(binding.package_sha256.as_str())
+                            && dep_pkg.r#type == binding.actr_type
+                            && actr_protocol::ActrId::from_string_repr(&binding.target)
+                                .is_ok_and(|id| id.realm == d.realm)
+                    })
+                })
+            }),
+        "protected dependency bindings do not match the signed Profile"
     );
 
     // Hyper's ACL currently matches Actor Type. If references with the same
@@ -271,12 +282,29 @@ impl Launch<'_> {
         self.publisher
             .verify_strict(self.manifest, &Signature::from_slice(self.signature)?)?;
         let m = ActrPackageManifest::from_toml(std::str::from_utf8(self.manifest)?)?;
+        let locked_types = if m.dependencies.is_empty() {
+            ensure!(self.lock.is_none(), "unexpected dependency lock");
+            BTreeMap::new()
+        } else {
+            let lock_raw = std::str::from_utf8(self.lock.context("missing dependency lock")?)?;
+            let lock = asp_protocol::local::checked_lock(&m, Some(lock_raw))?;
+            asp_protocol::local::locked_types(&lock, selection, self.target_package)?
+        };
         actr_pack::realm::check_realm_package_dependencies(
             selection,
             self.target_package,
             &m,
-            &BTreeMap::new(),
+            &locked_types,
         )?;
+        let privacy_path = actr_pack::egress::PRIVACY_CONTRACT_PATH;
+        let privacy_digest = hex::encode(hash_bytes(self.privacy));
+        ensure!(
+            m.files.iter().any(|f| f.path == privacy_path
+                && f.role == "contract"
+                && f.size == self.privacy.len() as u64
+                && f.sha256 == privacy_digest),
+            "unbound privacy contract"
+        );
         let oci = m.workload.oci.as_ref().context("missing OCI descriptor")?;
         let mut grants = m.host.required_capabilities.clone();
         let log = actr_pack::oci::OCI_GUEST_LOG_CAPABILITY;
@@ -289,6 +317,11 @@ impl Launch<'_> {
             grants.remove(index);
         }
         grants.sort();
+        let grants_ok = if m.dependencies.is_empty() {
+            grants == ["actr.receive", "fs.data.read-only", "gpu.cuda"]
+        } else {
+            grants == ["actr.call", "actr.receive", "fs.data.read-only", "gpu.cuda"]
+        };
         ensure!(
             m.actr_type() == spec.service
                 && m.signature.key_id == key_id
@@ -299,7 +332,6 @@ impl Launch<'_> {
                 && oci.ipc == "actr.oci-ipc/1"
                 && oci.args == [spec.entry.as_str()]
                 && oci.env.is_empty()
-                && m.dependencies.is_empty()
                 && m.workload.http.is_empty()
                 && m.workload.config.is_empty()
                 && m.files.iter().any(|e| e.path == spec.index
@@ -312,7 +344,7 @@ impl Launch<'_> {
                     .iter()
                     .any(|e| e.path.starts_with(&spec.model_prefix) && e.role == "resource")
                 && m.host.optional_capabilities.is_empty()
-                && grants == ["actr.receive", "fs.data.read-only", "gpu.cuda"],
+                && grants_ok,
             "unexpected service capabilities or entry"
         );
         contract(&m, &spec.contract, self.proto)?;
@@ -336,7 +368,7 @@ impl Launch<'_> {
         });
         config["verifier"] = serde_json::to_value(verifier)?;
         let config = toml::to_string(&config)?;
-        let meta = jcs(&json!({
+        let mut meta_obj = json!({
             "instance":self.instance,"deployment_digest":hex::encode(self.deployment_digest),
             "audience":actr_protocol::uri::parse_realm_name(&d.realm)?.domain(),
             "package":{"service":d.package.service}, "realm":d.realm, "issuer":d.issuer, "signaling":d.signaling,
@@ -344,13 +376,18 @@ impl Launch<'_> {
             "routes":spec.routes,"model_index":spec.index,"format":"nahwa.managed-service/4","guest_log":self.guest_log,
             "target_package":self.target_package,
             "profile_sha256":hex::encode(self.profile_sha256),"hardware_profile":hex::encode(self.hardware_profile)
-        }));
-        Ok(vec![
+        });
+        if !d.dependencies.is_empty() {
+            meta_obj["dependencies"] = serde_json::to_value(&d.dependencies)?;
+        }
+        let meta = jcs(&meta_obj);
+        let mut files = vec![
             ("actr.toml", config.into_bytes()),
             ("deployment.json", meta.into_bytes()),
             ("manifest.toml", self.manifest.to_vec()),
             ("manifest.sig", self.signature.to_vec()),
             ("contract.proto", self.proto.to_vec()),
+            ("privacy.toml", self.privacy.to_vec()),
             ("profile.json", self.profile.to_vec()),
             (
                 "runtime.sha256",
@@ -360,7 +397,11 @@ impl Launch<'_> {
                 "verifier.pub",
                 hex::encode(self.verifier.as_bytes()).into_bytes(),
             ),
-        ])
+        ];
+        if let Some(lock) = self.lock {
+            files.push(("manifest.lock.toml", lock.to_vec()));
+        }
+        Ok(files)
     }
 }
 

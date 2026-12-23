@@ -22,7 +22,7 @@ required-features = ["launcher"]
 default = ["runtime"]
 runtime = [
     "dep:actr-cli", "dep:actr-framework", "dep:actr-hyper", "dep:actr-config", "dep:actr-pack", "dep:actr-service-compat",
-    "dep:actr-protocol", "dep:async-trait", "dep:base64", "dep:ed25519-dalek", "dep:hex", "dep:libc",
+    "dep:actr-protocol", "dep:asp-protocol", "dep:async-trait", "dep:base64", "dep:ed25519-dalek", "dep:hex", "dep:libc",
     "dep:reqwest", "dep:serde_json", "dep:sha2", "dep:toml", "dep:uuid",
 ]
 operator = ["dep:nahwa-operator"]

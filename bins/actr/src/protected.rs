@@ -426,6 +426,7 @@ pub(super) async fn managed_service(
         deployment_digest,
         instance,
         capabilities,
+        dependencies,
     } = managed::register(input, dir, shared.clone(), &verifier).await?;
     let authority = Arc::new(Authority {
         verifier,
@@ -448,7 +449,13 @@ pub(super) async fn managed_service(
         guest.peer_cred()?.uid() == guest_uid,
         "wrong sandbox identity"
     );
-    let relay = ExternalGuest::start(guest, actor.actr_id(), capabilities, authority.gate.clone())
+    let relay = ExternalGuest::start_with_dependencies(
+        guest,
+        actor.actr_id(),
+        capabilities,
+        authority.gate.clone(),
+        dependencies,
+    )
         .await
         .context(Stage("Guest initialization"))?;
     *shared.lock().await = Some(relay);

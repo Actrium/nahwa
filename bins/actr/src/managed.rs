@@ -7,7 +7,7 @@ use actr_framework::{Bytes, Context as ActrContext, MessageDispatcher, Workload}
 use actr_hyper::{
     ActrRef, Node,
     issuer_client::RealmClientKey,
-    oci::{ExternalGuest, exact_acl},
+    oci::{ExternalDependencyGrant, ExternalGuest, exact_acl},
 };
 use actr_protocol::{
     Acl, ActrError, ActrResult, ReplyMode, RpcEnvelope,
@@ -45,6 +45,7 @@ pub(super) struct Registration {
     pub model: [u8; 32],
     pub archive: [u8; 32],
     pub capabilities: Vec<String>,
+    pub dependencies: BTreeMap<String, ExternalDependencyGrant>,
 }
 
 struct Dispatch;
@@ -261,10 +262,14 @@ pub(super) async fn register(
         "hardware_profile",
         "guest_log",
     ];
+    let has_deps = meta.get("dependencies").is_some();
     ensure!(
         meta["format"] == "nahwa.managed-service/4"
-            && meta.as_object().is_some_and(|obj| obj.len() == fields.len()
-                && fields.iter().all(|name| obj.contains_key(*name)))
+            && meta.as_object().is_some_and(|obj| {
+                let expected_len = fields.len() + usize::from(has_deps);
+                obj.len() == expected_len
+                    && fields.iter().all(|name| obj.contains_key(*name))
+            })
             && meta["package"]
                 .as_object()
                 .is_some_and(|package| package.len() == 1 && package.contains_key("service")),
@@ -340,12 +345,95 @@ pub(super) async fn register(
     let manifest = actr_pack::ActrPackageManifest::from_toml(std::str::from_utf8(&raw)?)?;
     manifest.validate()?;
     // The publisher-signed target manifest must declare each Profile mapping.
-    // An archive lock, when present, also needs verification before launch.
+    // Verify the signed lock and privacy contract when dependencies exist.
+    let mut dependencies = BTreeMap::new();
+    let locked_types = if manifest.dependencies.is_empty() {
+        ensure!(!has_deps, "unexpected dependency bindings");
+        BTreeMap::new()
+    } else {
+        let lock_bytes = load(input, "manifest.lock.toml", 1 << 20)?;
+        let lock = asp_protocol::local::checked_lock(
+            &manifest,
+            Some(std::str::from_utf8(&lock_bytes)?),
+        )?;
+        let privacy_bytes = load(input, "privacy.toml", 1 << 20)?;
+        let privacy_path = actr_pack::egress::PRIVACY_CONTRACT_PATH;
+        let privacy = manifest
+            .read_privacy_contract_with(|path| {
+                let bytes = if path == privacy_path {
+                    privacy_bytes.clone()
+                } else if path == "manifest.lock.toml" {
+                    lock_bytes.clone()
+                } else {
+                    return Err(actr_pack::PackError::InvalidPackage(format!(
+                        "unexpected privacy contract file {path}"
+                    )));
+                };
+                Ok(bytes)
+            })?
+            .context("missing privacy contract")?;
+        let egress = privacy.egress;
+        ensure!(egress.https.is_empty(), "unexpected HTTPS egress");
+        let meta_deps = meta
+            .get("dependencies")
+            .and_then(Value::as_object)
+            .context("missing dependency bindings")?;
+        ensure!(
+            meta_deps.len() == pkg.dependencies.len(),
+            "unexpected dependency binding count"
+        );
+        for (alias, dep_ref) in &pkg.dependencies {
+            let dep_pkg = selection
+                .packages
+                .get(dep_ref)
+                .context("missing dependency package")?;
+            let binding = meta_deps
+                .get(alias)
+                .and_then(Value::as_object)
+                .context("missing dependency binding")?;
+            let target_str = binding
+                .get("target")
+                .and_then(Value::as_str)
+                .context("missing dependency target")?;
+            let actr_type = binding
+                .get("actr_type")
+                .and_then(Value::as_str)
+                .context("missing dependency actr_type")?;
+            let sha = binding
+                .get("package_sha256")
+                .and_then(Value::as_str)
+                .context("missing dependency package_sha256")?;
+            let target_id = actr_protocol::ActrId::from_string_repr(target_str)
+                .map_err(anyhow::Error::msg)?;
+            ensure!(
+                target_id.realm == realm
+                    && actr_type == dep_pkg.r#type
+                    && dep_pkg.fixed_digest() == Some(sha),
+                "unapproved dependency binding"
+            );
+            let perm = egress
+                .actr
+                .get(alias)
+                .context("dependency missing from privacy contract")?;
+            ensure!(
+                perm.target_actr_type == actr_type && !perm.rpc_routes.is_empty(),
+                "privacy contract mismatch for dependency"
+            );
+            dependencies.insert(
+                alias.clone(),
+                ExternalDependencyGrant {
+                    target: target_id,
+                    routes: perm.rpc_routes.iter().cloned().collect(),
+                },
+            );
+        }
+        asp_protocol::local::locked_types(&lock, selection, target)?
+    };
     actr_pack::realm::check_realm_package_dependencies(
         selection,
         target,
         &manifest,
-        &BTreeMap::new(),
+        &locked_types,
     )?;
     let contract = manifest.rpc_contract()?.context("no RPC contract")?;
     ensure!(
@@ -462,6 +550,7 @@ pub(super) async fn register(
         archive,
         model,
         capabilities,
+        dependencies,
     })
 }
 

@@ -577,15 +577,28 @@ impl Boot {
             }
             Approval::Direct { approval, .. } => {
                 let manifest = r.verify_metadata(package.manifest(), package.signature())?;
-                ensure!(
-                    manifest.dependencies.is_empty(),
-                    "direct deployment does not allow dependencies"
-                );
                 let document = parse_profile(&self.profile, &self.asp)?;
                 let selection = document
                     .selection
                     .as_ref()
                     .context("missing package selection")?;
+                if !manifest.dependencies.is_empty() {
+                    let lock_raw = package
+                        .lock()
+                        .context("missing signed dependency lock")?;
+                    let lock = asp_protocol::local::checked_lock(
+                        &manifest,
+                        Some(std::str::from_utf8(lock_raw)?),
+                    )?;
+                    let locked =
+                        asp_protocol::local::locked_types(&lock, selection, &d.package_ref)?;
+                    actr_pack::realm::check_realm_package_dependencies(
+                        selection,
+                        &d.package_ref,
+                        &manifest,
+                        &locked,
+                    )?;
+                }
                 r.verify_manifest_selection(selection, package.manifest(), package.signature())?;
                 ensure!(
                     approval.matches_assignment(&self.asp) && approval.deployment == *d,
@@ -664,6 +677,8 @@ impl Boot {
                 manifest: pkg.manifest(),
                 signature: pkg.signature(),
                 proto: pkg.proto(),
+                privacy: pkg.privacy(),
+                lock: pkg.lock(),
             })
             .await?,
         ))

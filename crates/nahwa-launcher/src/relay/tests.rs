@@ -100,6 +100,8 @@ fn relay_has_no_fixed_lifetime_and_retains_workload_fencing() {
         manifest: b"",
         signature: b"",
         proto: b"",
+        privacy: b"",
+        lock: None,
     };
     let parent = "nahwa-test-parent.service";
     for owner in [Some(parent), None] {
@@ -415,6 +417,8 @@ fn authenticated_detached_metadata() -> Result<()> {
         manifest: manifest.as_bytes(),
         signature: &signature,
         proto: SOURCE.as_bytes(),
+        privacy: b"privacy",
+        lock: None,
     };
     let values = launch.metadata()?;
     assert_eq!(
@@ -427,7 +431,7 @@ fn authenticated_detached_metadata() -> Result<()> {
         .to_string(),
         "Guest logging must be disabled"
     );
-    assert_eq!(values.len(), 8);
+    assert_eq!(values.len(), 9);
     let lookup = |name: &str| {
         values
             .iter()
@@ -436,6 +440,7 @@ fn authenticated_detached_metadata() -> Result<()> {
             .1
             .as_slice()
     };
+    assert_eq!(lookup("privacy.toml"), b"privacy");
     assert_eq!(
         lookup("runtime.sha256"),
         hex::encode(launch.relay_sha256).as_bytes()

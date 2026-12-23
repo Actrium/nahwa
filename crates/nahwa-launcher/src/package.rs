@@ -3,7 +3,7 @@
 use crate::spec::Workload;
 use actr_pack::{
     ActrPackageManifest, MAX_ARCHIVE_BYTES, compute_key_id,
-    egress::PRIVACY_CONTRACT_PATH,
+    egress::{ACTR_CALL_CAPABILITY, PRIVACY_CONTRACT_PATH},
     oci::{
         ACTR_RECEIVE, CONTAINER_PROFILE, DATA_READ_ONLY, GPU_CUDA, OCI_AMD64_PLATFORM,
         OCI_GUEST_LOG_CAPABILITY, OCI_IPC_PROFILE, OciLimits,
@@ -122,6 +122,19 @@ fn validate_manifest(
         GPU_CUDA,
         OCI_GUEST_LOG_CAPABILITY,
     ];
+    let with_calls = [ACTR_CALL_CAPABILITY, ACTR_RECEIVE, DATA_READ_ONLY, GPU_CUDA];
+    let with_calls_and_logs = [
+        ACTR_CALL_CAPABILITY,
+        ACTR_RECEIVE,
+        DATA_READ_ONLY,
+        GPU_CUDA,
+        OCI_GUEST_LOG_CAPABILITY,
+    ];
+    let caps_ok = if m.dependencies.is_empty() {
+        caps == standard || caps == with_logs
+    } else {
+        caps == with_calls || caps == with_calls_and_logs
+    };
     ensure!(
         m.actr_type() == spec.service
             && expected.artifact.actor_type == spec.service
@@ -131,10 +144,9 @@ fn validate_manifest(
             && w.rpc_contract.as_deref() == Some(spec.contract.as_str())
             && w.config.is_empty()
             && w.http.is_empty()
-            && m.dependencies.is_empty()
             && m.extensions.actrium.is_none()
             && m.host.optional_capabilities.is_empty()
-            && (caps == standard || caps == with_logs)
+            && caps_ok
             && o.platform == OCI_AMD64_PLATFORM
             && o.ipc == OCI_IPC_PROFILE
             && o.args == [spec.entry.as_str()]
@@ -142,9 +154,14 @@ fn validate_manifest(
             && o.digest == format!("sha256:{}", hex::encode(expected.oci_sha256)),
         "unexpected OCI service or grants"
     );
+    let extra_meta = if m.dependencies.is_empty() {
+        0
+    } else {
+        m.dependencies.len() + 1
+    };
     ensure!(
         (1..=MAX_MODEL_FILES).contains(&index.entries().len())
-            && m.files.len() == index.entries().len() + 5,
+            && m.files.len() == index.entries().len() + 5 + extra_meta,
         "unexpected model or package file count"
     );
     let fixed = [
@@ -163,9 +180,48 @@ fn validate_manifest(
             "unexpected signed package layout"
         );
     }
+    let rest = &m.files[fixed.len()..];
+    let resources = if m.dependencies.is_empty() {
+        rest
+    } else {
+        let mut dep_contracts = std::collections::BTreeSet::new();
+        for dep in m.dependencies.values() {
+            let path = dep
+                .contract
+                .as_deref()
+                .context("missing dependency contract path")?;
+            ensure!(
+                dep_contracts.insert(path),
+                "duplicate dependency contract path"
+            );
+        }
+        let (dep_entries, after_deps) = rest
+            .split_at_checked(dep_contracts.len())
+            .context("missing dependency contract metadata")?;
+        for entry in dep_entries {
+            ensure!(
+                entry.role == "contract"
+                    && entry.media_type == "text/plain"
+                    && entry.size > 0
+                    && dep_contracts.remove(entry.path.as_str()),
+                "unexpected dependency contract metadata"
+            );
+        }
+        ensure!(dep_contracts.is_empty(), "missing dependency contract");
+        let (lock_entry, resources) = after_deps
+            .split_first()
+            .context("missing dependency lock metadata")?;
+        ensure!(
+            lock_entry.path == "manifest.lock.toml"
+                && lock_entry.role == "lock"
+                && lock_entry.media_type == "application/toml"
+                && lock_entry.size > 0,
+            "unexpected dependency lock metadata"
+        );
+        resources
+    };
     // Resource paths are sorted by the file-backed writer. The approved
     // inventory and runtime may appear anywhere in that canonical order.
-    let resources = &m.files[fixed.len()..];
     ensure!(
         resources.windows(2).all(|p| p[0].path < p[1].path)
             && resources
@@ -327,7 +383,7 @@ impl Source {
 fn verified_payloads(
     local: &mut LocalPackage,
     expected: &Expected<'_>,
-) -> Result<(ModelIndex, u64, Runtime, Vec<u8>)> {
+) -> Result<(ModelIndex, u64, Runtime, Vec<u8>, Vec<u8>, Option<Vec<u8>>)> {
     ensure!(
         hash_bytes(&local.package().verification().manifest_raw) == expected.manifest_sha256,
         "wrong signed manifest"
@@ -341,10 +397,29 @@ fn verified_payloads(
         .package()
         .privacy_contract()?
         .context("missing privacy contract")?;
-    ensure!(
-        privacy.egress.is_empty() && privacy.dependency_digests.is_empty(),
-        "unapproved egress"
-    );
+    ensure!(privacy.egress.https.is_empty(), "unapproved HTTPS egress");
+    let has_deps = !local.package().manifest().dependencies.is_empty();
+    let lock_raw = if !has_deps {
+        ensure!(
+            privacy.egress.actr.is_empty() && privacy.dependency_digests.is_empty(),
+            "unapproved egress"
+        );
+        None
+    } else {
+        for (alias, perm) in &privacy.egress.actr {
+            ensure!(
+                local.package().manifest().dependencies.contains_key(alias)
+                    && !perm.rpc_routes.is_empty(),
+                "unapproved dependency egress"
+            );
+        }
+        ensure!(
+            privacy.dependency_digests.len() == privacy.egress.actr.len(),
+            "incomplete dependency digests"
+        );
+        Some(local.package().read_metadata("manifest.lock.toml")?)
+    };
+    let privacy_raw = local.package().read_metadata(PRIVACY_CONTRACT_PATH)?;
     let proto = local.package().read_metadata(&expected.spec.contract)?;
     let routes =
         actr_service_compat::spec_builder::validate_oci_rpc_routes(std::str::from_utf8(&proto)?)?;
@@ -353,7 +428,7 @@ fn verified_payloads(
         "unapproved or non-unary RPC route"
     );
 
-    Ok((index, bytes, runtime, proto))
+    Ok((index, bytes, runtime, proto, privacy_raw, lock_raw))
 }
 
 pub struct Package {
@@ -367,6 +442,8 @@ pub struct Package {
     runtime: Runtime,
     publisher: VerifyingKey,
     proto: Vec<u8>,
+    privacy_raw: Vec<u8>,
+    lock_raw: Option<Vec<u8>>,
     #[cfg(target_os = "linux")]
     guest: [u8; 32],
 }
@@ -389,7 +466,8 @@ impl Package {
         let mut local = LocalPackage::verify(fd, &publisher, digest, limits, run, || {
             check().map_err(io::Error::other)
         })?;
-        let (index, bytes, runtime, proto) = verified_payloads(&mut local, &expected)?;
+        let (index, bytes, runtime, proto, privacy_raw, lock_raw) =
+            verified_payloads(&mut local, &expected)?;
         let p = Self {
             spec: expected.spec.clone(),
             archive: local,
@@ -401,6 +479,8 @@ impl Package {
             runtime,
             publisher,
             proto,
+            privacy_raw,
+            lock_raw,
             #[cfg(target_os = "linux")]
             guest: expected.guest_sha256,
         };
@@ -467,6 +547,12 @@ impl Package {
 
     pub fn proto(&self) -> &[u8] {
         &self.proto
+    }
+    pub fn privacy(&self) -> &[u8] {
+        &self.privacy_raw
+    }
+    pub fn lock(&self) -> Option<&[u8]> {
+        self.lock_raw.as_deref()
     }
     pub fn publisher(&self) -> &VerifyingKey {
         &self.publisher

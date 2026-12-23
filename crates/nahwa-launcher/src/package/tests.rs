@@ -389,7 +389,7 @@ fn authenticates_an_independently_named_single_file_workload() -> Result<()> {
         )
     };
     let mut local = verify(archive.sha256)?;
-    let (index, bytes, image, contract) = verified_payloads(&mut local, &pins)?;
+    let (index, bytes, image, contract, _, _) = verified_payloads(&mut local, &pins)?;
     assert_eq!(bytes, data.len() as u64);
     assert_eq!(index.entries().len(), 1);
     assert_eq!(contract, proto);
