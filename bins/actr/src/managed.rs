@@ -358,18 +358,35 @@ pub(super) async fn register(
         )?;
         let privacy_bytes = load(input, "privacy.toml", 1 << 20)?;
         let privacy_path = actr_pack::egress::PRIVACY_CONTRACT_PATH;
+        let mut dep_files = BTreeMap::new();
+        for (alias, dep) in &manifest.dependencies {
+            ensure!(
+                !alias.is_empty()
+                    && alias
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "invalid dependency alias"
+            );
+            let dep_path = dep
+                .contract
+                .as_deref()
+                .context("missing dependency contract path")?;
+            let dep_bytes = load(input, &format!("dep-{alias}.proto"), 1 << 20)?;
+            dep_files.insert(dep_path.to_owned(), dep_bytes);
+        }
         let privacy = manifest
             .read_privacy_contract_with(|path| {
-                let bytes = if path == privacy_path {
-                    privacy_bytes.clone()
+                if path == privacy_path {
+                    Ok(privacy_bytes.clone())
                 } else if path == "manifest.lock.toml" {
-                    lock_bytes.clone()
+                    Ok(lock_bytes.clone())
+                } else if let Some(bytes) = dep_files.get(path) {
+                    Ok(bytes.clone())
                 } else {
-                    return Err(actr_pack::PackError::InvalidPackage(format!(
+                    Err(actr_pack::PackError::InvalidPackage(format!(
                         "unexpected privacy contract file {path}"
-                    )));
-                };
-                Ok(bytes)
+                    )))
+                }
             })?
             .context("missing privacy contract")?;
         let egress = privacy.egress;

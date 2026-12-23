@@ -102,6 +102,7 @@ fn relay_has_no_fixed_lifetime_and_retains_workload_fencing() {
         proto: b"",
         privacy: b"",
         lock: None,
+        dep_contracts: &BTreeMap::new(),
     };
     let parent = "nahwa-test-parent.service";
     for owner in [Some(parent), None] {
@@ -419,6 +420,7 @@ fn authenticated_detached_metadata() -> Result<()> {
         proto: SOURCE.as_bytes(),
         privacy: b"privacy",
         lock: None,
+        dep_contracts: &BTreeMap::new(),
     };
     let values = launch.metadata()?;
     assert_eq!(

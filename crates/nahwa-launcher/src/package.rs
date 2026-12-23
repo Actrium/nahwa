@@ -383,7 +383,15 @@ impl Source {
 fn verified_payloads(
     local: &mut LocalPackage,
     expected: &Expected<'_>,
-) -> Result<(ModelIndex, u64, Runtime, Vec<u8>, Vec<u8>, Option<Vec<u8>>)> {
+) -> Result<(
+    ModelIndex,
+    u64,
+    Runtime,
+    Vec<u8>,
+    Vec<u8>,
+    Option<Vec<u8>>,
+    std::collections::BTreeMap<String, Vec<u8>>,
+)> {
     ensure!(
         hash_bytes(&local.package().verification().manifest_raw) == expected.manifest_sha256,
         "wrong signed manifest"
@@ -399,12 +407,12 @@ fn verified_payloads(
         .context("missing privacy contract")?;
     ensure!(privacy.egress.https.is_empty(), "unapproved HTTPS egress");
     let has_deps = !local.package().manifest().dependencies.is_empty();
-    let lock_raw = if !has_deps {
+    let (lock_raw, dep_contracts) = if !has_deps {
         ensure!(
             privacy.egress.actr.is_empty() && privacy.dependency_digests.is_empty(),
             "unapproved egress"
         );
-        None
+        (None, std::collections::BTreeMap::new())
     } else {
         for (alias, perm) in &privacy.egress.actr {
             ensure!(
@@ -417,7 +425,26 @@ fn verified_payloads(
             privacy.dependency_digests.len() == privacy.egress.actr.len(),
             "incomplete dependency digests"
         );
-        Some(local.package().read_metadata("manifest.lock.toml")?)
+        let mut dep_contracts = std::collections::BTreeMap::new();
+        for (alias, dep) in &local.package().manifest().dependencies {
+            ensure!(
+                !alias.is_empty()
+                    && alias
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "invalid dependency alias"
+            );
+            let path = dep
+                .contract
+                .as_deref()
+                .context("missing dependency contract path")?;
+            let bytes = local.package().read_metadata(path)?;
+            dep_contracts.insert(alias.clone(), bytes);
+        }
+        (
+            Some(local.package().read_metadata("manifest.lock.toml")?),
+            dep_contracts,
+        )
     };
     let privacy_raw = local.package().read_metadata(PRIVACY_CONTRACT_PATH)?;
     let proto = local.package().read_metadata(&expected.spec.contract)?;
@@ -428,7 +455,15 @@ fn verified_payloads(
         "unapproved or non-unary RPC route"
     );
 
-    Ok((index, bytes, runtime, proto, privacy_raw, lock_raw))
+    Ok((
+        index,
+        bytes,
+        runtime,
+        proto,
+        privacy_raw,
+        lock_raw,
+        dep_contracts,
+    ))
 }
 
 pub struct Package {
@@ -444,6 +479,7 @@ pub struct Package {
     proto: Vec<u8>,
     privacy_raw: Vec<u8>,
     lock_raw: Option<Vec<u8>>,
+    dep_contracts: std::collections::BTreeMap<String, Vec<u8>>,
     #[cfg(target_os = "linux")]
     guest: [u8; 32],
 }
@@ -466,7 +502,7 @@ impl Package {
         let mut local = LocalPackage::verify(fd, &publisher, digest, limits, run, || {
             check().map_err(io::Error::other)
         })?;
-        let (index, bytes, runtime, proto, privacy_raw, lock_raw) =
+        let (index, bytes, runtime, proto, privacy_raw, lock_raw, dep_contracts) =
             verified_payloads(&mut local, &expected)?;
         let p = Self {
             spec: expected.spec.clone(),
@@ -481,6 +517,7 @@ impl Package {
             proto,
             privacy_raw,
             lock_raw,
+            dep_contracts,
             #[cfg(target_os = "linux")]
             guest: expected.guest_sha256,
         };
@@ -553,6 +590,9 @@ impl Package {
     }
     pub fn lock(&self) -> Option<&[u8]> {
         self.lock_raw.as_deref()
+    }
+    pub fn dep_contracts(&self) -> &std::collections::BTreeMap<String, Vec<u8>> {
+        &self.dep_contracts
     }
     pub fn publisher(&self) -> &VerifyingKey {
         &self.publisher

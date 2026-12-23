@@ -679,6 +679,7 @@ impl Boot {
                 proto: pkg.proto(),
                 privacy: pkg.privacy(),
                 lock: pkg.lock(),
+                dep_contracts: pkg.dep_contracts(),
             })
             .await?,
         ))

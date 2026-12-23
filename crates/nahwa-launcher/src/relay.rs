@@ -53,6 +53,7 @@ pub struct Launch<'a> {
     pub proto: &'a [u8],
     pub privacy: &'a [u8],
     pub lock: Option<&'a [u8]>,
+    pub dep_contracts: &'a BTreeMap<String, Vec<u8>>,
 }
 
 fn test_url(url: &str, scheme: &str, audience: &str) -> bool {
@@ -232,7 +233,7 @@ fn contract(m: &ActrPackageManifest, path: &str, raw: &[u8]) -> Result<()> {
 impl Launch<'_> {
     /// Return exactly the files visible to Hyper. Never pass the full task,
     /// agent credentials, model tree, or the workload's private control socket.
-    pub fn metadata(&self) -> Result<Vec<(&'static str, Vec<u8>)>> {
+    pub fn metadata(&self) -> Result<Vec<(String, Vec<u8>)>> {
         ensure!(
             !self.publisher.is_weak()
                 && !self.verifier.is_weak()
@@ -382,24 +383,47 @@ impl Launch<'_> {
         }
         let meta = jcs(&meta_obj);
         let mut files = vec![
-            ("actr.toml", config.into_bytes()),
-            ("deployment.json", meta.into_bytes()),
-            ("manifest.toml", self.manifest.to_vec()),
-            ("manifest.sig", self.signature.to_vec()),
-            ("contract.proto", self.proto.to_vec()),
-            ("privacy.toml", self.privacy.to_vec()),
-            ("profile.json", self.profile.to_vec()),
+            ("actr.toml".to_owned(), config.into_bytes()),
+            ("deployment.json".to_owned(), meta.into_bytes()),
+            ("manifest.toml".to_owned(), self.manifest.to_vec()),
+            ("manifest.sig".to_owned(), self.signature.to_vec()),
+            ("contract.proto".to_owned(), self.proto.to_vec()),
+            ("privacy.toml".to_owned(), self.privacy.to_vec()),
+            ("profile.json".to_owned(), self.profile.to_vec()),
             (
-                "runtime.sha256",
+                "runtime.sha256".to_owned(),
                 hex::encode(self.relay_sha256).into_bytes(),
             ),
             (
-                "verifier.pub",
+                "verifier.pub".to_owned(),
                 hex::encode(self.verifier.as_bytes()).into_bytes(),
             ),
         ];
         if let Some(lock) = self.lock {
-            files.push(("manifest.lock.toml", lock.to_vec()));
+            files.push(("manifest.lock.toml".to_owned(), lock.to_vec()));
+        }
+        ensure!(
+            self.dep_contracts.len() == m.dependencies.len(),
+            "missing dependency contracts for managed relay"
+        );
+        for (alias, dep) in &m.dependencies {
+            ensure!(
+                !alias.is_empty()
+                    && alias
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "invalid dependency alias"
+            );
+            let dep_path = dep
+                .contract
+                .as_deref()
+                .context("missing dependency contract path")?;
+            let bytes = self
+                .dep_contracts
+                .get(alias)
+                .context("missing dependency contract bytes")?;
+            contract(&m, dep_path, bytes)?;
+            files.push((format!("dep-{alias}.proto"), bytes.clone()));
         }
         Ok(files)
     }
