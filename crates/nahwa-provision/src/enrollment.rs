@@ -238,7 +238,7 @@ impl Enrollment {
             ensure!(!public.is_weak(), "weak operator key");
         }
         ensure!(
-            matches!(self.port, 8443 | 18443) && dns(domain),
+            matches!(self.port, 8443 | 18443 | 18453) && dns(domain),
             "invalid provider"
         );
         ensure!(

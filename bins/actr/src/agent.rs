@@ -238,7 +238,7 @@ pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
         .unwrap_or_default();
     ensure!(
         actr_protocol::uri::ActrUri::from_domain(&domain)?.domain() == domain
-            && [18443, 8443]
+            && [18443, 18453, 8443]
                 .iter()
                 .any(|port| asp_url == format!("https://{domain}:{port}/")),
         "unexpected ASP endpoint"

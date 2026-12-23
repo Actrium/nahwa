@@ -245,7 +245,7 @@ pub(super) fn asp_origin(root: &Path) -> Result<String> {
     let ca = agent.join("asp-ca.pem");
     ensure!(
         actr_protocol::uri::ActrUri::from_domain(domain)?.domain() == domain
-            && [8443, 18443]
+            && [8443, 18443, 18453]
                 .iter()
                 .any(|port| url == format!("https://{domain}:{port}/"))
             && config.get("ca_certificate").and_then(|v| v.as_str()) == ca.to_str()

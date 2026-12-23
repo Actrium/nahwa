@@ -142,7 +142,7 @@ async fn main() -> Result<()> {
             let domain = std::fs::read_to_string(pin)?.trim().to_owned();
             ensure!(
                 actr_protocol::uri::ActrUri::from_domain(&domain)?.domain() == domain
-                    && [18443, 8443]
+                    && [18443, 18453, 8443]
                         .iter()
                         .any(|port| parsed.get("asp_url").and_then(|p| p.as_str())
                             == Some(&format!("https://{domain}:{port}/"))),

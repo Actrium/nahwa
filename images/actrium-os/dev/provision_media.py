@@ -184,7 +184,7 @@ def enrollment(obj, permit):
     if permit["mode"] == "prepare" or obj.get("invitation") is not None:
         pin(obj.get("invitation"))
     dns(obj["provider"])
-    require(obj["port"] in (8443, 18443))
+    require(obj["port"] in (8443, 18443, 18453))
     require(("package_origin" in obj) == ("package_ca_pem" in obj))
     if "package_origin" in obj:
         # Sign the exact authority. Never normalize an ambiguous URL into a valid one.
@@ -255,7 +255,7 @@ def pool_profile(raw):
     fields(obj, "format provider port ca_pem agent_ca_pem network cpu_millis memory_bytes")
     require(raw == canonical(obj) and obj["format"] == "actrium.pool-profile/1")
     dns(obj["provider"])
-    require(type(obj["port"]) is int and obj["port"] in (8443, 18443))
+    require(type(obj["port"]) is int and obj["port"] in (8443, 18443, 18453))
     for field in ("cpu_millis", "memory_bytes"):
         number(obj[field], (1 << 63) - 1)
     network_policy(obj["network"])

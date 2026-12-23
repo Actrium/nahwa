@@ -125,6 +125,10 @@ fn recovery_preserves_only_the_approved_identity() -> Result<()> {
     e.validate()?;
     e.port = 18443;
     assert_ne!(e.binding()?, binding);
+    e.validate()?;
+    e.port = 18453;
+    assert_ne!(e.binding()?, binding);
+    e.validate()?;
     e.port = 8443;
     e.service = Uuid::from_u128(2);
     assert_ne!(e.binding()?, binding);
