@@ -166,8 +166,8 @@ pub(super) async fn serve(
                 .map_err(anyhow::Error::msg)?;
             let trust = TrustBinding::Operator(operator);
             let authorization = DeploymentAuthorization::Operator {
-                operator, deployment_signature: signature.as_slice().try_into()?,
-                release: json::<SignedRelease>(dir, "approval.json")?,
+                operator: Box::new(operator), deployment_signature: signature.as_slice().try_into()?,
+                release: Box::new(json::<SignedRelease>(dir, "approval.json")?),
             };
             (authorization, trust)
         }
