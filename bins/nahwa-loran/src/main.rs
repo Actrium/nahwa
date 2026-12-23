@@ -48,6 +48,15 @@ enum Mode {
         /// Rollback floor retained by the verifier administrator across restarts.
         #[arg(long, requires = "release_baseline", value_parser = clap::value_parser!(u64).range(1..))]
         minimum_baseline_generation: Option<u64>,
+        /// Loopback gRPC endpoint of the colocated Signer.
+        #[arg(long, default_value = "http://127.0.0.1:19450")]
+        signer_endpoint: String,
+        /// Optional ASP SQLite store path under the authority directory.
+        #[arg(long)]
+        asp_store: Option<PathBuf>,
+        /// Loopback TCP port for the compute verifier HTTP listener.
+        #[arg(long, default_value_t = 29445)]
+        listen_port: u16,
     },
     /// Resolve the current public Realm assurance key from the local Test Signer.
     ComputeKey {
@@ -55,6 +64,8 @@ enum Mode {
         config: PathBuf,
         #[arg(long)]
         realm: String,
+        #[arg(long, default_value = "http://127.0.0.1:19450")]
+        signer_endpoint: String,
     },
     /// Expose the signed metadata route only to the administrator of this host.
     LocalReleases {
@@ -85,6 +96,9 @@ async fn main() -> Result<()> {
             asp_audience,
             release_baseline,
             minimum_baseline_generation,
+            signer_endpoint,
+            asp_store,
+            listen_port,
         } => {
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::WARN)
@@ -99,11 +113,18 @@ async fn main() -> Result<()> {
                 fresh_asp_profile_sha256.as_deref(),
                 &asp_audience,
                 release_baseline.zip(minimum_baseline_generation),
+                &signer_endpoint,
+                asp_store.as_deref(),
+                listen_port,
             )
             .await
         }
-        Mode::ComputeKey { config, realm } => {
-            let (_, key) = compute::authority(&config, &realm).await?;
+        Mode::ComputeKey {
+            config,
+            realm,
+            signer_endpoint,
+        } => {
+            let (_, key) = compute::authority(&config, &realm, &signer_endpoint).await?;
             println!("{}", hex::encode(key));
             Ok(())
         }

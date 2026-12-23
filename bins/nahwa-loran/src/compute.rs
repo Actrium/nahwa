@@ -12,7 +12,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) async fn authority(config: &Path, realm: &str) -> Result<(AppProfiles, [u8; 32])> {
+pub(super) async fn authority(
+    config: &Path,
+    realm: &str,
+    signer_endpoint: &str,
+) -> Result<(AppProfiles, [u8; 32])> {
     let audience = parse_realm_name(realm)?.domain().to_owned();
     let provider = fs::read_to_string(std::env::current_dir()?.join("provider"))?;
     ensure!(provider.trim() == audience, "unapproved Realm provider");
@@ -35,7 +39,7 @@ pub(super) async fn authority(config: &Path, realm: &str) -> Result<(AppProfiles
         .filter(|s| (32..=4096).contains(&s.len()))
         .context("missing Signer policy")?;
     let signer = SignerClientWrapper::new(GrpcClientConfig {
-        endpoint: "http://127.0.0.1:19450".into(),
+        endpoint: signer_endpoint.into(),
         loran_shared_key: psk.to_owned(),
         timeout_seconds: 5,
         enable_tls: false,
@@ -142,6 +146,9 @@ pub(super) async fn serve(
     fresh_asp_profile_sha256: Option<&str>,
     asp_audience: &str,
     release_baseline: Option<(PathBuf, u64)>,
+    signer_endpoint: &str,
+    asp_store: Option<&Path>,
+    listen_port: u16,
 ) -> Result<()> {
     let root = std::env::current_dir()?;
     let authority_dir = root.parent().context("missing Test service")?;
@@ -193,7 +200,7 @@ pub(super) async fn serve(
         "different measured reference"
     );
     let profile = read(dir, "profile.json")?;
-    let (profiles, public) = authority(config, &deployment.realm).await?;
+    let (profiles, public) = authority(config, &deployment.realm, signer_endpoint).await?;
     ensure!(
         deployment.verifier == public,
         "unexpected verifier identity"
@@ -283,8 +290,16 @@ pub(super) async fn serve(
     let identities = pool()
         .connect_with(conn(&authority_dir.join("state/loran.db")).read_only(true))
         .await?;
-    let asp_path = authority_dir.join("state/asp/asp.sqlite3");
-    ensure!(asp_path.symlink_metadata()?.is_file(), "missing ASP state");
+    let asp_path = asp_store
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| authority_dir.join("state/asp/asp.sqlite3"));
+    ensure!(
+        asp_path.is_absolute()
+            && asp_path.starts_with(authority_dir)
+            && asp_path.canonicalize()? == asp_path
+            && asp_path.symlink_metadata()?.is_file(),
+        "missing ASP state"
+    );
     let asp = Arc::new(Store::open_existing(&asp_path)?);
     let settings = Settings {
         asp_audience: asp_audience.to_owned(),
@@ -302,7 +317,7 @@ pub(super) async fn serve(
         Some(authority) => live::router_with_baseline(settings, authority).await?,
         None => live::router(settings).await?,
     };
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 29445)).await?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", listen_port)).await?;
     eprintln!("Test compute authority listening");
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     axum::serve(listener, router)
