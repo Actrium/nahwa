@@ -398,17 +398,19 @@ pub(super) async fn register(
         "unapproved profile or artifacts"
     );
     check_config(input, &public, fs::metadata(dir)?.uid())?;
-    let client_key = if open_join {
-        None
-    } else {
-        Some(credential(dir, &profile)?)
-    };
     // The trusted launcher supplies the same instance later committed by the
     // measured Launch. Admission and physical-channel proofs remain required.
     actr_hyper::bind_runtime_instance_id(instance)?;
     let node = Node::from_config_file(input.join("actr.toml"))
         .await
         .context(Stage("service configuration"))?;
+    let data_dir = node
+        .runtime_config()
+        .storage_root
+        .as_deref()
+        .and_then(Path::parent)
+        .unwrap_or(dir)
+        .to_path_buf();
     {
         let config = node.runtime_config();
         ensure!(
@@ -427,6 +429,13 @@ pub(super) async fn register(
             "invalid protected Service endpoints or caller ACL"
         );
     }
+    let client_key = if open_join {
+        open_service_credential(&data_dir, &profile, &pkg.r#type)
+            .await
+            .context(Stage("service registration"))?
+    } else {
+        credential(dir, &profile)?
+    };
     let node = node
         .with_actr_type(ty)
         .link(Actor { relay, routes })
@@ -434,17 +443,12 @@ pub(super) async fn register(
         .with_detached_oci_runtime(raw, sig, public, proto, archive, guest_log)
         .await
         .context(Stage("service metadata"))?;
-    let node = if let Some(client_key) = client_key {
-        node.with_realm_client_key(client_key)?
-            .with_actr_key_namespace("managed-runtime")?
-            .register_managed(endpoint, false)
-            .await
-    } else {
-        node.with_actr_key_namespace("managed-runtime")?
-            .register_managed(endpoint, true)
-            .await
-    }
-    .context(Stage("service registration"))?;
+    let node = node
+        .with_realm_client_key(client_key)?
+        .with_actr_key_namespace("managed-runtime")?
+        .register_managed(endpoint, open_join)
+        .await
+        .context(Stage("service registration"))?;
     let live = node.start().await.context(Stage("service startup"))?;
     let id = live.actr_id().to_string_repr();
     ensure!(live.actr_id().realm == realm, "wrong actor realm");
@@ -459,6 +463,132 @@ pub(super) async fn register(
         model,
         capabilities,
     })
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    use std::io::Read;
+    let mut buf = [0u8; N];
+    fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn load_or_create_open_key(
+    open_dir: &Path,
+    realm: &str,
+    provider_id: &str,
+    issuer_url: &str,
+    actor_type: &str,
+) -> Result<(std::path::PathBuf, ed25519_dalek::SigningKey, bool)> {
+    use actr_protocol::realm_membership::RealmClientKeyFile;
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::Write,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+
+    if !open_dir.exists() {
+        fs::DirBuilder::new().mode(0o700).create(open_dir)?;
+    }
+    let dir_md = fs::symlink_metadata(open_dir)?;
+    // Safety: geteuid has no preconditions and returns the caller's effective UID.
+    let my_uid = unsafe { libc::geteuid() };
+    ensure!(
+        dir_md.is_dir() && dir_md.uid() == my_uid && dir_md.mode() & 0o077 == 0,
+        "unexpected open-service client directory permissions"
+    );
+
+    let name = hex::encode(Sha256::digest(format!("{realm}\0{actor_type}")));
+    let path = open_dir.join(format!("{name}.json"));
+    if path.exists() {
+        let md = fs::symlink_metadata(&path)?;
+        ensure!(
+            md.is_file()
+                && md.nlink() == 1
+                && md.uid() == my_uid
+                && md.mode() & 0o077 == 0
+                && (1..=8192).contains(&md.len()),
+            "unexpected open-service client key permissions"
+        );
+        let (file, secret) = RealmClientKeyFile::parse(&fs::read_to_string(&path)?)?;
+        ensure!(
+            file.realm == realm && file.issuer == issuer_url && file.provider_id == provider_id,
+            "mismatched open-service client key"
+        );
+        return Ok((path, secret, false));
+    }
+
+    let seed = random_bytes::<32>()?;
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let file = RealmClientKeyFile::new(realm, provider_id, issuer_url, &key);
+    let bytes = serde_json::to_vec_pretty(&file)?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    out.write_all(&bytes)?;
+    out.sync_all()?;
+    Ok((path, key, true))
+}
+
+async fn open_service_credential(
+    data_dir: &Path,
+    profile: &AppProfile,
+    actor_type: &str,
+) -> Result<RealmClientKey> {
+    use actr_protocol::realm_membership::{MAX_LABEL_CHARS, MembershipOp, MembershipRequest};
+    use std::time::Duration;
+
+    let open_dir = data_dir.join("open-service-clients");
+    let (path, key, created) = load_or_create_open_key(
+        &open_dir,
+        &profile.app.name,
+        &profile.provider.id,
+        &profile.issuer.url,
+        actor_type,
+    )?;
+
+    let nonce = hex::encode(random_bytes::<32>()?);
+    let mut request = MembershipRequest::new(
+        MembershipOp::Join,
+        &profile.app.name,
+        &profile.provider.id,
+        &nonce,
+    );
+    request.public_key = Some(STANDARD.encode(key.verifying_key().to_bytes()));
+    request.label = Some(actor_type.chars().take(MAX_LABEL_CHARS).collect());
+    request.invite = None;
+    let body = serde_json::to_vec(&request.sign(&key))?;
+
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let url = format!("{}/membership", profile.issuer.url.trim_end_matches('/'));
+    let result = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .send()
+        .await;
+    match result {
+        Ok(response) if response.status().is_success() => Ok(RealmClientKey::new(
+            profile.app.name.clone(),
+            profile.provider.id.clone(),
+            key,
+        )),
+        Ok(response) => {
+            let status = response.status();
+            let detail = response.text().await.unwrap_or_default();
+            if created {
+                let _ = fs::remove_file(&path);
+            }
+            anyhow::bail!("open-service join rejected ({status}): {detail}");
+        }
+        Err(err) => Err(err).context("open-service join request failed"),
+    }
 }
 
 fn credential(dir: &Path, profile: &AppProfile) -> Result<RealmClientKey> {
@@ -830,6 +960,62 @@ mod tests {
         ] {
             assert!(approved_routes(&bad, proto).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn open_service_key_is_created_reused_and_validates_scope_and_mode() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("nahwa-open-key-{}", uuid::Uuid::new_v4()));
+        let dir = base.join("open-service-clients");
+        fs::create_dir_all(&base)?;
+
+        let (path, first, created) = load_or_create_open_key(
+            &dir,
+            "app-1@example.org",
+            "example.org",
+            "https://example.org/issuer",
+            "example.org/model@1.0.0",
+        )?;
+        assert!(created);
+        assert_eq!(fs::symlink_metadata(&path)?.mode() & 0o777, 0o600);
+
+        let (same_path, second, reused_created) = load_or_create_open_key(
+            &dir,
+            "app-1@example.org",
+            "example.org",
+            "https://example.org/issuer",
+            "example.org/model@1.0.0",
+        )?;
+        assert!(!reused_created);
+        assert_eq!(same_path, path);
+        assert_eq!(first.to_bytes(), second.to_bytes());
+
+        assert!(
+            load_or_create_open_key(
+                &dir,
+                "app-1@example.org",
+                "other.example",
+                "https://example.org/issuer",
+                "example.org/model@1.0.0",
+            )
+            .is_err()
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        assert!(
+            load_or_create_open_key(
+                &dir,
+                "app-1@example.org",
+                "example.org",
+                "https://example.org/issuer",
+                "example.org/model@1.0.0",
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&base);
         Ok(())
     }
 }
