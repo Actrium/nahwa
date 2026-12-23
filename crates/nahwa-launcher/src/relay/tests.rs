@@ -80,7 +80,7 @@ fn relay_has_no_fixed_lifetime_and_retains_workload_fencing() {
         spec: &spec,
         root: Path::new("/data/nahwa-test"),
         run: Path::new("/data/nahwa-test/run"),
-        credential: Path::new("/data/nahwa-test/control/realm-client.json"),
+        credential: Some(Path::new("/data/nahwa-test/control/realm-client.json")),
         unit: "nahwa-test",
         uid: 1001,
         gid: 1001,
@@ -236,6 +236,16 @@ fn deployment_is_bound_to_current_profile_and_service() {
     d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
     d.open_join = true;
     assert!(selection(&spec, &d, "solver", &raw, pin).is_err());
+    let mut open_profile: Value = serde_json::from_slice(&raw).unwrap();
+    open_profile["policy"]["membership"] = json!("open");
+    let open_raw = signed(open_profile);
+    let open_pin = hash_bytes(&open_raw);
+    d.realm_profile = Some(String::from_utf8(open_raw.clone()).unwrap());
+    d.open_join = false;
+    assert!(selection(&spec, &d, "solver", &open_raw, open_pin).is_err());
+    d.open_join = true;
+    assert!(selection(&spec, &d, "solver", &open_raw, open_pin).is_ok());
+    d.realm_profile = Some(String::from_utf8(raw.clone()).unwrap());
     d.open_join = false;
     d.generate_peer_acl = false;
     assert!(selection(&spec, &d, "solver", &raw, pin).is_err());
@@ -383,7 +393,9 @@ fn authenticated_detached_metadata() -> Result<()> {
         spec: &spec,
         root: Path::new("/data/test"),
         run: Path::new("/data/test/run-1"),
-        credential: Path::new("/data/test/control/test-operation/realm-client.json"),
+        credential: Some(Path::new(
+            "/data/test/control/test-operation/realm-client.json",
+        )),
         unit: "nahwa-test",
         uid: 1001,
         gid: 1001,
@@ -502,6 +514,29 @@ fn authenticated_detached_metadata() -> Result<()> {
         .unwrap();
     let config: toml::Value = toml::from_str(std::str::from_utf8(&config.1)?)?;
     assert!(config["acl"]["rules"].as_array().unwrap().is_empty());
+
+    let (mut open_deployment, mut open_profile) = fixture();
+    open_deployment.open_join = true;
+    open_profile["policy"]["membership"] = json!("open");
+    let open_raw = signed(open_profile);
+    open_deployment.realm_profile = Some(String::from_utf8(open_raw.clone())?);
+    let open_meta = Launch {
+        credential: None,
+        deployment: &open_deployment,
+        profile: &open_raw,
+        profile_sha256: hash_bytes(&open_raw),
+        ..launch
+    }
+    .metadata()?;
+    let open_wire = signed_json::parse(
+        open_meta
+            .iter()
+            .find(|(name, _)| *name == "deployment.json")
+            .unwrap()
+            .1
+            .as_slice(),
+    )?;
+    assert_eq!(open_wire["open_join"], true);
 
     let (mut verifier_deployment, mut verifier_profile) = fixture();
     verifier_profile["verifier"] = json!({

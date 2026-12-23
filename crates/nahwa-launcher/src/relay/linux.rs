@@ -140,22 +140,22 @@ fn install(spec: &Launch<'_>) -> Result<IpAddr> {
             && run.join("hyper/state/control.sock").as_os_str().len() < 108,
         "invalid relay setup"
     );
+    ensure!(
+        spec.credential.is_none() == spec.deployment.open_join,
+        "credential presence must match open_join"
+    );
     let hyper = run.join("hyper");
     let control = root.join("control");
     let exe = root.join("tools/actr");
-    for path in [
-        &hyper,
-        &root.join("tools"),
-        &control.join("release"),
-        spec.credential
-            .parent()
-            .context("missing credential directory")?,
-    ] {
+    for path in [&hyper, &root.join("tools"), &control.join("release")] {
         trusted_dir(path)?;
     }
+    if let Some(credential) = spec.credential {
+        trusted_dir(credential.parent().context("missing credential directory")?)?;
+    }
     private_dir(&root.join("actor-state"), uid, gid, 0o700)?;
-    {
-        let secret = spec.credential.symlink_metadata()?;
+    if let Some(credential) = spec.credential {
+        let secret = credential.symlink_metadata()?;
         ensure!(
             secret.is_file()
                 && secret.uid() == 0
@@ -252,15 +252,17 @@ pub(super) fn command(
         format!("BindReadOnlyPaths={exe} {managed} {root}/control/test.hosts:/etc/hosts"),
         format!("BindPaths={state} {ipc} {root}/actor-state"),
         format!("ReadWritePaths={state} {ipc} {root}/actor-state"),
-        format!(
-            "LoadCredential=realm-client.json:{}",
-            spec.credential.display()
-        ),
         format!("IPAddressAllow={addr}"),
         format!("StandardOutput=append:{run}/relay.log"),
         format!("StandardError=append:{run}/relay.log"),
     ] {
         cmd.arg("-p").arg(prop);
+    }
+    if let Some(credential) = spec.credential {
+        cmd.arg("-p").arg(format!(
+            "LoadCredential=realm-client.json:{}",
+            credential.display()
+        ));
     }
     cmd.args([
         format!("--setenv=HOME={state}"),

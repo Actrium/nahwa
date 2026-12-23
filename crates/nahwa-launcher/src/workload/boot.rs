@@ -292,7 +292,7 @@ fn authorize_direct(root: &Path, service: Uuid, operation: Uuid, revision: u64, 
     let approval = direct_approval(service, operation, revision)?;
     let deployment = approval.deployment.clone();
     ensure!(approval.matches_assignment(asp) && deployment.service == service
-        && deployment.generation != 0 && !asp.open_join && asp.generate_peer_acl,
+        && deployment.generation != 0 && asp.generate_peer_acl,
         "task differs from the current direct deployment approval");
     let profile = asp.realm_profile.as_deref().context("missing signed Test App Profile")?.as_bytes().to_vec();
     let document = parse_profile(&profile, asp)?;
@@ -312,7 +312,7 @@ fn parse_profile(raw: &[u8], asp: &asp_protocol::Deployment) -> Result<actr_prot
     let domain = actr_protocol::uri::parse_realm_name(&asp.realm)?;
     ensure!(document.app.name == asp.realm && document.provider.id == domain.domain()
         && document.app.status == actr_protocol::app_profile::AppStatus::Active
-        && document.policy.membership == actr_protocol::app_profile::MembershipMode::InviteOnly
+        && asp.open_join == (document.policy.membership == actr_protocol::app_profile::MembershipMode::Open)
         && document.sequence == asp.profile_sequence, "unrelated App Profile");
     Ok(document)
 }
@@ -358,7 +358,6 @@ fn authorize(root: &Path, service: Uuid, operation: Uuid, revision: u64, asp: &a
             && deployment.package_ref == r.package_ref
             && deployment.realm == asp.realm
             && deployment.profile_sequence == asp.profile_sequence
-            && !asp.open_join
             && asp.generate_peer_acl
             && asp.realm_profile.as_deref().map(str::as_bytes) == Some(&profile)
             && deployment.release == r.digest()?
@@ -628,20 +627,24 @@ impl Boot {
 
     pub(super) async fn start_relay(&self, pkg: &Package, guest_log: bool) -> Result<Arc<Relay>> {
         let a = &self.accounts;
-        let staged = self.snapshot.with_file_name("realm-client.json");
-        let credential = match staged.symlink_metadata() {
-            Ok(_) => staged,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.root.join("control/service-client/identity.json")
-            }
-            Err(e) => return Err(e.into()),
+        let credential = if self.asp.open_join {
+            None
+        } else {
+            let staged = self.snapshot.with_file_name("realm-client.json");
+            Some(match staged.symlink_metadata() {
+                Ok(_) => staged,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.root.join("control/service-client/identity.json")
+                }
+                Err(e) => return Err(e.into()),
+            })
         };
         Ok(Arc::new(
             Relay::start(relay::Launch {
                 spec: &self.spec,
                 root: &self.root,
                 run: &self.run,
-                credential: &credential,
+                credential: credential.as_deref(),
                 unit: &self.unit,
                 uid: a.hyper_uid,
                 gid: a.hyper_gid,

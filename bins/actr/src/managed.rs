@@ -108,6 +108,7 @@ fn verifier_binding(
     Ok(VerifierBinding {
         config: config.clone(),
         profile_sequence: sequence,
+        allow_unbound_streams: false,
     })
 }
 
@@ -291,9 +292,11 @@ pub(super) async fn register(
         "profile.json",
         actr_protocol::app_profile::MAX_APP_PROFILE_BYTES,
     )?;
+    let open_join = meta["open_join"]
+        .as_bool()
+        .context("missing open_join policy")?;
     ensure!(
-        meta["profile_sha256"] == hex::encode(actr_protocol::verifier::hash_bytes(&bytes))
-            && meta["open_join"] == false,
+        meta["profile_sha256"] == hex::encode(actr_protocol::verifier::hash_bytes(&bytes)),
         "unapproved application profile"
     );
     let profile = tokio::time::timeout(
@@ -384,7 +387,7 @@ pub(super) async fn register(
             && profile.app.name == realm
             && profile.app.status == AppStatus::Active
             && profile.provider.id == domain
-            && profile.policy.membership == MembershipMode::InviteOnly
+            && open_join == (profile.policy.membership == MembershipMode::Open)
             && meta["profile_sequence"] == profile.sequence
             && pkg.r#type == manifest.actr_type()
             && meta["package"]["service"]["actor_type"] == pkg.r#type
@@ -395,7 +398,11 @@ pub(super) async fn register(
         "unapproved profile or artifacts"
     );
     check_config(input, &public, fs::metadata(dir)?.uid())?;
-    let client_key = credential(dir, &profile)?;
+    let client_key = if open_join {
+        None
+    } else {
+        Some(credential(dir, &profile)?)
+    };
     // The trusted launcher supplies the same instance later committed by the
     // measured Launch. Admission and physical-channel proofs remain required.
     actr_hyper::bind_runtime_instance_id(instance)?;
@@ -426,12 +433,18 @@ pub(super) async fn register(
         .await?
         .with_detached_oci_runtime(raw, sig, public, proto, archive, guest_log)
         .await
-        .context(Stage("service metadata"))?
-        .with_realm_client_key(client_key)?
-        .with_actr_key_namespace("managed-runtime")?
-        .register_managed(endpoint, false)
-        .await
-        .context(Stage("service registration"))?;
+        .context(Stage("service metadata"))?;
+    let node = if let Some(client_key) = client_key {
+        node.with_realm_client_key(client_key)?
+            .with_actr_key_namespace("managed-runtime")?
+            .register_managed(endpoint, false)
+            .await
+    } else {
+        node.with_actr_key_namespace("managed-runtime")?
+            .register_managed(endpoint, true)
+            .await
+    }
+    .context(Stage("service registration"))?;
     let live = node.start().await.context(Stage("service startup"))?;
     let id = live.actr_id().to_string_repr();
     ensure!(live.actr_id().realm == realm, "wrong actor realm");

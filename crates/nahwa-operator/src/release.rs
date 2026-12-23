@@ -1,6 +1,6 @@
 //! Offline approval of an already signed OCI release.
 use actr_protocol::{
-    app_profile::{AppPackageSelection, AppProfile, AppStatus, MembershipMode, jcs},
+    app_profile::{AppPackageSelection, AppProfile, AppStatus, jcs},
     signed_json,
     verifier::{RealmVerifier, decode_digest, now_ms},
 };
@@ -186,7 +186,6 @@ pub fn deployment(document: &Path, key: &Path, release: &Path, out: &Path) -> Re
             && p.sequence == d.profile_sequence
             && p.app.name == d.realm
             && p.app.status == AppStatus::Active
-            && p.policy.membership == MembershipMode::InviteOnly
             && p.provider.id == actr_protocol::uri::parse_realm_name(&d.realm)?.domain()
             && !p.signature.key_id.is_empty()
             && STANDARD

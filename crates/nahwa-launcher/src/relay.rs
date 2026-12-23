@@ -30,7 +30,7 @@ pub struct Launch<'a> {
     pub spec: &'a Workload,
     pub root: &'a Path,
     pub run: &'a Path,
-    pub credential: &'a Path,
+    pub credential: Option<&'a Path>,
     pub unit: &'a str,
     pub uid: u32,
     pub gid: u32,
@@ -87,6 +87,7 @@ fn verifier_binding(
     Ok(Some(VerifierBinding {
         config: config.clone(),
         profile_sequence,
+        allow_unbound_streams: false,
     }))
 }
 
@@ -126,7 +127,7 @@ fn selection(
             .split_once('@')
             .is_some_and(|(_, domain)| domain == audience)
             && p.app.status == AppStatus::Active
-            && p.policy.membership == MembershipMode::InviteOnly
+            && d.open_join == (p.policy.membership == MembershipMode::Open)
             && p.provider.id == audience
             && !p.signature.key_id.is_empty()
             && STANDARD
@@ -138,7 +139,6 @@ fn selection(
             && p.provider.signaling.iter().any(|s| s.url == d.signaling)
             && d.profile_sequence > 0
             && p.sequence == d.profile_sequence
-            && !d.open_join
             && d.generate_peer_acl,
         "unexpected Test domain, endpoints or membership"
     );
@@ -340,7 +340,7 @@ impl Launch<'_> {
             "instance":self.instance,"deployment_digest":hex::encode(self.deployment_digest),
             "audience":actr_protocol::uri::parse_realm_name(&d.realm)?.domain(),
             "package":{"service":d.package.service}, "realm":d.realm, "issuer":d.issuer, "signaling":d.signaling,
-            "open_join":false, "profile_sequence":d.profile_sequence,
+            "open_join":d.open_join, "profile_sequence":d.profile_sequence,
             "routes":spec.routes,"model_index":spec.index,"format":"nahwa.managed-service/4","guest_log":self.guest_log,
             "target_package":self.target_package,
             "profile_sha256":hex::encode(self.profile_sha256),"hardware_profile":hex::encode(self.hardware_profile)
