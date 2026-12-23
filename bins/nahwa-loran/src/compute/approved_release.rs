@@ -3,7 +3,7 @@ use crate::release_baseline::{BaselinePolicy, Expected, TrustBinding};
 use actr_protocol::verifier::now_ms;
 use anyhow::Result;
 use loran_server::service::http::attestation::release_baseline::{
-    ApprovedReleaseBaseline, ReleaseBaselineAuthority,
+    ApprovedReleaseBaseline, MAX_STATUS_TTL_MS, ReleaseBaselineAuthority,
 };
 use std::path::Path;
 
@@ -47,7 +47,7 @@ impl Authority {
         // This is the lifetime of a fresh status observation, not an expiry
         // of the independently administered approval.
         let deadline = now_ms()
-            .checked_add(15_000)
+            .checked_add(MAX_STATUS_TTL_MS)
             .filter(|deadline| *deadline < (1 << 53))
             .ok_or_else(|| anyhow::anyhow!("baseline status deadline overflow"))?;
         Ok(ApprovedReleaseBaseline {
