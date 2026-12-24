@@ -21,6 +21,10 @@ use uuid::Uuid;
 
 mod packages;
 
+#[allow(dead_code)]
+#[path = "../../../crates/nahwa-provision/src/asp_endpoint.rs"]
+mod asp_endpoint;
+
 const LIMITED: &str = "/run/actrium/registration";
 const SPLIT_PROFILE: &str = "/run/actrium/registration-profile.json";
 const FRESH_PROFILE: &str = "/etc/actrium/fresh-asp-profile.json";
@@ -238,9 +242,7 @@ pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
         .unwrap_or_default();
     ensure!(
         actr_protocol::uri::ActrUri::from_domain(&domain)?.domain() == domain
-            && [18443, 18453, 8443]
-                .iter()
-                .any(|port| asp_url == format!("https://{domain}:{port}/")),
+            && asp_endpoint::validate_asp_url_for_domain(asp_url, &domain).is_ok(),
         "unexpected ASP endpoint"
     );
     asp_agent::run_vm(

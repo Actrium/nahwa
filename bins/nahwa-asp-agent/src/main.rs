@@ -16,6 +16,10 @@ use tokio::{
 #[cfg(any(test, feature = "launcher"))]
 use uuid::Uuid;
 
+#[allow(dead_code)]
+#[path = "../../../crates/nahwa-provision/src/asp_endpoint.rs"]
+mod asp_endpoint;
+
 #[derive(Parser)]
 struct Args {
     #[command(subcommand)]
@@ -142,10 +146,10 @@ async fn main() -> Result<()> {
             let domain = std::fs::read_to_string(pin)?.trim().to_owned();
             ensure!(
                 actr_protocol::uri::ActrUri::from_domain(&domain)?.domain() == domain
-                    && [18443, 18453, 8443]
-                        .iter()
-                        .any(|port| parsed.get("asp_url").and_then(|p| p.as_str())
-                            == Some(&format!("https://{domain}:{port}/"))),
+                    && parsed
+                        .get("asp_url")
+                        .and_then(|p| p.as_str())
+                        .is_some_and(|u| asp_endpoint::validate_asp_url_for_domain(u, &domain).is_ok()),
                 "unexpected ASP endpoint"
             );
             asp_agent::run_vm(

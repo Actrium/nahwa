@@ -1,4 +1,6 @@
 //! Authorize a single attached service volume. No result grants workload admission.
+#[cfg(any(test, target_os = "linux"))]
+mod asp_endpoint;
 #[cfg(target_os = "linux")]
 mod boot;
 #[cfg(any(test, target_os = "linux"))]
@@ -41,10 +43,18 @@ fn main() -> std::process::ExitCode {
             let mut input = Vec::new();
             if std::io::stdin().take(4097).read_to_end(&mut input).is_ok()
                 && input.len() <= 4096
-                && let Ok(reply) = fresh::accelerator_slot(&op, service, &input)
             {
-                println!("{reply}");
-                return std::process::ExitCode::SUCCESS;
+                match fresh::accelerator_slot(&op, service, &input) {
+                    Ok(reply) => {
+                        println!("{reply}");
+                        return std::process::ExitCode::SUCCESS;
+                    }
+                    Err(err) if fresh::is_transient_asp_error(&err) => {
+                        eprintln!("ACTRIUM_ACCELERATOR_SLOT_REJECTED");
+                        return std::process::ExitCode::from(75);
+                    }
+                    Err(_) => {}
+                }
             }
         }
         eprintln!("ACTRIUM_ACCELERATOR_SLOT_REJECTED");
@@ -57,11 +67,18 @@ fn main() -> std::process::ExitCode {
         let service = uuid(args.next());
         let operation = uuid(args.next());
         let revision = args.next().and_then(|value| value.into_string().ok()).and_then(|value| value.parse::<u64>().ok());
-        if let (Some(service), Some(operation), Some(revision), None) = (service, operation, revision, args.next())
-            && let Ok(approval) = fresh::deployment_approval(service, operation, revision)
-        {
-            println!("{approval}");
-            return std::process::ExitCode::SUCCESS;
+        if let (Some(service), Some(operation), Some(revision), None) = (service, operation, revision, args.next()) {
+            match fresh::deployment_approval(service, operation, revision) {
+                Ok(approval) => {
+                    println!("{approval}");
+                    return std::process::ExitCode::SUCCESS;
+                }
+                Err(err) if fresh::is_transient_asp_error(&err) => {
+                    eprintln!("ACTRIUM_DIRECT_DEPLOYMENT_REJECTED");
+                    return std::process::ExitCode::from(75);
+                }
+                Err(_) => {}
+            }
         }
         eprintln!("ACTRIUM_DIRECT_DEPLOYMENT_REJECTED");
         return std::process::ExitCode::FAILURE;

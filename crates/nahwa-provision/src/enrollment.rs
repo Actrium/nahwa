@@ -238,7 +238,8 @@ impl Enrollment {
             ensure!(!public.is_weak(), "weak operator key");
         }
         ensure!(
-            matches!(self.port, 8443 | 18443 | 18453) && dns(domain),
+            crate::asp_endpoint::is_valid_port(self.port)
+                && crate::asp_endpoint::is_valid_domain(domain),
             "invalid provider"
         );
         ensure!(
@@ -489,12 +490,20 @@ pub(super) fn read_fresh_volume_binding(root: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn read_fresh_provider(root: &Path) -> Result<String> {
+pub(super) fn read_fresh_endpoint(root: &Path) -> Result<(String, u16)> {
     let agent = install::identity("asp-agent")?;
     let raw = install::read(&root.join("agent/provider"), (0, agent.1), 0o640, 255)?;
     let provider = String::from_utf8(raw)?.trim().to_owned();
     ensure!(!provider.is_empty(), "missing enrolled ASP provider");
-    Ok(provider)
+    let config_raw = install::read(&root.join("agent/config.toml"), (0, agent.1), 0o640, 65536)?;
+    let config: toml::Value = toml::from_str(std::str::from_utf8(&config_raw)?)?;
+    let asp_url = config
+        .get("asp_url")
+        .and_then(|v| v.as_str())
+        .context("missing enrolled ASP URL")?;
+    let port = crate::asp_endpoint::validate_asp_url_for_domain(asp_url, &provider)
+        .map_err(anyhow::Error::msg)?;
+    Ok((provider, port))
 }
 
 #[cfg(target_os = "linux")]

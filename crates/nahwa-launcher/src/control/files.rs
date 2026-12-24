@@ -12,6 +12,10 @@ use std::{
 };
 use uuid::Uuid;
 
+#[allow(dead_code)]
+#[path = "../../../nahwa-provision/src/asp_endpoint.rs"]
+mod asp_endpoint;
+
 const MAX_DEPLOYMENT: u64 = 4 * 1024 * 1024;
 const MAX_CONTROL: u64 = 8192;
 const CREDENTIAL_NAME: &str = "realm-client.json";
@@ -245,9 +249,7 @@ pub(super) fn asp_origin(root: &Path) -> Result<String> {
     let ca = agent.join("asp-ca.pem");
     ensure!(
         actr_protocol::uri::ActrUri::from_domain(domain)?.domain() == domain
-            && [8443, 18443, 18453]
-                .iter()
-                .any(|port| url == format!("https://{domain}:{port}/"))
+            && asp_endpoint::validate_asp_url_for_domain(url, domain).is_ok()
             && config.get("ca_certificate").and_then(|v| v.as_str()) == ca.to_str()
             && !read_root(&ca, false, 16384)?.is_empty(),
         "unapproved ASP configuration"

@@ -20,6 +20,11 @@ use tokio::{
 };
 
 const INTERVAL: Duration = Duration::from_secs(7);
+const TRANSIENT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+fn should_retry_refresh(err: &anyhow::Error, slot_still_fresh: bool) -> bool {
+    crate::authority::is_transient_verifier_error(err) && slot_still_fresh
+}
 
 async fn finish_release<T, L, LocalFuture, F, Fut>(
     drained: bool,
@@ -138,7 +143,13 @@ impl Monitor {
             let mut timer = interval_at(start + INTERVAL, INTERVAL);
             timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
             while tick(&mut timer, &mut rx).await {
-                if refresh(&client, &assignment, &state).await.is_err() {
+                if let Err(err) = refresh(&client, &assignment, &state).await {
+                    let still_fresh = lock(&state).is_ok_and(|mut g| g.active.check().is_ok());
+                    if should_retry_refresh(&err, still_fresh) {
+                        let retry_after = Instant::now() + TRANSIENT_RETRY_INTERVAL;
+                        timer.reset_at(retry_after);
+                        continue;
+                    }
                     // Receiver closure also notifies revoked() on a panic.
                     if let Ok(mut guard) = lock(&state) {
                         let _ = guard.active.fence();
@@ -409,5 +420,17 @@ mod tests {
         let (tx, mut rx) = watch::channel(false);
         drop(tx);
         assert!(!tick(&mut timer, &mut rx).await);
+    }
+
+    #[test]
+    fn refresh_retries_only_transient_errors_while_slot_is_fresh() {
+        let transient = anyhow::Error::new(crate::authority::TransientVerifierError(
+            "ASP accelerator temporarily unavailable",
+        ));
+        let permanent = anyhow!("ASP refused accelerator transition");
+        assert!(should_retry_refresh(&transient, true));
+        assert!(!should_retry_refresh(&transient, false));
+        assert!(!should_retry_refresh(&permanent, true));
+        assert!(!should_retry_refresh(&permanent, false));
     }
 }

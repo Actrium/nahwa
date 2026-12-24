@@ -52,7 +52,8 @@ struct Profile {
 pub(super) fn resume_network(raw: &[u8]) -> Result<Network> {
     let profile: Profile = serde_json::from_slice(raw)?;
     ensure!(
-        profile.format == "actrium.pool-profile/1" && matches!(profile.port, 8443 | 18443 | 18453),
+        profile.format == "actrium.pool-profile/1"
+            && crate::asp_endpoint::is_valid_port(profile.port),
         "invalid ASP profile"
     );
     profile.network.validate()?;
@@ -126,11 +127,8 @@ pub(super) fn status_endpoint(raw: &[u8]) -> Result<(String, String)> {
     let p: Profile = serde_json::from_slice(raw)?;
     ensure!(
         p.format == "actrium.pool-profile/1"
-            && matches!(p.port, 8443 | 18443 | 18453)
-            && !p.provider.is_empty()
-            && p.provider
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')),
+            && crate::asp_endpoint::is_valid_port(p.port)
+            && crate::asp_endpoint::is_valid_domain(&p.provider),
         "invalid authority endpoint"
     );
     Ok((

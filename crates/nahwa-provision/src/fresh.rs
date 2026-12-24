@@ -10,7 +10,8 @@ use uuid::Uuid;
 mod control;
 #[cfg(target_os = "linux")]
 pub(super) use control::{
-    accelerator_slot, activate_volume, deployment_approval, public_boot_identity,
+    accelerator_slot, activate_volume, deployment_approval, is_transient_asp_error,
+    public_boot_identity,
 };
 
 pub(super) const INPUT_FORMAT: &str = "actrium.fresh-asp-bootstrap/1";
@@ -36,9 +37,12 @@ pub(super) struct Profile {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asp_url: Option<String>,
     format: String,
     invitation: String,
-    provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
 }
 
 pub(super) struct Registration {
@@ -90,14 +94,26 @@ impl Profile {
             input.format == INPUT_FORMAT && serde_json::to_vec(&input)? == raw,
             "invalid fresh registration"
         );
+        let (provider, port) = match (input.asp_url, input.provider) {
+            (Some(url), None) => crate::asp_endpoint::parse_asp_url(&url).map_err(anyhow::Error::msg)?,
+            (None, Some(raw_provider)) => {
+                if raw_provider.starts_with("https://") {
+                    crate::asp_endpoint::parse_asp_url(&raw_provider).map_err(anyhow::Error::msg)?
+                } else {
+                    ensure!(crate::asp_endpoint::is_valid_domain(&raw_provider), "invalid provider");
+                    (raw_provider, self.port)
+                }
+            }
+            _ => anyhow::bail!("fresh registration requires exactly one of asp_url or provider"),
+        };
         let enrollment = Enrollment {
             service: Uuid::nil(),
             registration_profile: Some(self.digest),
             fresh_asp: true,
             operator: String::new(),
             invitation: Some(input.invitation),
-            provider: input.provider,
-            port: self.port,
+            provider,
+            port,
             ca_pem: self.ca_pem,
             agent_ca_pem: Some(self.agent_ca_pem),
             package_origin: None,
@@ -112,5 +128,82 @@ impl Profile {
             enrollment,
             network: self.network,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enrollment::TOOLS;
+
+    fn test_profile() -> Profile {
+        let tools = TOOLS
+            .iter()
+            .enumerate()
+            .map(|(i, (k, _))| ((*k).to_owned(), hex::encode([i as u8 + 1; 32])))
+            .collect();
+        let pem = "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n".to_owned();
+        Profile {
+            format: PROFILE_FORMAT.into(),
+            port: 18453,
+            ca_pem: pem.clone(),
+            agent_ca_pem: pem,
+            cpu_millis: 1000,
+            memory_bytes: 1024,
+            network: serde_json::from_value(serde_json::json!({
+                "mac": "auto",
+                "dns": "100.100.2.136",
+                "ntp": "100.100.61.88"
+            }))
+            .unwrap(),
+            tools,
+            digest: [7; 32],
+        }
+    }
+
+    #[test]
+    fn registration_accepts_single_asp_url_and_legacy_provider() -> Result<()> {
+        let inv = "ab".repeat(32);
+        for (raw, expected_host, expected_port) in [
+            (
+                format!(r#"{{"asp_url":"https://asp.example.com:19443/","format":"{INPUT_FORMAT}","invitation":"{inv}"}}"#),
+                "asp.example.com",
+                19443,
+            ),
+            (
+                format!(r#"{{"asp_url":"https://asp.example.com","format":"{INPUT_FORMAT}","invitation":"{inv}"}}"#),
+                "asp.example.com",
+                443,
+            ),
+            (
+                format!(r#"{{"format":"{INPUT_FORMAT}","invitation":"{inv}","provider":"asp.example.com"}}"#),
+                "asp.example.com",
+                18453,
+            ),
+            (
+                format!(r#"{{"format":"{INPUT_FORMAT}","invitation":"{inv}","provider":"https://asp.example.com:9443/"}}"#),
+                "asp.example.com",
+                9443,
+            ),
+        ] {
+            let reg = test_profile().registration(raw.as_bytes())?;
+            assert_eq!(reg.enrollment.provider, expected_host);
+            assert_eq!(reg.enrollment.port, expected_port);
+        }
+
+        for bad in [
+            format!(r#"{{"format":"{INPUT_FORMAT}","invitation":"{inv}"}}"#),
+            format!(r#"{{"asp_url":"https://asp.example.com:8443/","format":"{INPUT_FORMAT}","invitation":"{inv}","provider":"asp.example.com"}}"#),
+            format!(r#"{{"asp_url":"http://asp.example.com:8443/","format":"{INPUT_FORMAT}","invitation":"{inv}"}}"#),
+            format!(r#"{{"asp_url":"https://u:p@asp.example.com:8443/","format":"{INPUT_FORMAT}","invitation":"{inv}"}}"#),
+            format!(r#"{{"asp_url":"https://asp.example.com:8443/?x=1","format":"{INPUT_FORMAT}","invitation":"{inv}"}}"#),
+            format!(r#"{{"asp_url":"https://asp.example.com:8443/#x","format":"{INPUT_FORMAT}","invitation":"{inv}"}}"#),
+            format!(r#"{{"asp_url":"https://asp.example.com:8443/sub","format":"{INPUT_FORMAT}","invitation":"{inv}"}}"#),
+            format!(r#"{{"asp_url":"https://asp.example.com:0/","format":"{INPUT_FORMAT}","invitation":"{inv}"}}"#),
+            format!(r#"{{"format":"{INPUT_FORMAT}","invitation":"{inv}","provider":"127.0.0.1"}}"#),
+        ] {
+            assert!(test_profile().registration(bad.as_bytes()).is_err(), "expected error for {bad}");
+        }
+        Ok(())
     }
 }

@@ -26,6 +26,9 @@ enum AuthorityState {
     #[default]
     Unchecked,
     Fresh(Instant),
+    Degraded {
+        since: Instant,
+    },
     Fenced,
 }
 
@@ -56,7 +59,26 @@ impl CurrentAuthority {
             return Ok(());
         }
         let start = Instant::now();
-        verify()?;
+        if let Err(err) = verify() {
+            if !force
+                && matches!(
+                    previous,
+                    AuthorityState::Fresh(_) | AuthorityState::Degraded { .. }
+                )
+                && crate::authority::is_transient_verifier_error(&err)
+            {
+                let since = match previous {
+                    AuthorityState::Degraded { since } => since,
+                    _ => start,
+                };
+                if since.elapsed() < super::monitor::CONTROL_PLANE_GRACE {
+                    check_local()?;
+                    *state = AuthorityState::Degraded { since };
+                    return Ok(());
+                }
+            }
+            return Err(err);
+        }
         // The assignment can change while the online check is in flight.
         check_local()?;
         ensure!(
@@ -278,6 +300,13 @@ fn direct_approval(service: Uuid, operation: Uuid, revision: u64) -> Result<Dire
         .args(["-k", "1", "4", "/usr/local/libexec/nahwa-provision", "verify-direct-deployment",
                &service.to_string(), &operation.to_string(), &revision.to_string()])
         .env_clear().stdin(Stdio::null()).stderr(Stdio::null()).output()?;
+    if matches!(output.status.code(), Some(75) | Some(124)) {
+        return Err(anyhow::Error::new(
+            crate::authority::TransientVerifierError(
+                "direct deployment approval temporarily unavailable",
+            ),
+        ));
+    }
     ensure!(output.status.success() && (1..=144 * 1024).contains(&output.stdout.len()),
         "direct deployment approval unavailable");
     Ok(serde_json::from_value(signed_json::parse(&output.stdout)?)?)
@@ -760,6 +789,85 @@ mod tests {
             AuthorityState::Fresh(Instant::now().checked_sub(AUTHORITY_CACHE).unwrap());
         authority.check(false, || Ok(()), success)?;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn current_authority_grace_covers_only_transient_steady_state_failures() -> Result<()> {
+        let transient = || {
+            Err(anyhow::Error::new(
+                crate::authority::TransientVerifierError("ASP temporarily unavailable"),
+            ))
+        };
+
+        // Initial unchecked failure still fences immediately.
+        let unchecked = CurrentAuthority::default();
+        assert!(unchecked.check(false, || Ok(()), transient).is_err());
+        assert!(unchecked.check(false, || Ok(()), || Ok(())).is_err());
+
+        // Forced check still fences immediately on transient error.
+        let forced = CurrentAuthority::default();
+        forced.check(false, || Ok(()), || Ok(()))?;
+        assert!(forced.check(true, || Ok(()), transient).is_err());
+        assert!(forced.check(false, || Ok(()), || Ok(())).is_err());
+
+        // Steady-state transient error enters Degraded and preserves first `since`.
+        let degraded = CurrentAuthority::default();
+        degraded.check(false, || Ok(()), || Ok(()))?;
+        *degraded.0.lock().unwrap() =
+            AuthorityState::Fresh(Instant::now().checked_sub(AUTHORITY_CACHE).unwrap());
+        degraded.check(false, || Ok(()), transient)?;
+        let first_since = match *degraded.0.lock().unwrap() {
+            AuthorityState::Degraded { since } => since,
+            _ => panic!("expected Degraded state"),
+        };
+        degraded.check(false, || Ok(()), transient)?;
+        assert!(matches!(
+            *degraded.0.lock().unwrap(),
+            AuthorityState::Degraded { since } if since == first_since
+        ));
+
+        // Local check failure still fences even while Degraded.
+        let local_fail = CurrentAuthority::default();
+        local_fail.check(false, || Ok(()), || Ok(()))?;
+        *local_fail.0.lock().unwrap() =
+            AuthorityState::Fresh(Instant::now().checked_sub(AUTHORITY_CACHE).unwrap());
+        local_fail.check(false, || Ok(()), transient)?;
+        assert!(
+            local_fail
+                .check(false, || anyhow::bail!("operation superseded"), || Ok(()))
+                .is_err()
+        );
+        assert!(local_fail.check(false, || Ok(()), || Ok(())).is_err());
+
+        // Non-transient error still fences immediately even while Degraded.
+        let perm_fail = CurrentAuthority::default();
+        perm_fail.check(false, || Ok(()), || Ok(()))?;
+        *perm_fail.0.lock().unwrap() =
+            AuthorityState::Fresh(Instant::now().checked_sub(AUTHORITY_CACHE).unwrap());
+        perm_fail.check(false, || Ok(()), transient)?;
+        assert!(
+            perm_fail
+                .check(false, || Ok(()), || anyhow::bail!("approval changed"))
+                .is_err()
+        );
+        assert!(perm_fail.check(false, || Ok(()), || Ok(())).is_err());
+
+        // Recovery resets state back to Fresh.
+        degraded.check(false, || Ok(()), || Ok(()))?;
+        assert!(matches!(
+            *degraded.0.lock().unwrap(),
+            AuthorityState::Fresh(_)
+        ));
+
+        // Grace expiry permanently fences.
+        *degraded.0.lock().unwrap() = AuthorityState::Degraded {
+            since: Instant::now()
+                .checked_sub(super::monitor::CONTROL_PLANE_GRACE)
+                .unwrap(),
+        };
+        assert!(degraded.check(false, || Ok(()), transient).is_err());
+        assert!(degraded.check(false, || Ok(()), || Ok(())).is_err());
         Ok(())
     }
 

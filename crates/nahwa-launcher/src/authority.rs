@@ -29,6 +29,21 @@ const SKEW_MS: u64 = 250;
 const NORMAL: Duration = Duration::from_secs(12);
 const LONG: Duration = Duration::from_secs(110);
 
+#[derive(Debug)]
+pub(crate) struct TransientVerifierError(pub(crate) &'static str);
+
+impl std::fmt::Display for TransientVerifierError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for TransientVerifierError {}
+
+pub(crate) fn is_transient_verifier_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| cause.is::<TransientVerifierError>())
+}
+
 #[derive(Clone)]
 pub struct Client {
     scope: Scope,
@@ -227,7 +242,15 @@ impl Client {
                 .body(body)
                 .send()
                 .await
-                .map_err(|_| anyhow!("verifier unavailable"))?;
+                .map_err(|_| anyhow::Error::new(TransientVerifierError("verifier unavailable")))?;
+            if matches!(
+                response.status(),
+                StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+            ) {
+                return Err(anyhow::Error::new(TransientVerifierError(
+                    "verifier temporarily unavailable",
+                )));
+            }
             ensure!(
                 response.status() == StatusCode::OK
                     && !response.headers().contains_key(header::CONTENT_ENCODING)
@@ -240,7 +263,7 @@ impl Client {
             while let Some(chunk) = response
                 .chunk()
                 .await
-                .map_err(|_| anyhow!("verifier read failed"))?
+                .map_err(|_| anyhow::Error::new(TransientVerifierError("verifier read failed")))?
             {
                 ensure!(
                     chunk.len() < MAX_WIRE_BYTES - wire.len(),
@@ -251,7 +274,7 @@ impl Client {
             self.verify(&wire, &request).await
         })
         .await
-        .map_err(|_| anyhow!("verifier timed out"))?
+        .map_err(|_| anyhow::Error::new(TransientVerifierError("verifier timed out")))?
     }
 
     async fn verify(&self, wire: &[u8], request: &Request) -> Result<Value> {
@@ -339,7 +362,14 @@ impl Client {
             }
             let output = tokio::time::timeout(NORMAL, child.wait_with_output())
                 .await
-                .map_err(|_| anyhow!("ASP accelerator request timed out"))??;
+                .map_err(|_| {
+                    anyhow::Error::new(TransientVerifierError("ASP accelerator request timed out"))
+                })??;
+            if output.status.code() == Some(75) {
+                return Err(anyhow::Error::new(TransientVerifierError(
+                    "ASP accelerator temporarily unavailable",
+                )));
+            }
             ensure!(
                 output.status.success() && (1..=16 * 1024).contains(&output.stdout.len()),
                 "ASP refused accelerator transition"
@@ -754,5 +784,95 @@ mod tests {
             );
             server.await.unwrap();
         }
+    }
+
+    async fn mock_status(status: StatusCode) -> (Client, JoinHandle<()>) {
+        let mut c = client("example@example.invalid").unwrap();
+        let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        c.base = format!(
+            "http://{}/verifier/v1/compute",
+            socket.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = socket.accept().await.unwrap();
+            let mut io = BufReader::new(stream);
+            let mut line = String::new();
+            let mut len = 0usize;
+            loop {
+                line.clear();
+                if io.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    len = n.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            if len > 0 {
+                let _ = io.read_exact(&mut body).await;
+            }
+            let reason = status.canonical_reason().unwrap_or("Error");
+            let header = format!(
+                "HTTP/1.1 {} {reason}\r\nContent-Length: 0\r\n\r\n",
+                status.as_u16()
+            );
+            let _ = io.write_all(header.as_bytes()).await;
+        });
+        (c, server)
+    }
+
+    #[tokio::test]
+    async fn transient_vs_permanent_verifier_error_classification() {
+        for status in [StatusCode::BAD_GATEWAY, StatusCode::SERVICE_UNAVAILABLE] {
+            let (c, server) = mock_status(status).await;
+            let err = c.call("current", json!({})).await.unwrap_err();
+            assert!(
+                is_transient_verifier_error(&err),
+                "expected {status} to be transient, got: {err}"
+            );
+            server.await.unwrap();
+        }
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::FORBIDDEN,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let (c, server) = mock_status(status).await;
+            let err = c.call("current", json!({})).await.unwrap_err();
+            assert!(
+                !is_transient_verifier_error(&err),
+                "expected {status} to be non-transient, got: {err}"
+            );
+            server.await.unwrap();
+        }
+        // Connection refused is transient.
+        let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let mut c = client("example@example.invalid").unwrap();
+        c.base = format!("http://{addr}/verifier/v1/compute");
+        let err = c.call("current", json!({})).await.unwrap_err();
+        assert!(is_transient_verifier_error(&err), "connect refused: {err}");
+        // Timeout is transient.
+        let socket = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        c.base = format!(
+            "http://{}/verifier/v1/compute",
+            socket.local_addr().unwrap()
+        );
+        let err = c
+            .exchange("current", json!({}), Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(is_transient_verifier_error(&err), "timeout: {err}");
+        // Invalid signature is non-transient.
+        let (c, server) = mock("current", |req| {
+            let mut bad = reply(req, json!({"ok":true}));
+            bad[0] ^= 0x01;
+            bad
+        })
+        .await;
+        let err = c.call("current", json!({})).await.unwrap_err();
+        assert!(!is_transient_verifier_error(&err), "invalid reply: {err}");
+        server.await.unwrap();
     }
 }
