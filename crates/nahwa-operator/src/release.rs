@@ -198,13 +198,12 @@ pub fn deployment(document: &Path, key: &Path, release: &Path, out: &Path) -> Re
             && decode_digest(&r.model_sha256) == Some(d.model),
         "placement differs from release"
     );
+    let manifest = read(&release.join("manifest.toml"), 1 << 20)?;
+    let sig = read(&release.join("manifest.sig"), 64)?;
     if let Some(lock) = dependency_lock(release)? {
-        checked.verify_manifest_lock(
-            selected,
-            &read(&release.join("manifest.toml"), 1 << 20)?,
-            &read(&release.join("manifest.sig"), 64)?,
-            Some(&lock),
-        )?;
+        checked.verify_manifest_lock(selected, &manifest, &sig, Some(&lock))?;
+    } else {
+        checked.verify_manifest_selection(selected, &manifest, &sig)?;
     }
     let signature = key
         .sign(&d.signing_input().map_err(anyhow::Error::msg)?)

@@ -271,11 +271,17 @@ impl BaselinePolicy {
                 floor.canonicalize()? != self.authority_directory.canonicalize()?,
                 "floor directory must be distinct from authority directory"
             );
-            match floor.join("baseline.json").symlink_metadata() {
+            let floor_file = floor.join("baseline.json");
+            match floor_file.symlink_metadata() {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(e) => return Err(e.into()),
                 Ok(_) => {}
             }
+            ensure!(
+                floor_file.canonicalize()?
+                    != self.authority_directory.join("baseline.json").canonicalize()?,
+                "floor baseline file must be distinct from authority baseline file"
+            );
             ensure!(
                 read(floor, "baseline.json", self.owner, 8192)? == authority,
                 "baseline rollback or incomplete update"
@@ -963,6 +969,16 @@ mod tests {
         let alias_floor = f.root.join("alias-floor");
         std::os::unix::fs::symlink(f.root.join("authority"), &alias_floor)?;
         policy.floor_directory = Some(alias_floor);
+        assert!(policy.check(&f.expected, 100).is_err());
+
+        // File-level symlink pointing back to authority/baseline.json must fail.
+        let file_alias_floor = f.root.join("file-alias-floor");
+        fs::create_dir(&file_alias_floor)?;
+        std::os::unix::fs::symlink(
+            f.root.join("authority/baseline.json"),
+            file_alias_floor.join("baseline.json"),
+        )?;
+        policy.floor_directory = Some(file_alias_floor);
         assert!(policy.check(&f.expected, 100).is_err());
 
         // Contradictory tool/driver fields are rejected when the key is present.
