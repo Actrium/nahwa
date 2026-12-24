@@ -1,48 +1,41 @@
-//! Verify one content-addressed public model release. The on-disk code
-//! snapshot excludes model resources, which stay private until admission.
+//! Authenticate package metadata (Ed25519 manifest signature, layout,
+//! contracts, and routes) directly from the ZIP64 archive without hashing the
+//! full multi-GB archive, model weights, or runtime image at startup.
 use crate::spec::Workload;
 use actr_pack::{
-    ActrPackageManifest, MAX_ARCHIVE_BYTES, compute_key_id,
-    egress::{ACTR_CALL_CAPABILITY, PRIVACY_CONTRACT_PATH},
-    oci::{
-        ACTR_RECEIVE, CONTAINER_PROFILE, DATA_READ_ONLY, GPU_CUDA, OCI_AMD64_PLATFORM,
-        OCI_GUEST_LOG_CAPABILITY, OCI_IPC_PROFILE, OciLimits,
-        resources::{LocalPackage, ResourceLimits},
+    ActrPackageManifest, MAX_ARCHIVE_BYTES, ValidatedActrIdentity, compute_key_id,
+    egress::{
+        ACTR_CALL_CAPABILITY, HTTP_CAPABILITY, HTTPS_CAPABILITY, PRIVACY_CONTRACT_PATH,
+        privacy_contract_capabilities,
     },
+    oci::{ACTR_RECEIVE, CONTAINER_PROFILE, DATA_READ_ONLY, GPU_CUDA, OCI_AMD64_PLATFORM, OCI_GUEST_LOG_CAPABILITY, OCI_IPC_PROFILE},
 };
 use actr_protocol::verifier::{decode_digest, hash_bytes};
 use anyhow::{Context, Result, ensure};
 use asp_protocol::Artifact;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{Signature, VerifyingKey};
 use nahwa_integrity::model::{ModelIndex, ModelStage, PublishedModel};
 use rustix::fs::{self as unix, Mode, OFlags};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{File, Metadata},
-    io,
+    io::{self, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
+#[cfg(any(target_os = "linux", test))]
+use zip::CompressionMethod;
+use zip::ZipArchive;
 
 const MAX_MODEL_FILES: usize = 1024;
 const MODEL_LIMIT: u64 = 100 << 30;
+#[cfg(any(target_os = "linux", test))]
 const CODE_LIMIT: u64 = 256 << 20;
 const RUNTIME_LIMIT: u64 = 32 << 30;
 const INDEX_LIMIT: u64 = 1 << 20;
-
-fn resource_limits(approved_size: u64) -> ResourceLimits {
-    let defaults = OciLimits::default();
-    let archive_bytes = approved_size.min(defaults.archive_bytes);
-    ResourceLimits {
-        oci: OciLimits {
-            archive_bytes,
-            unpacked_layer_bytes: CODE_LIMIT.min(defaults.unpacked_layer_bytes),
-        },
-        staging_bytes: CODE_LIMIT,
-        // ZIP STORE resources share the signed archive's byte budget.
-        resource_bytes: archive_bytes.min(MODEL_LIMIT + RUNTIME_LIMIT + INDEX_LIMIT),
-    }
-}
+const MAX_SIGNATURE_BYTES: usize = 64;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod incoming;
@@ -380,53 +373,294 @@ impl Source {
     }
 }
 
-fn verified_payloads(
-    local: &mut LocalPackage,
-    expected: &Expected<'_>,
-) -> Result<(
-    ModelIndex,
-    u64,
-    Runtime,
-    Vec<u8>,
-    Vec<u8>,
-    Option<Vec<u8>>,
-    std::collections::BTreeMap<String, Vec<u8>>,
-)> {
+/// A byte range of a signed, stored resource inside the opened ZIP64 archive.
+/// Keeps the original read-only inode open and checks inode stability on each
+/// read without re-hashing multi-GB payloads.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct ResourceView {
+    file: File,
+    owner: u32,
+    stamp: Stamp,
+    offset: u64,
+    size: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ResourceView {
+    pub fn len(&self) -> u64 {
+        self.size
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    /// Reject modification, replacement, aliasing, or chmod, even on short reads.
+    pub fn read_at(&self, out: &mut [u8], offset: u64) -> Result<usize> {
+        use std::os::unix::fs::FileExt;
+        self.check()?;
+        let remaining = self.size.saturating_sub(offset);
+        let n = usize::try_from(remaining.min(out.len() as u64))
+            .context("resource range overflow")?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let start = self
+            .offset
+            .checked_add(offset)
+            .context("resource range overflow")?;
+        self.file.read_exact_at(&mut out[..n], start)?;
+        self.check()?;
+        Ok(n)
+    }
+
+    fn check(&self) -> Result<()> {
+        let md = self.file.metadata()?;
+        ensure!(
+            Stamp::file(md, self.owner, self.stamp.size)? == self.stamp,
+            "local archive inode changed or aliased"
+        );
+        let flags = unix::fcntl_getfl(&self.file)?;
+        ensure!(
+            flags & OFlags::ACCMODE == OFlags::RDONLY,
+            "local archive requires a read-only descriptor"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resource_view(
+    archive: &mut ZipArchive<File>,
+    manifest: &ActrPackageManifest,
+    source_fd: &File,
+    stamp: Stamp,
+    owner: u32,
+    path: &str,
+) -> Result<ResourceView> {
+    let entry = manifest
+        .files
+        .iter()
+        .find(|e| e.role == "resource" && e.path == path)
+        .context("undeclared OCI resource")?;
+    let file = archive.by_name(&entry.path)?;
+    let offset = file.data_start().context("missing resource data")?;
     ensure!(
-        hash_bytes(&local.package().verification().manifest_raw) == expected.manifest_sha256,
+        file.compression() == CompressionMethod::Stored
+            && file.size() == entry.size
+            && file.compressed_size() == entry.size
+            && file.name_raw() == entry.path.as_bytes()
+            && offset
+                .checked_add(entry.size)
+                .is_some_and(|n| n <= stamp.size),
+        "invalid resource view"
+    );
+    let view = ResourceView {
+        file: source_fd.try_clone()?,
+        owner,
+        stamp,
+        offset,
+        size: entry.size,
+    };
+    view.check()?;
+    Ok(view)
+}
+
+fn read_zip_entry_bounded(
+    archive: &mut ZipArchive<File>,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let entry = archive.by_name(path)?;
+    ensure!(
+        entry.name_raw() == path.as_bytes() && entry.size() <= limit as u64,
+        "invalid or oversized ZIP metadata entry: {path}"
+    );
+    let mut out = Vec::with_capacity(entry.size() as usize);
+    entry.take(limit as u64 + 1).read_to_end(&mut out)?;
+    ensure!(
+        out.len() <= limit,
+        "ZIP metadata entry exceeds limit: {path}"
+    );
+    Ok(out)
+}
+
+fn read_signed_metadata(
+    archive: &mut ZipArchive<File>,
+    manifest: &ActrPackageManifest,
+    path: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let entry = manifest
+        .files
+        .iter()
+        .find(|e| e.path == path)
+        .with_context(|| format!("undeclared metadata entry: {path}"))?;
+    ensure!(
+        entry.size <= limit as u64,
+        "metadata entry exceeds limit: {path}"
+    );
+    let bytes = read_zip_entry_bounded(archive, path, limit)?;
+    ensure!(
+        bytes.len() as u64 == entry.size
+            && hex::encode(hash_bytes(&bytes)).eq_ignore_ascii_case(&entry.sha256),
+        "metadata entry digest mismatch: {path}"
+    );
+    Ok(bytes)
+}
+
+fn verify_archive_directory(
+    archive: &mut ZipArchive<File>,
+    manifest: &ActrPackageManifest,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for entry in &manifest.files {
+        ensure!(
+            !matches!(entry.path.as_str(), "manifest.toml" | "manifest.sig")
+                && seen.insert(entry.path.as_str()),
+            "duplicate or reserved manifest entry: {}",
+            entry.path
+        );
+        let zip_entry = archive.by_name(&entry.path)?;
+        ensure!(
+            zip_entry.name_raw() == entry.path.as_bytes() && zip_entry.size() == entry.size,
+            "ZIP entry mismatch for {}",
+            entry.path
+        );
+    }
+    ensure!(
+        archive.len() == manifest.files.len() + 2,
+        "OCI archive entries do not match its manifest"
+    );
+    Ok(())
+}
+
+fn check_privacy_contract(manifest: &ActrPackageManifest, privacy_raw: &[u8]) -> Result<()> {
+    let self_type = manifest.actr_type();
+    let caps = privacy_contract_capabilities(privacy_raw, &self_type)
+        .context("invalid privacy contract")?;
+    ensure!(
+        !caps
+            .iter()
+            .any(|c| c == HTTPS_CAPABILITY || c == HTTP_CAPABILITY),
+        "unapproved HTTPS egress"
+    );
+    let has_deps = !manifest.dependencies.is_empty();
+    let has_actr_call = caps.iter().any(|c| c == ACTR_CALL_CAPABILITY);
+    if !has_deps {
+        ensure!(!has_actr_call, "unapproved egress");
+    } else {
+        #[derive(serde::Deserialize)]
+        struct Doc {
+            privacy_contract: Body,
+        }
+        #[derive(serde::Deserialize)]
+        struct Body {
+            #[serde(default)]
+            roles: Vec<Role>,
+            #[serde(default)]
+            edges: Vec<Edge>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Role {
+            role: String,
+            actr_type: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Edge {
+            source: String,
+            dependency_alias: Option<String>,
+            rpc_routes: Option<Vec<String>>,
+        }
+        let doc: Doc = toml::from_str(std::str::from_utf8(privacy_raw)?)
+            .context("invalid privacy contract TOML")?;
+        let roles: BTreeMap<_, _> = doc
+            .privacy_contract
+            .roles
+            .into_iter()
+            .map(|r| (r.role, r.actr_type))
+            .collect();
+        for edge in doc.privacy_contract.edges {
+            if let Some(alias) = edge.dependency_alias
+                && roles.get(&edge.source).map(String::as_str) == Some(self_type.as_str())
+            {
+                ensure!(
+                    manifest.dependencies.contains_key(&alias)
+                        && edge.rpc_routes.as_ref().is_some_and(|r| !r.is_empty()),
+                    "unapproved dependency egress"
+                );
+            }
+        }
+    }
+    for cap in [ACTR_CALL_CAPABILITY, HTTPS_CAPABILITY, HTTP_CAPABILITY] {
+        let declared = manifest.host.required_capabilities.iter().any(|c| c == cap);
+        let required = caps.iter().any(|c| c == cap);
+        ensure!(
+            declared == required,
+            "host capability {cap} and privacy contract rules do not match"
+        );
+    }
+    Ok(())
+}
+
+struct VerifiedMetadata {
+    manifest: ActrPackageManifest,
+    manifest_raw: Vec<u8>,
+    sig_raw: Vec<u8>,
+    index: ModelIndex,
+    bytes: u64,
+    runtime: Runtime,
+    proto: Vec<u8>,
+    privacy_raw: Vec<u8>,
+    lock_raw: Option<Vec<u8>>,
+    dep_contracts: BTreeMap<String, Vec<u8>>,
+}
+
+fn open_verified_metadata(
+    archive: &mut ZipArchive<File>,
+    publisher: &VerifyingKey,
+    expected: &Expected<'_>,
+) -> Result<VerifiedMetadata> {
+    let sig_raw = read_zip_entry_bounded(archive, "manifest.sig", MAX_SIGNATURE_BYTES)?;
+    let sig_arr: [u8; 64] = sig_raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("manifest.sig must be exactly 64 bytes"))?;
+    let manifest_raw = read_zip_entry_bounded(archive, "manifest.toml", INDEX_LIMIT as usize)?;
+    publisher
+        .verify_strict(&manifest_raw, &Signature::from_bytes(&sig_arr))
+        .context("Ed25519 manifest signature verification failed")?;
+    ensure!(
+        hash_bytes(&manifest_raw) == expected.manifest_sha256,
         "wrong signed manifest"
     );
-    let index = ModelIndex::parse(
-        &local.resource_metadata(&expected.spec.index)?,
-        expected.model_sha256,
-    )?;
-    let (bytes, runtime) = validate_manifest(local.package().manifest(), expected, &index)?;
-    let privacy = local
-        .package()
-        .privacy_contract()?
-        .context("missing privacy contract")?;
-    ensure!(privacy.egress.https.is_empty(), "unapproved HTTPS egress");
-    let has_deps = !local.package().manifest().dependencies.is_empty();
+    let manifest_str = std::str::from_utf8(&manifest_raw).context("manifest is not valid UTF-8")?;
+    let manifest = ActrPackageManifest::from_toml(manifest_str)?;
+    manifest.validate()?;
+    ValidatedActrIdentity::from_actr_type(actr_protocol::ActrType {
+        publisher: manifest.actr.publisher.clone(),
+        name: manifest.actr.name.clone(),
+        version: manifest.actr.version.clone(),
+    })
+    .map_err(|e| anyhow::anyhow!("invalid actr identity: {e}"))?;
+    verify_archive_directory(archive, &manifest)?;
+
+    let index_raw =
+        read_signed_metadata(archive, &manifest, &expected.spec.index, INDEX_LIMIT as usize)?;
+    let index = ModelIndex::parse(&index_raw, expected.model_sha256)?;
+    let (bytes, runtime) = validate_manifest(&manifest, expected, &index)?;
+
+    let privacy_raw =
+        read_signed_metadata(archive, &manifest, PRIVACY_CONTRACT_PATH, INDEX_LIMIT as usize)?;
+    check_privacy_contract(&manifest, &privacy_raw)?;
+
+    let has_deps = !manifest.dependencies.is_empty();
     let (lock_raw, dep_contracts) = if !has_deps {
-        ensure!(
-            privacy.egress.actr.is_empty() && privacy.dependency_digests.is_empty(),
-            "unapproved egress"
-        );
-        (None, std::collections::BTreeMap::new())
+        (None, BTreeMap::new())
     } else {
-        for (alias, perm) in &privacy.egress.actr {
-            ensure!(
-                local.package().manifest().dependencies.contains_key(alias)
-                    && !perm.rpc_routes.is_empty(),
-                "unapproved dependency egress"
-            );
-        }
-        ensure!(
-            privacy.dependency_digests.len() == privacy.egress.actr.len(),
-            "incomplete dependency digests"
-        );
-        let mut dep_contracts = std::collections::BTreeMap::new();
-        for (alias, dep) in &local.package().manifest().dependencies {
+        let mut dep_contracts = BTreeMap::new();
+        for (alias, dep) in &manifest.dependencies {
             ensure!(
                 !alias.is_empty()
                     && alias
@@ -438,16 +672,16 @@ fn verified_payloads(
                 .contract
                 .as_deref()
                 .context("missing dependency contract path")?;
-            let bytes = local.package().read_metadata(path)?;
+            let bytes = read_signed_metadata(archive, &manifest, path, INDEX_LIMIT as usize)?;
             dep_contracts.insert(alias.clone(), bytes);
         }
-        (
-            Some(local.package().read_metadata("manifest.lock.toml")?),
-            dep_contracts,
-        )
+        let lock =
+            read_signed_metadata(archive, &manifest, "manifest.lock.toml", INDEX_LIMIT as usize)?;
+        (Some(lock), dep_contracts)
     };
-    let privacy_raw = local.package().read_metadata(PRIVACY_CONTRACT_PATH)?;
-    let proto = local.package().read_metadata(&expected.spec.contract)?;
+
+    let proto =
+        read_signed_metadata(archive, &manifest, &expected.spec.contract, INDEX_LIMIT as usize)?;
     let routes =
         actr_service_compat::spec_builder::validate_oci_rpc_routes(std::str::from_utf8(&proto)?)?;
     ensure!(
@@ -455,7 +689,10 @@ fn verified_payloads(
         "unapproved or non-unary RPC route"
     );
 
-    Ok((
+    Ok(VerifiedMetadata {
+        manifest,
+        manifest_raw,
+        sig_raw,
         index,
         bytes,
         runtime,
@@ -463,15 +700,20 @@ fn verified_payloads(
         privacy_raw,
         lock_raw,
         dep_contracts,
-    ))
+    })
 }
 
 pub struct Package {
     spec: Workload,
-    archive: LocalPackage,
+    archive: Mutex<ZipArchive<File>>,
+    #[cfg(target_os = "linux")]
+    source_fd: File,
     source: Source,
     run: PathBuf,
     run_id: (u64, u64),
+    manifest: ActrPackageManifest,
+    manifest_raw: Vec<u8>,
+    sig_raw: Vec<u8>,
     index: ModelIndex,
     bytes: u64,
     runtime: Runtime,
@@ -479,13 +721,47 @@ pub struct Package {
     proto: Vec<u8>,
     privacy_raw: Vec<u8>,
     lock_raw: Option<Vec<u8>>,
-    dep_contracts: std::collections::BTreeMap<String, Vec<u8>>,
+    dep_contracts: BTreeMap<String, Vec<u8>>,
     #[cfg(target_os = "linux")]
     guest: [u8; 32],
+    #[cfg(target_os = "linux")]
+    oci_sha256: [u8; 32],
+}
+
+fn stream_resource(
+    archive: &Mutex<ZipArchive<File>>,
+    manifest: &ActrPackageManifest,
+    path: &str,
+    consume: impl FnOnce(u64, &mut dyn Read) -> io::Result<()>,
+) -> Result<()> {
+    let entry = manifest
+        .files
+        .iter()
+        .find(|e| e.path == path && e.role == "resource")
+        .context("undeclared OCI resource")?;
+    let size = entry.size;
+    let expected_path = entry.path.clone();
+    let mut archive = archive
+        .lock()
+        .map_err(|_| anyhow::anyhow!("archive lock poisoned"))?;
+    let file = archive.by_name(&expected_path)?;
+    ensure!(
+        file.name_raw() == expected_path.as_bytes() && file.size() == size,
+        "unexpected ZIP resource entry: {expected_path}"
+    );
+    let mut reader = file.take(size.saturating_add(1));
+    consume(size, &mut reader)?;
+    ensure!(
+        reader.limit() <= 1 && reader.into_inner().read(&mut [0])? == 0,
+        "resource length mismatch: {expected_path}"
+    );
+    Ok(())
 }
 
 impl Package {
-    /// Verify the complete archive with small private staging for code only.
+    /// Open the archive directly with `ZipArchive::new` and authenticate its
+    /// manifest signature, metadata, contracts, and routes without hashing the
+    /// full archive, model weights, or runtime image.
     /// The callback must check current placement, cancellation and expiry.
     pub fn open(
         root: &Path,
@@ -498,28 +774,33 @@ impl Package {
         let run_md = trusted_dir(run)?;
         ensure!(run.parent() == Some(root), "run outside deployment root");
         let (source, fd) = Source::open(root, digest, expected.size)?;
-        let limits = resource_limits(expected.size);
-        let mut local = LocalPackage::verify(fd, &publisher, digest, limits, run, || {
-            check().map_err(io::Error::other)
-        })?;
-        let (index, bytes, runtime, proto, privacy_raw, lock_raw, dep_contracts) =
-            verified_payloads(&mut local, &expected)?;
+        #[cfg(target_os = "linux")]
+        let source_fd = fd.try_clone()?;
+        let mut archive = ZipArchive::new(fd)?;
+        let meta = open_verified_metadata(&mut archive, &publisher, &expected)?;
         let p = Self {
             spec: expected.spec.clone(),
-            archive: local,
+            archive: Mutex::new(archive),
+            #[cfg(target_os = "linux")]
+            source_fd,
             source,
             run: run.into(),
             run_id: (run_md.dev(), run_md.ino()),
-            index,
-            bytes,
-            runtime,
+            manifest: meta.manifest,
+            manifest_raw: meta.manifest_raw,
+            sig_raw: meta.sig_raw,
+            index: meta.index,
+            bytes: meta.bytes,
+            runtime: meta.runtime,
             publisher,
-            proto,
-            privacy_raw,
-            lock_raw,
-            dep_contracts,
+            proto: meta.proto,
+            privacy_raw: meta.privacy_raw,
+            lock_raw: meta.lock_raw,
+            dep_contracts: meta.dep_contracts,
             #[cfg(target_os = "linux")]
             guest: expected.guest_sha256,
+            #[cfg(target_os = "linux")]
+            oci_sha256: expected.oci_sha256,
         };
         check()?;
         p.revalidate()?;
@@ -535,21 +816,22 @@ impl Package {
         self.source.check()
     }
     pub fn manifest(&self) -> &[u8] {
-        &self.archive.package().verification().manifest_raw
+        &self.manifest_raw
     }
 
-    /// The request comes from the verified archive; approval comes from the
+    /// The request comes from the signed manifest; approval comes from the
     /// independently operator-signed release.
     #[cfg(target_os = "linux")]
     pub(crate) fn guest_log(&self, allowed: bool) -> Result<bool> {
-        guest_log(self.archive.package().manifest(), allowed)
+        guest_log(&self.manifest, allowed)
     }
     pub fn signature(&self) -> &[u8] {
-        &self.archive.package().verification().sig_raw
+        &self.sig_raw
     }
 
-    /// Authenticate dependency metadata from the same verified archive used
-    /// for launch. Neither an Agent-selected path nor a detached lock is used.
+    /// Authenticate dependency metadata from the same verified manifest
+    /// metadata loaded during open. Neither an Agent-selected path nor a
+    /// detached lock is used.
     #[cfg(target_os = "linux")]
     pub(crate) fn verify_dependencies(
         &self,
@@ -562,9 +844,8 @@ impl Package {
             self.manifest(),
             self.signature(),
             |path, limit| {
-                let package = self.archive.package();
-                let entry = package
-                    .manifest()
+                let entry = self
+                    .manifest
                     .files
                     .iter()
                     .find(|entry| entry.path == path)
@@ -576,10 +857,37 @@ impl Package {
                         "metadata exceeds requested limit".into(),
                     ));
                 }
-                package.read_metadata_bounded(path, limit)
+                let bytes = self.cached_metadata(path).ok_or_else(|| {
+                    actr_pack::PackError::InvalidPackage("metadata not loaded".into())
+                })?;
+                if bytes.len() > limit {
+                    return Err(actr_pack::PackError::InvalidPackage(
+                        "metadata exceeds requested limit".into(),
+                    ));
+                }
+                Ok(bytes.to_vec())
             },
         )?;
         self.revalidate()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cached_metadata(&self, path: &str) -> Option<&[u8]> {
+        if path == self.spec.contract {
+            return Some(&self.proto);
+        }
+        if path == PRIVACY_CONTRACT_PATH {
+            return Some(&self.privacy_raw);
+        }
+        if path == "manifest.lock.toml" {
+            return self.lock_raw.as_deref();
+        }
+        for (alias, dep) in &self.manifest.dependencies {
+            if dep.contract.as_deref() == Some(path) {
+                return self.dep_contracts.get(alias).map(Vec::as_slice);
+            }
+        }
+        None
     }
 
     pub fn proto(&self) -> &[u8] {
@@ -591,7 +899,7 @@ impl Package {
     pub fn lock(&self) -> Option<&[u8]> {
         self.lock_raw.as_deref()
     }
-    pub fn dep_contracts(&self) -> &std::collections::BTreeMap<String, Vec<u8>> {
+    pub fn dep_contracts(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.dep_contracts
     }
     pub fn publisher(&self) -> &VerifyingKey {
@@ -600,23 +908,31 @@ impl Package {
     pub fn model_digest(&self) -> [u8; 32] {
         self.index.digest()
     }
-    /// The signed code and complete model index were checked against every
-    /// original ZIP entry before this capability can be obtained.
+    /// Obtain bounded read-only views backed by `CompressionMethod::Stored`
+    /// entries in the opened ZIP64 archive.
     #[cfg(target_os = "linux")]
-    pub(crate) fn model_views(
-        &mut self,
-    ) -> Result<std::collections::BTreeMap<String, actr_pack::oci::resources::ResourceView>> {
+    pub(crate) fn model_views(&mut self) -> Result<BTreeMap<String, ResourceView>> {
         self.revalidate()?;
-        let mut files = std::collections::BTreeMap::new();
+        let mut archive = self
+            .archive
+            .lock()
+            .map_err(|_| anyhow::anyhow!("archive lock poisoned"))?;
+        let mut files = BTreeMap::new();
         for (path, _) in self.index.entries() {
-            let view = self
-                .archive
-                .resource_view(&format!("{}{path}", self.spec.model_prefix))?;
+            let view = resource_view(
+                &mut archive,
+                &self.manifest,
+                &self.source_fd,
+                self.source.stamp,
+                0,
+                &format!("{}{path}", self.spec.model_prefix),
+            )?;
             ensure!(
                 files.insert(path.to_string(), view).is_none(),
                 "duplicate resource name"
             );
         }
+        drop(archive);
         self.revalidate()?;
         Ok(files)
     }
@@ -632,8 +948,8 @@ impl Package {
         self.runtime.digest
     }
 
-    /// Stage only the signed runtime in this run's trusted directory.
-    /// The mount owner consumes the returned digest and checks it again.
+    /// Stage only the signed runtime in this run's trusted directory without
+    /// performing a full multi-GB SHA-256 readback.
     pub fn stage_runtime(&mut self, mut check: impl FnMut() -> Result<()>) -> Result<[u8; 32]> {
         ensure!(
             rustix::process::geteuid().is_root() && rustix::process::getegid().is_root(),
@@ -643,17 +959,30 @@ impl Package {
         self.revalidate()?;
         let mut staging = runtime::Stage::new(&self.run, self.runtime)?;
         let source = &self.source;
-        self.archive
-            .stream_resource(&self.spec.runtime, |size, reader| {
-                staging
-                    .copy(size, reader, || {
-                        check()?;
-                        source.check()
-                    })
-                    .map_err(io::Error::other)
-            })?;
-        // The archive reader checks its CRC, digest and original file stamp
-        // after the consumer returns. Only now can these bytes be published.
+        let runtime_path = self.spec.runtime.clone();
+        let entry = self
+            .manifest
+            .files
+            .iter()
+            .find(|e| e.path == runtime_path && e.role == "resource")
+            .context("undeclared runtime resource")?;
+        let size = entry.size;
+        let mut archive = self
+            .archive
+            .lock()
+            .map_err(|_| anyhow::anyhow!("archive lock poisoned"))?;
+        let file = archive.by_name(&runtime_path)?;
+        ensure!(
+            file.name_raw() == runtime_path.as_bytes() && file.size() == size,
+            "unexpected ZIP runtime entry"
+        );
+        let mut reader = file.take(size.saturating_add(1));
+        staging.copy(size, &mut reader, || {
+            check()?;
+            source.check()
+        })?;
+        drop(reader);
+        drop(archive);
         staging.publish(|| {
             check()?;
             self.revalidate()
@@ -689,11 +1018,16 @@ impl Package {
                 source.check()
             },
         )?;
-        for (name, _) in self.index.entries() {
-            self.archive.stream_resource(
-                &format!("{}{name}", self.spec.model_prefix),
-                |size, reader| stage.write(name, size, reader).map_err(io::Error::other),
-            )?;
+        let names: Vec<String> = self
+            .index
+            .entries()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        for name in names {
+            let full = format!("{}{name}", self.spec.model_prefix);
+            stream_resource(&self.archive, &self.manifest, &full, |size, reader| {
+                stage.write(&name, size, reader).map_err(io::Error::other)
+            })?;
         }
         self.revalidate()?;
         let current = trusted_dir(&volume)?;

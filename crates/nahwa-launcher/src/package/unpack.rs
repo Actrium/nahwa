@@ -1,11 +1,10 @@
 //! Treat the unpacker's entire output tree as untrusted, including ownership.
 //! Only copy the pinned executable into a fresh, launcher-owned rootfs.
 use super::CODE_LIMIT;
-#[cfg(target_os = "linux")]
-use anyhow::Context;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rustix::fs::{self as unix, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, Permissions},
     io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
@@ -154,11 +153,97 @@ fn allow_read(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_layout_file(name: &str) -> bool {
+    matches!(name, "index.json" | "oci-layout")
+        || name.strip_prefix("blobs/sha256/").is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+fn extract_oci_layout(
+    archive: &mut zip::ZipArchive<File>,
+    entry_name: &str,
+    expected_size: u64,
+    target: &Path,
+) -> Result<()> {
+    ensure!(expected_size <= CODE_LIMIT, "OCI image tar exceeds limit");
+    let zip_entry = archive.by_name(entry_name)?;
+    ensure!(
+        zip_entry.name_raw() == entry_name.as_bytes() && zip_entry.size() == expected_size,
+        "unexpected OCI image tar ZIP entry"
+    );
+    fs::create_dir(target)?;
+    fs::create_dir_all(target.join("blobs/sha256"))?;
+    let mut tar = tar::Archive::new(zip_entry.take(CODE_LIMIT.saturating_add(1)));
+    let mut seen = BTreeSet::new();
+    let mut total_written = 0u64;
+    for (i, item) in tar.entries()?.enumerate() {
+        ensure!(
+            i < actr_pack::DEFAULT_MAX_VERIFIED_ENTRIES,
+            "too many OCI image tar entries"
+        );
+        let entry = item?;
+        let path = entry.path_bytes();
+        let path = std::str::from_utf8(&path).context("invalid OCI tar path")?;
+        let name = path.strip_prefix("./").unwrap_or(path);
+        if entry.header().entry_type().is_dir() {
+            ensure!(
+                entry.size() == 0
+                    && matches!(
+                        name.trim_end_matches('/'),
+                        "" | "." | "blobs" | "blobs/sha256"
+                    )
+                    && !name.starts_with('/'),
+                "unexpected OCI image tar directory"
+            );
+            continue;
+        }
+        ensure!(
+            entry.header().entry_type().is_file() && is_layout_file(name),
+            "unexpected OCI image tar file"
+        );
+        ensure!(
+            seen.insert(name.to_owned()),
+            "duplicate OCI image tar file"
+        );
+        let size = entry.size();
+        total_written = total_written
+            .checked_add(size)
+            .filter(|n| *n <= CODE_LIMIT)
+            .context("OCI image layout exceeds byte limit")?;
+        let mut out = File::options()
+            .create_new(true)
+            .write(true)
+            .open(target.join(name))?;
+        ensure!(
+            io::copy(&mut entry.take(size.saturating_add(1)), &mut out)? == size,
+            "truncated OCI image tar file"
+        );
+    }
+    ensure!(seen.contains("index.json"), "missing OCI index.json");
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn prepare_image(package: &super::Package, image: &Path) -> Result<()> {
     use actr_protocol::signed_json;
     use serde_json::json;
-    package.archive.package().extract_image_layout(image)?;
+    let expected_size = package
+        .manifest
+        .files
+        .iter()
+        .find(|e| e.path == package.spec.oci)
+        .context("missing signed OCI image entry")?
+        .size;
+    let mut archive = package
+        .archive
+        .lock()
+        .map_err(|_| anyhow::anyhow!("archive lock poisoned"))?;
+    extract_oci_layout(&mut archive, &package.spec.oci, expected_size, image)?;
+    drop(archive);
     let index = image.join("index.json");
     let mut metadata = signed_json::parse(&fs::read(&index)?)?;
     let blob = |desc: &serde_json::Value| -> Result<serde_json::Value> {
@@ -178,6 +263,11 @@ fn prepare_image(package: &super::Package, image: &Path) -> Result<()> {
         Ok(signed_json::parse(&fs::read(path)?)?)
     };
     let primary = &mut metadata["manifests"][0];
+    let expected_digest = format!("sha256:{}", hex::encode(package.oci_sha256));
+    ensure!(
+        primary["digest"].as_str() == Some(expected_digest.as_str()),
+        "OCI manifest digest mismatch"
+    );
     let descriptor = blob(primary)?;
     let cfg = blob(&descriptor["config"])?;
     ensure!(
@@ -389,6 +479,78 @@ mod tests {
         fs::remove_file(&entry)?;
         symlink("/usr/bin/true", entry)?;
         assert!(executable(&out, uid, "standalone").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn extract_oci_layout_validates_paths_and_types() -> Result<()> {
+        use std::io::Write;
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+        let make_zip = |tar_bytes: &[u8]| -> Result<(tempfile::NamedTempFile, u64)> {
+            let tmp = tempfile::NamedTempFile::new()?;
+            let mut zip = ZipWriter::new(tmp.reopen()?);
+            zip.start_file(
+                "bin/app.oci.tar",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )?;
+            zip.write_all(tar_bytes)?;
+            zip.finish()?;
+            Ok((tmp, tar_bytes.len() as u64))
+        };
+
+        let digest = "a".repeat(64);
+        let mut good_tar = tar::Builder::new(Vec::new());
+        for (name, body) in [
+            ("index.json", br#"{"schemaVersion":2,"manifests":[]}"#.as_slice()),
+            (
+                "oci-layout",
+                br#"{"imageLayoutVersion":"1.0.0"}"#.as_slice(),
+            ),
+            (&format!("blobs/sha256/{digest}"), b"blob".as_slice()),
+        ] {
+            let mut h = tar::Header::new_ustar();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o644);
+            good_tar.append_data(&mut h, name, body)?;
+        }
+        let (good_zip, good_len) = make_zip(&good_tar.into_inner()?)?;
+        let out = tempfile::tempdir()?;
+        let image = out.path().join("image");
+        let mut archive = zip::ZipArchive::new(good_zip.reopen()?)?;
+        extract_oci_layout(&mut archive, "bin/app.oci.tar", good_len, &image)?;
+        assert!(image.join("index.json").is_file());
+        assert!(image.join("blobs/sha256").join(&digest).is_file());
+
+        // Reject path traversal
+        let mut raw_header = [0u8; 512];
+        let name_bytes = b"../evil";
+        raw_header[..name_bytes.len()].copy_from_slice(name_bytes);
+        raw_header[100..107].copy_from_slice(b"0000644");
+        raw_header[124..135].copy_from_slice(b"00000000001");
+        raw_header[156] = b'0';
+        raw_header[257..263].copy_from_slice(b"ustar\0");
+        raw_header[263..265].copy_from_slice(b"00");
+        raw_header[148..156].fill(b' ');
+        let cksum: u32 = raw_header.iter().map(|&b| u32::from(b)).sum();
+        let cksum_str = format!("{cksum:06o}\0 ");
+        raw_header[148..156].copy_from_slice(cksum_str.as_bytes());
+        let mut evil_bytes = Vec::new();
+        evil_bytes.extend_from_slice(&raw_header);
+        evil_bytes.push(b'x');
+        evil_bytes.resize(evil_bytes.len() + 511, 0);
+        evil_bytes.extend_from_slice(&[0u8; 1024]);
+        let (evil_zip, evil_len) = make_zip(&evil_bytes)?;
+        let mut archive = zip::ZipArchive::new(evil_zip.reopen()?)?;
+        assert!(
+            extract_oci_layout(
+                &mut archive,
+                "bin/app.oci.tar",
+                evil_len,
+                &out.path().join("evil"),
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

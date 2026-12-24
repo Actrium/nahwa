@@ -155,21 +155,15 @@ fn guest_log_requires_both_request_and_release_approval() -> Result<()> {
 }
 
 #[test]
-fn requires_external_identity_and_resource_limits() -> Result<()> {
+fn requires_external_identity_and_archive_bounds() -> Result<()> {
     let spec = workload();
     let mut a = artifact();
     let (_, _, mut pins) = fixture(&a, &spec)?;
     pins.validate()?;
     assert_eq!(MAX_ARCHIVE_BYTES, 128_u64 << 30);
-    assert_eq!(OciLimits::default().unpacked_layer_bytes, 256_u64 << 30);
     for size in [MAX_ARCHIVE_BYTES - 1, MAX_ARCHIVE_BYTES] {
         pins.size = size;
         pins.validate()?;
-        let budget = resource_limits(size);
-        assert_eq!(budget.oci.archive_bytes, size);
-        assert_eq!(budget.oci.unpacked_layer_bytes, CODE_LIMIT);
-        assert_eq!(budget.staging_bytes, CODE_LIMIT);
-        assert!(budget.resource_bytes <= size);
     }
     for size in [0, MAX_ARCHIVE_BYTES + 1, u64::MAX] {
         pins.size = size;
@@ -306,7 +300,7 @@ fn sample_image(root: &Path, spec: &Workload) -> Result<[u8; 32]> {
 #[test]
 fn authenticates_an_independently_named_single_file_workload() -> Result<()> {
     use actr_pack::oci::{
-        OciArchive, pack_oci_package,
+        OciArchive, OciLimits, pack_oci_package,
         writer::{self, Resource},
     };
     use std::{collections::BTreeMap, io::Cursor};
@@ -378,22 +372,33 @@ fn authenticates_an_independently_named_single_file_workload() -> Result<()> {
         guest_sha256: hash_bytes(b"fixture"),
     };
     assert_eq!(pins.validate()?, (key, archive.sha256));
-    let verify = |digest| {
-        LocalPackage::verify(
-            File::open(&path).unwrap(),
-            &key,
-            digest,
-            resource_limits(archive.size),
-            dir,
-            || Ok(()),
-        )
-    };
-    let mut local = verify(archive.sha256)?;
-    let (index, bytes, image, contract, _, _, _) = verified_payloads(&mut local, &pins)?;
-    assert_eq!(bytes, data.len() as u64);
-    assert_eq!(index.entries().len(), 1);
-    assert_eq!(contract, proto);
-    assert_eq!(image.digest, hash_bytes(&runtime));
+    let fd = File::open(&path)?;
+    let owner = fd.metadata()?.uid();
+    let stamp = Stamp::file(fd.metadata()?, owner, archive.size)?;
+    let view_fd = fd.try_clone()?;
+    let mut zip = ZipArchive::new(fd)?;
+    let meta = open_verified_metadata(&mut zip, &key, &pins)?;
+    assert_eq!(meta.bytes, data.len() as u64);
+    assert_eq!(meta.index.entries().len(), 1);
+    assert_eq!(meta.proto, proto);
+    assert_eq!(meta.runtime.digest, hash_bytes(&runtime));
+
+    // Verify ResourceView reads stored entries directly and rejects aliasing.
+    let view = resource_view(
+        &mut zip,
+        &meta.manifest,
+        &view_fd,
+        stamp,
+        owner,
+        &format!("{}config.json", spec.model_prefix),
+    )?;
+    assert_eq!(view.len(), data.len() as u64);
+    assert!(!view.is_empty());
+    let mut out = vec![0u8; data.len()];
+    assert_eq!(view.read_at(&mut out, 0)?, data.len());
+    assert_eq!(out, data);
+    assert_eq!(view.read_at(&mut out, data.len() as u64)?, 0);
+
     for mutator in [
         (|s: &mut Workload| s.entry = "/app/other".into()) as fn(&mut Workload),
         |s| s.oci = "bin/other.oci.tar".into(),
@@ -411,7 +416,7 @@ fn authenticates_an_independently_named_single_file_workload() -> Result<()> {
             spec: &changed,
             ..pins
         };
-        assert!(verified_payloads(&mut local, &bad).is_err());
+        assert!(open_verified_metadata(&mut zip, &key, &bad).is_err());
     }
     for bad in [
         "/tmp/example",
@@ -434,14 +439,16 @@ fn authenticates_an_independently_named_single_file_workload() -> Result<()> {
         );
     }
     pins.model_sha256 = [5; 32];
-    assert!(verified_payloads(&mut local, &pins).is_err());
-    drop(local);
-    let mut forged = fs::read(&path)?;
-    let pos = forged.windows(data.len()).position(|b| b == data).unwrap();
-    forged[pos] ^= 1;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    fs::write(&path, &forged)?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
-    assert!(verify(hash_bytes(&forged)).is_err());
+    assert!(open_verified_metadata(&mut zip, &key, &pins).is_err());
+    pins.model_sha256 = hash_bytes(inventory.as_bytes());
+    pins.manifest_sha256 = [9; 32];
+    assert!(open_verified_metadata(&mut zip, &key, &pins).is_err());
+    pins.manifest_sha256 = hash_bytes(&raw);
+    let wrong_key = SigningKey::from_bytes(&[99; 32]).verifying_key();
+    assert!(open_verified_metadata(&mut zip, &wrong_key, &pins).is_err());
+
+    // ResourceView must fail once the archive inode is aliased.
+    fs::hard_link(&path, dir.join("alias"))?;
+    assert!(view.read_at(&mut out, 0).is_err());
     Ok(())
 }

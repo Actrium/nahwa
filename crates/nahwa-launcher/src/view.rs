@@ -5,7 +5,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-use actr_pack::oci::resources::ResourceView;
+use crate::package::ResourceView;
 use actr_protocol::verifier::now_ms;
 use anyhow::{Context, Result, ensure};
 use fuser::{

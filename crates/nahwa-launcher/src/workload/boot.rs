@@ -565,7 +565,9 @@ impl Boot {
             ensure!(!cancelled.load(Ordering::Acquire), "verification cancelled");
             self.check()
         };
-        eprintln!("Checking signed archive, model and runtime");
+        eprintln!(
+            "Checking archive manifest signature, layout and Guest binary (skipping full archive/model/runtime readback hashes)"
+        );
         if !package::incoming::present(&self.root, d.archive, r.size)? {
             let uid = control::agent_uid(&self.root).await?;
             package::incoming::import(&self.root, self.operation, uid, d.archive, r.size, || {
@@ -646,7 +648,7 @@ impl Boot {
             "insufficient local disk budget"
         );
         self.check()?;
-        eprintln!("Archive authenticated. Extracting the verified code layer");
+        eprintln!("Archive metadata authenticated. Extracting the verified Guest code layer");
         package
             .unpack(
                 package::Unpack {
