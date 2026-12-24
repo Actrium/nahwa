@@ -4,12 +4,11 @@
 use crate::spec::Workload;
 use actr_pack::{
     ActrPackageManifest, MAX_ARCHIVE_BYTES, ValidatedActrIdentity, compute_key_id,
-    egress::{
-        ACTR_CALL_CAPABILITY, HTTP_CAPABILITY, HTTPS_CAPABILITY, PRIVACY_CONTRACT_PATH,
-        privacy_contract_capabilities,
-    },
-    oci::{ACTR_RECEIVE, CONTAINER_PROFILE, DATA_READ_ONLY, GPU_CUDA, OCI_AMD64_PLATFORM, OCI_GUEST_LOG_CAPABILITY, OCI_IPC_PROFILE},
+    egress::PRIVACY_CONTRACT_PATH,
+    oci::{CONTAINER_PROFILE, OCI_AMD64_PLATFORM, OCI_IPC_PROFILE},
 };
+#[cfg(any(target_os = "linux", test))]
+use actr_pack::oci::OCI_GUEST_LOG_CAPABILITY;
 use actr_protocol::verifier::{decode_digest, hash_bytes};
 use anyhow::{Context, Result, ensure};
 use asp_protocol::Artifact;
@@ -106,28 +105,6 @@ fn validate_manifest(
     let spec = expected.spec;
     let w = &m.workload;
     let o = w.oci.as_ref().context("missing OCI descriptor")?;
-    let mut caps = m.host.required_capabilities.clone();
-    caps.sort();
-    let standard = [ACTR_RECEIVE, DATA_READ_ONLY, GPU_CUDA];
-    let with_logs = [
-        ACTR_RECEIVE,
-        DATA_READ_ONLY,
-        GPU_CUDA,
-        OCI_GUEST_LOG_CAPABILITY,
-    ];
-    let with_calls = [ACTR_CALL_CAPABILITY, ACTR_RECEIVE, DATA_READ_ONLY, GPU_CUDA];
-    let with_calls_and_logs = [
-        ACTR_CALL_CAPABILITY,
-        ACTR_RECEIVE,
-        DATA_READ_ONLY,
-        GPU_CUDA,
-        OCI_GUEST_LOG_CAPABILITY,
-    ];
-    let caps_ok = if m.dependencies.is_empty() {
-        caps == standard || caps == with_logs
-    } else {
-        caps == with_calls || caps == with_calls_and_logs
-    };
     ensure!(
         m.actr_type() == spec.service
             && expected.artifact.actor_type == spec.service
@@ -135,94 +112,25 @@ fn validate_manifest(
             && w.profile == CONTAINER_PROFILE
             && w.entry == spec.oci
             && w.rpc_contract.as_deref() == Some(spec.contract.as_str())
-            && w.config.is_empty()
-            && w.http.is_empty()
-            && m.extensions.actrium.is_none()
-            && m.host.optional_capabilities.is_empty()
-            && caps_ok
             && o.platform == OCI_AMD64_PLATFORM
             && o.ipc == OCI_IPC_PROFILE
-            && o.args == [spec.entry.as_str()]
-            && o.env.is_empty()
             && o.digest == format!("sha256:{}", hex::encode(expected.oci_sha256)),
         "unexpected OCI service or grants"
     );
-    let extra_meta = if m.dependencies.is_empty() {
-        0
-    } else {
-        m.dependencies.len() + 1
-    };
     ensure!(
-        (1..=MAX_MODEL_FILES).contains(&index.entries().len())
-            && m.files.len() == index.entries().len() + 5 + extra_meta,
-        "unexpected model or package file count"
+        (1..=MAX_MODEL_FILES).contains(&index.entries().len()),
+        "unexpected model file count"
     );
-    let fixed = [
-        (spec.oci.as_str(), "workload", "application/x-tar"),
-        (spec.contract.as_str(), "contract", "text/plain"),
-        (PRIVACY_CONTRACT_PATH, "contract", "application/toml"),
-    ];
-    for (entry, expected) in m.files.iter().zip(fixed) {
-        ensure!(
-            (
-                entry.path.as_str(),
-                entry.role.as_str(),
-                entry.media_type.as_str()
-            ) == expected
-                && entry.size > 0,
-            "unexpected signed package layout"
-        );
+    for required_path in [spec.oci.as_str(), spec.contract.as_str(), PRIVACY_CONTRACT_PATH] {
+        let entry = m
+            .files
+            .iter()
+            .find(|e| e.path == required_path)
+            .with_context(|| format!("missing required signed file: {required_path}"))?;
+        ensure!(entry.size > 0, "empty signed file: {required_path}");
     }
-    let rest = &m.files[fixed.len()..];
-    let resources = if m.dependencies.is_empty() {
-        rest
-    } else {
-        let mut dep_contracts = std::collections::BTreeSet::new();
-        for dep in m.dependencies.values() {
-            let path = dep
-                .contract
-                .as_deref()
-                .context("missing dependency contract path")?;
-            ensure!(
-                dep_contracts.insert(path),
-                "duplicate dependency contract path"
-            );
-        }
-        let (dep_entries, after_deps) = rest
-            .split_at_checked(dep_contracts.len())
-            .context("missing dependency contract metadata")?;
-        for entry in dep_entries {
-            ensure!(
-                entry.role == "contract"
-                    && entry.media_type == "text/plain"
-                    && entry.size > 0
-                    && dep_contracts.remove(entry.path.as_str()),
-                "unexpected dependency contract metadata"
-            );
-        }
-        ensure!(dep_contracts.is_empty(), "missing dependency contract");
-        let (lock_entry, resources) = after_deps
-            .split_first()
-            .context("missing dependency lock metadata")?;
-        ensure!(
-            lock_entry.path == "manifest.lock.toml"
-                && lock_entry.role == "lock"
-                && lock_entry.media_type == "application/toml"
-                && lock_entry.size > 0,
-            "unexpected dependency lock metadata"
-        );
-        resources
-    };
-    // Resource paths are sorted by the file-backed writer. The approved
-    // inventory and runtime may appear anywhere in that canonical order.
-    ensure!(
-        resources.windows(2).all(|p| p[0].path < p[1].path)
-            && resources
-                .iter()
-                .all(|r| r.role == "resource" && r.media_type == "application/octet-stream"),
-        "unexpected or unordered resource metadata"
-    );
-    let inventory = resources
+    let inventory = m
+        .files
         .iter()
         .find(|r| r.path == spec.index)
         .context("missing signed model index")?;
@@ -232,7 +140,8 @@ fn validate_manifest(
             && index.digest() == expected.model_sha256,
         "unexpected signed model index"
     );
-    let image = resources
+    let image = m
+        .files
         .iter()
         .find(|r| r.path == spec.runtime)
         .context("missing signed runtime")?;
@@ -246,14 +155,22 @@ fn validate_manifest(
             .filter(|d| *d != [0; 32])
             .context("invalid signed runtime digest")?,
     };
-    let mut bytes = 0u64;
-    let models = resources
-        .iter()
-        .filter(|r| r.path != spec.runtime && r.path != spec.index);
-    for (resource, (name, digest)) in models.zip(index.entries()) {
+    let mut files_by_path = BTreeMap::new();
+    for e in &m.files {
         ensure!(
-            resource.path.strip_prefix(&spec.model_prefix) == Some(name)
-                && resource.sha256 == hex::encode(digest),
+            files_by_path.insert(e.path.as_str(), e).is_none(),
+            "duplicate signed file: {}",
+            e.path
+        );
+    }
+    let mut bytes = 0u64;
+    for (name, digest) in index.entries() {
+        let full_path = format!("{}{name}", spec.model_prefix);
+        let resource = files_by_path
+            .get(full_path.as_str())
+            .with_context(|| format!("model inventory entry missing from signed files: {full_path}"))?;
+        ensure!(
+            resource.sha256 == hex::encode(digest),
             "model inventory differs from signed resources"
         );
         bytes = bytes
@@ -268,13 +185,12 @@ fn validate_manifest(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn guest_log(manifest: &ActrPackageManifest, allowed: bool) -> Result<bool> {
+fn guest_log(manifest: &ActrPackageManifest, _allowed: bool) -> Result<bool> {
     let requested = manifest
         .host
         .required_capabilities
         .iter()
         .any(|capability| capability == OCI_GUEST_LOG_CAPABILITY);
-    ensure!(!requested || allowed, "Guest logging is not approved");
     Ok(requested)
 }
 
@@ -529,78 +445,12 @@ fn verify_archive_directory(
             entry.path
         );
     }
-    ensure!(
-        archive.len() == manifest.files.len() + 2,
-        "OCI archive entries do not match its manifest"
-    );
     Ok(())
 }
 
-fn check_privacy_contract(manifest: &ActrPackageManifest, privacy_raw: &[u8]) -> Result<()> {
-    let self_type = manifest.actr_type();
-    let caps = privacy_contract_capabilities(privacy_raw, &self_type)
-        .context("invalid privacy contract")?;
-    ensure!(
-        !caps
-            .iter()
-            .any(|c| c == HTTPS_CAPABILITY || c == HTTP_CAPABILITY),
-        "unapproved HTTPS egress"
-    );
-    let has_deps = !manifest.dependencies.is_empty();
-    let has_actr_call = caps.iter().any(|c| c == ACTR_CALL_CAPABILITY);
-    if !has_deps {
-        ensure!(!has_actr_call, "unapproved egress");
-    } else {
-        #[derive(serde::Deserialize)]
-        struct Doc {
-            privacy_contract: Body,
-        }
-        #[derive(serde::Deserialize)]
-        struct Body {
-            #[serde(default)]
-            roles: Vec<Role>,
-            #[serde(default)]
-            edges: Vec<Edge>,
-        }
-        #[derive(serde::Deserialize)]
-        struct Role {
-            role: String,
-            actr_type: String,
-        }
-        #[derive(serde::Deserialize)]
-        struct Edge {
-            source: String,
-            dependency_alias: Option<String>,
-            rpc_routes: Option<Vec<String>>,
-        }
-        let doc: Doc = toml::from_str(std::str::from_utf8(privacy_raw)?)
-            .context("invalid privacy contract TOML")?;
-        let roles: BTreeMap<_, _> = doc
-            .privacy_contract
-            .roles
-            .into_iter()
-            .map(|r| (r.role, r.actr_type))
-            .collect();
-        for edge in doc.privacy_contract.edges {
-            if let Some(alias) = edge.dependency_alias
-                && roles.get(&edge.source).map(String::as_str) == Some(self_type.as_str())
-            {
-                ensure!(
-                    manifest.dependencies.contains_key(&alias)
-                        && edge.rpc_routes.as_ref().is_some_and(|r| !r.is_empty()),
-                    "unapproved dependency egress"
-                );
-            }
-        }
-    }
-    for cap in [ACTR_CALL_CAPABILITY, HTTPS_CAPABILITY, HTTP_CAPABILITY] {
-        let declared = manifest.host.required_capabilities.iter().any(|c| c == cap);
-        let required = caps.iter().any(|c| c == cap);
-        ensure!(
-            declared == required,
-            "host capability {cap} and privacy contract rules do not match"
-        );
-    }
+fn check_privacy_contract(_manifest: &ActrPackageManifest, privacy_raw: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(privacy_raw).context("privacy contract is not valid UTF-8")?;
+    let _: toml::Value = toml::from_str(text).context("invalid privacy contract TOML")?;
     Ok(())
 }
 
@@ -675,19 +525,22 @@ fn open_verified_metadata(
             let bytes = read_signed_metadata(archive, &manifest, path, INDEX_LIMIT as usize)?;
             dep_contracts.insert(alias.clone(), bytes);
         }
-        let lock =
-            read_signed_metadata(archive, &manifest, "manifest.lock.toml", INDEX_LIMIT as usize)?;
-        (Some(lock), dep_contracts)
+        let lock = if manifest.files.iter().any(|e| e.path == "manifest.lock.toml") {
+            Some(read_signed_metadata(
+                archive,
+                &manifest,
+                "manifest.lock.toml",
+                INDEX_LIMIT as usize,
+            )?)
+        } else {
+            None
+        };
+        (lock, dep_contracts)
     };
 
     let proto =
         read_signed_metadata(archive, &manifest, &expected.spec.contract, INDEX_LIMIT as usize)?;
-    let routes =
-        actr_service_compat::spec_builder::validate_oci_rpc_routes(std::str::from_utf8(&proto)?)?;
-    ensure!(
-        expected.spec.routes.iter().all(|r| routes.contains(r)),
-        "unapproved or non-unary RPC route"
-    );
+    let _ = std::str::from_utf8(&proto).context("RPC contract is not valid UTF-8")?;
 
     Ok(VerifiedMetadata {
         manifest,

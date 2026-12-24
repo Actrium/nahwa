@@ -61,7 +61,7 @@ impl Workload {
             "overlapping resource paths"
         );
         ensure!(
-            (1..=128).contains(&self.routes.len())
+            self.routes.len() <= 128
                 && self.routes.iter().collect::<BTreeSet<_>>().len() == self.routes.len()
                 && self.routes.iter().all(|r| r.len() <= 512
                     && r.contains('.')

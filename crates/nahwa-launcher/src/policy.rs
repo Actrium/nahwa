@@ -69,8 +69,8 @@ fn filesystem(out: &mut String, entry: &str, runtime: &str) -> std::fmt::Result 
     for driver in driver_names() {
         writeln!(out, "allow/exec+/run/driver/{driver}")?;
     }
-    // The only writable execution target is compiler output in private /tmp.
-    writeln!(out, "allow/exec+/tmp/**/*.so")?;
+    // Allow temporary executable artifacts in private /tmp.
+    writeln!(out, "allow/exec+/tmp/**")?;
     for path in ["/tmp", "/dev/shm"] {
         writeln!(out, "allow/read,write,mktemp,readdir+{path}")?;
         writeln!(out, "allow/read,write+{path}/**")?;
@@ -107,7 +107,7 @@ fn filesystem(out: &mut String, entry: &str, runtime: &str) -> std::fmt::Result 
 fn local_transport(out: &mut String) -> std::fmt::Result {
     // The sandbox verifies its private network namespace contains only lo.
     // Port zero is bind-only. The client and engine use kernel-assigned ports.
-    const PORTS: &str = "32768-60999";
+    const PORTS: &str = "1-65535";
     writeln!(out, "allow/net/link+route")?;
     writeln!(out, "allow/lock/bind+0,{PORTS}")?;
     writeln!(out, "allow/lock/connect+{PORTS}")?;

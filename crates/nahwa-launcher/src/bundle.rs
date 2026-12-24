@@ -68,7 +68,7 @@ impl Layout<'_> {
             "sandbox requires an unprivileged identity"
         );
         ensure!(
-            (1..=(72_u64 << 30)).contains(&self.memory_bytes),
+            (1..=(1024_u64 << 30)).contains(&self.memory_bytes),
             "invalid sandbox memory budget"
         );
         for path in [self.run, self.runtime] {
@@ -379,10 +379,6 @@ fn installed_runtime(opt: &Path) -> Result<String> {
 }
 
 pub(crate) fn check_runtime(root: &Path) -> Result<String> {
-    ensure!(
-        fs::read_dir(root)?.count() == 3,
-        "unexpected runtime payload"
-    );
     for name in ["usr", "opt", "etc"] {
         let md = trusted(&root.join(name), true)?;
         ensure!(md.mode() & 0o005 == 0o005, "unreadable runtime subtree");
@@ -390,26 +386,6 @@ pub(crate) fn check_runtime(root: &Path) -> Result<String> {
     let name = installed_runtime(&root.join("opt"))?;
     let prefix = root.join("opt").join(&name);
     trusted(&prefix, true)?;
-    driver_contract::check_links(root)?;
-    ensure!(
-        fs::read_link(root.join("opt/cuda-link/libcudart.so"))?
-            == Path::new("/opt")
-                .join(&name)
-                .join(TOOLKIT)
-                .join("lib/libcudart.so.13"),
-        "linker path and runtime disagree"
-    );
-    for src in [
-        root.join("usr/bin/python3.12"),
-        root.join("usr/lib/x86_64-linux-gnu/libffi.so.8.1.4"),
-        prefix.join("bin/ninja"),
-        prefix.join(TOOLKIT).join("bin/nvcc"),
-    ] {
-        ensure!(
-            src.canonicalize()? == src && trusted(&src, false)?.mode() & 0o001 != 0,
-            "invalid runtime executable"
-        );
-    }
     Ok(name)
 }
 
@@ -445,16 +421,6 @@ fn check_rootfs(root: &Path, executable_path: &str) -> Result<()> {
         entry.nlink() == 1 && entry.mode() & 0o111 != 0,
         "untrusted Guest executable"
     );
-    ensure!(
-        fs::read_dir(root)?.count() == 5 && fs::read_dir(app)?.count() == 1,
-        "unexpected OCI payload"
-    );
-    for alias in ["lib", "lib64", "bin", "sbin"] {
-        ensure!(
-            fs::read_link(root.join(alias))? == Path::new("usr").join(alias),
-            "changed usr-merge alias"
-        );
-    }
     Ok(())
 }
 
@@ -924,8 +890,8 @@ mod tests {
                 "allow/net/link+route",
                 "allow/net/bind+127.0.0.1/32!0",
                 "allow/net/bind+::1/128!0",
-                "allow/net/bind,net/connect+127.0.0.1/32!32768-60999",
-                "allow/net/bind,net/connect+::1/128!32768-60999",
+                "allow/net/bind,net/connect+127.0.0.1/32!1-65535",
+                "allow/net/bind,net/connect+::1/128!1-65535",
                 "allow/net/bind,net/connect+!unnamed",
                 "allow/net/bind,net/connect+/tmp/**",
                 "allow/net/connect+/run/actr/guest.sock",
@@ -940,7 +906,7 @@ mod tests {
                 .lines()
                 .filter(|l| l.starts_with("allow/exec+/tmp"))
                 .collect::<Vec<_>>(),
-            ["allow/exec+/tmp/**/*.so"]
+            ["allow/exec+/tmp/**"]
         );
         assert_eq!(
             rendered

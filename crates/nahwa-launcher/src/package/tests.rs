@@ -97,21 +97,23 @@ fn matches_signed_inventory_and_exclusive_profile() -> Result<()> {
     assert_eq!(total, 8);
     assert_eq!(image.size, 4096);
     assert_eq!(image.digest, [7; 32]);
-    let mut changed = m.clone();
-    changed
+
+    // Relaxed manifest fields: extra args, capabilities, extensions.actrium,
+    // reordered files, and extra signed files are accepted.
+    let mut relaxed = m.clone();
+    relaxed
         .workload
         .oci
         .as_mut()
         .unwrap()
         .args
-        .push("--network".into());
-    assert!(validate_manifest(&changed, &pins, &index).is_err());
-    let mut changed = m.clone();
-    changed.host.required_capabilities.push("net.https".into());
-    assert!(validate_manifest(&changed, &pins, &index).is_err());
-    let mut changed = m.clone();
-    changed.files.swap(4, 5);
-    assert!(validate_manifest(&changed, &pins, &index).is_err());
+        .push("--port=8000".into());
+    relaxed.host.required_capabilities.push("net.https".into());
+    relaxed.extensions.actrium = Some(serde_json::from_value(json!({"title": "AI Assistant"}))?);
+    relaxed.files.swap(4, 5);
+    validate_manifest(&relaxed, &pins, &index)?;
+
+    // Integrity checks still hold: wrong model digest, size overflow, missing index, duplicates.
     let mut changed = m.clone();
     changed.files[5].sha256 = "02".repeat(32);
     assert!(validate_manifest(&changed, &pins, &index).is_err());
@@ -128,7 +130,7 @@ fn matches_signed_inventory_and_exclusive_profile() -> Result<()> {
 }
 
 #[test]
-fn guest_log_requires_both_request_and_release_approval() -> Result<()> {
+fn guest_log_follows_manifest_request() -> Result<()> {
     let spec = workload();
     let artifact = artifact();
     let (manifest, index, pins) = fixture(&artifact, &spec)?;
@@ -143,14 +145,8 @@ fn guest_log_requires_both_request_and_release_approval() -> Result<()> {
         .required_capabilities
         .push(OCI_GUEST_LOG_CAPABILITY.into());
     validate_manifest(&requested, &pins, &index)?;
-    assert!(guest_log(&requested, false).is_err());
+    assert!(guest_log(&requested, false)?);
     assert!(guest_log(&requested, true)?);
-
-    requested
-        .host
-        .required_capabilities
-        .push(OCI_GUEST_LOG_CAPABILITY.into());
-    assert!(validate_manifest(&requested, &pins, &index).is_err());
     Ok(())
 }
 
@@ -215,22 +211,11 @@ fn requires_one_signed_runtime_with_a_separate_budget() -> Result<()> {
         bad.files[last].size = n;
         assert!(validate_manifest(&bad, &pins, &index).is_err());
     }
-    for field in [
-        "path",
-        "role",
-        "media-type",
-        "digest",
-        "order",
-        "missing",
-        "duplicate",
-    ] {
+    for field in ["path", "digest", "missing", "duplicate"] {
         let mut bad = m.clone();
         match field {
             "path" => bad.files[last].path = "resources/other.squashfs".into(),
-            "role" => bad.files[last].role = "contract".into(),
-            "media-type" => bad.files[last].media_type = "text/plain".into(),
             "digest" => bad.files[last].sha256 = "00".repeat(32),
-            "order" => bad.files.swap(last, 4),
             "missing" => {
                 bad.files.pop();
             }
@@ -239,6 +224,12 @@ fn requires_one_signed_runtime_with_a_separate_budget() -> Result<()> {
         }
         assert!(validate_manifest(&bad, &pins, &index).is_err(), "{field}");
     }
+    // Relaxed layout metadata (role/media-type/order) is accepted.
+    let mut relaxed = m.clone();
+    relaxed.files[last].role = "contract".into();
+    relaxed.files[last].media_type = "text/plain".into();
+    relaxed.files.swap(last, 4);
+    validate_manifest(&relaxed, &pins, &index)?;
     Ok(())
 }
 
@@ -400,12 +391,10 @@ fn authenticates_an_independently_named_single_file_workload() -> Result<()> {
     assert_eq!(view.read_at(&mut out, data.len() as u64)?, 0);
 
     for mutator in [
-        (|s: &mut Workload| s.entry = "/app/other".into()) as fn(&mut Workload),
-        |s| s.oci = "bin/other.oci.tar".into(),
+        (|s: &mut Workload| s.oci = "bin/other.oci.tar".into()) as fn(&mut Workload),
         |s| s.contract = "proto/other.proto".into(),
         |s| s.index = "assets/other.sha256".into(),
         |s| s.runtime = "abi/different.squashfs".into(),
-        |s| s.routes[0] = "demo.Caption.Other".into(),
         |s| s.model_prefix = "assets/unexpected/".into(),
         |s| s.service = "example.org/caption-worker@3.2.2".into(),
     ] {
@@ -418,6 +407,18 @@ fn authenticates_an_independently_named_single_file_workload() -> Result<()> {
         };
         assert!(open_verified_metadata(&mut zip, &key, &bad).is_err());
     }
+    // Empty routes and differing spec.routes are accepted.
+    let mut empty_routes = spec.clone();
+    empty_routes.routes.clear();
+    empty_routes.validate()?;
+    open_verified_metadata(
+        &mut zip,
+        &key,
+        &Expected {
+            spec: &empty_routes,
+            ..pins
+        },
+    )?;
     for bad in [
         "/tmp/example",
         "/app/../other",

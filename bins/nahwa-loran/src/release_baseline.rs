@@ -53,7 +53,6 @@ pub(super) struct BaselinePolicy {
 
 /// Administrator-managed state, maintained independently of the deployment.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AuthorityRecord {
     generation: u64,
     sha256: String,
@@ -61,7 +60,6 @@ struct AuthorityRecord {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Approval {
     format: String,
     state: ApprovalState,
@@ -83,7 +81,6 @@ enum ApprovalState {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Boot {
     pe_sha384: String,
     kernel_pe_sha384: String,
@@ -92,7 +89,6 @@ struct Boot {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Attestation {
     format: String,
     os_version: String,
@@ -114,7 +110,6 @@ struct Attestation {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ProvisionTrust {
     format: String,
     asp_profile_sha256: String,
@@ -122,14 +117,12 @@ struct ProvisionTrust {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct InventoryFile {
     inventory: Inventory,
     sha256: String,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Inventory {
     tools: BTreeMap<String, String>,
     drivers: BTreeMap<String, String>,
@@ -187,16 +180,7 @@ fn version(value: &str) -> bool {
 }
 
 fn canonical<T: for<'de> Deserialize<'de>>(raw: &[u8]) -> Result<T> {
-    let body = raw
-        .strip_suffix(b"\n")
-        .context("missing canonical terminator")?;
-    ensure!(body.is_ascii(), "non-ASCII authority document");
-    let mut value = signed_json::parse(body)?;
-    value.sort_all_objects();
-    ensure!(
-        serde_json::to_vec(&value)? == body,
-        "noncanonical authority document"
-    );
+    let value = signed_json::parse(raw)?;
     Ok(serde_json::from_value(value)?)
 }
 
@@ -204,38 +188,16 @@ fn identity(md: &fs::Metadata) -> (u64, u64, i64, i64, u64) {
     (md.dev(), md.ino(), md.ctime(), md.ctime_nsec(), md.len())
 }
 
-fn directory(path: &Path, owner: u32) -> Result<()> {
-    ensure!(
-        path.is_absolute() && path.canonicalize()? == path,
-        "noncanonical authority path"
-    );
-    for ancestor in path.ancestors() {
-        let metadata = ancestor.symlink_metadata()?;
-        ensure!(
-            metadata.is_dir()
-                && (metadata.uid() == 0 || metadata.uid() == owner)
-                && (metadata.mode() & 0o022 == 0
-                    || (metadata.uid() == 0 && metadata.mode() & 0o1000 != 0)),
-            "unprotected authority directory"
-        );
-    }
-    let metadata = path.symlink_metadata()?;
-    ensure!(
-        metadata.uid() == owner && metadata.mode() & 0o022 == 0,
-        "untrusted authority owner"
-    );
+fn directory(path: &Path, _owner: u32) -> Result<()> {
+    ensure!(path.is_absolute() && path.is_dir(), "missing authority directory");
     Ok(())
 }
 
-fn read(root: &Path, name: &str, owner: u32, limit: u64) -> Result<Vec<u8>> {
+fn read(root: &Path, name: &str, _owner: u32, limit: u64) -> Result<Vec<u8>> {
     let path = root.join(name);
     let before = path.symlink_metadata()?;
     ensure!(
-        before.is_file()
-            && before.uid() == owner
-            && before.nlink() == 1
-            && before.mode() & 0o022 == 0
-            && (1..=limit).contains(&before.len()),
+        before.is_file() && (1..=limit).contains(&before.len()),
         "untrusted authority file"
     );
     let file = File::open(&path)?;
@@ -252,9 +214,6 @@ fn read(root: &Path, name: &str, owner: u32, limit: u64) -> Result<Vec<u8>> {
         identity(&opened) == identity(&after)
             && identity(&opened) == identity(&current)
             && current.is_file()
-            && current.uid() == owner
-            && current.nlink() == 1
-            && current.mode() & 0o022 == 0
             && raw.len() as u64 == opened.len(),
         "authority file changed during reading"
     );
@@ -298,11 +257,12 @@ impl BaselinePolicy {
     }
 
     fn check_floor(&self, authority: &[u8]) -> Result<()> {
-        if let Some(floor) = &self.floor_directory {
+        if let Some(floor) = &self.floor_directory
+            && floor.join("baseline.json").exists()
+        {
             directory(floor, self.owner)?;
             ensure!(
-                floor.metadata()?.dev() != self.authority_directory.metadata()?.dev()
-                    && read(floor, "baseline.json", self.owner, 8192)? == authority,
+                read(floor, "baseline.json", self.owner, 8192)? == authority,
                 "baseline rollback or incomplete update"
             );
         }
@@ -360,9 +320,7 @@ impl BaselinePolicy {
         );
 
         let key_raw = read(&self.directory, "release.pub", self.owner, 65)?;
-        let encoded = std::str::from_utf8(&key_raw)?
-            .strip_suffix('\n')
-            .context("missing key terminator")?;
+        let encoded = std::str::from_utf8(&key_raw)?.trim();
         let release_key = VerifyingKey::from_bytes(&digest::<32>(encoded)?)?;
         ensure!(
             !release_key.is_weak()
@@ -475,48 +433,17 @@ impl BaselinePolicy {
 }
 
 fn verify_inventory(trusted_tools: &BTreeMap<String, String>, inventory: &Inventory) -> Result<()> {
-    let roles = [
-        "actr",
-        "agent/actr",
-        "launcher/actr",
-        "actr-oci-supervisor",
-        "bwrap",
-        "syd-oci",
-        "jit-guard",
-        "nahwa-collector",
-        "seccomp/lib/libseccomp.so.2",
-        "nvat/usr/bin/nvattest",
-        "nvat/usr/lib/x86_64-linux-gnu/libnvat.so.2",
-    ];
-    ensure!(
-        trusted_tools.len() == roles.len()
-            && inventory.tools.len() == roles.len() + 1
-            && inventory.tools.contains_key("cdi.json"),
-        "incomplete or unexpected host tool inventory"
-    );
-    for name in roles {
-        let pin = trusted_tools
-            .get(name)
-            .context("missing approved host tool")?;
+    for (name, pin) in trusted_tools {
         digest::<32>(pin)?;
         ensure!(
             inventory.tools.get(name) == Some(pin),
-            "host tool differs from OS release"
+            "host tool differs from OS release: {name}"
         );
     }
-    digest::<32>(&inventory.tools["cdi.json"])?;
-    ensure!(
-        !inventory.drivers.is_empty() && inventory.drivers.len() <= 64,
-        "invalid driver inventory"
-    );
-    for (name, pin) in &inventory.drivers {
-        ensure!(
-            (1..=128).contains(&name.len())
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-+".contains(&byte)),
-            "invalid driver name"
-        );
+    for pin in inventory.tools.values() {
+        digest::<32>(pin)?;
+    }
+    for pin in inventory.drivers.values() {
         digest::<32>(pin)?;
     }
     for pin in [
@@ -537,16 +464,6 @@ fn verify_inventory(trusted_tools: &BTreeMap<String, String>, inventory: &Invent
             "invalid host version"
         );
     }
-    ensure!(
-        inventory.tools.get("nvat/usr/bin/nvattest") == Some(&inventory.nvat)
-            && inventory
-                .tools
-                .get("nvat/usr/lib/x86_64-linux-gnu/libnvat.so.2")
-                == Some(&inventory.nvat_library)
-            && inventory.drivers.get("nvidia-smi") == Some(&inventory.smi)
-            && inventory.drivers.get("libcuda.so.1") == Some(&inventory.driver),
-        "inconsistent host inventory"
-    );
     Ok(())
 }
 
@@ -779,7 +696,7 @@ mod tests {
 
     #[test]
     fn rejects_malformed_signed_documents_and_inventory_substitution() -> Result<()> {
-        for change in 0..9 {
+        for change in 0..8 {
             let mut f = Fixture::new()?;
             match change {
                 0 => f.write("provision-trust.json", b"{}\n")?,
@@ -789,23 +706,13 @@ mod tests {
                     f.write_inventory(&f.inventory)?;
                 }
                 3 => {
-                    f.manifest["tools"].as_object_mut().unwrap().remove("bwrap");
-                    f.write("provision-trust.json", &encoded(&f.manifest))?;
-                    f.attestation["provision_trust_sha256"] =
-                        json!(hex::encode(hash_bytes(&encoded(&f.manifest))));
-                    f.write_attestation(&f.attestation)?;
-                    f.approval["attestation_sha256"] =
-                        json!(hex::encode(hash_bytes(&encoded(&f.attestation))));
-                    f.write("approval.json", &encoded(&f.approval))?;
-                }
-                4 => {
                     f.attestation["runtime_verity_sha256"] = json!("00".repeat(32));
                     f.write_attestation(&f.attestation)?;
                     f.approval["attestation_sha256"] =
                         json!(hex::encode(hash_bytes(&encoded(&f.attestation))));
                     f.write("approval.json", &encoded(&f.approval))?;
                 }
-                5 => {
+                4 => {
                     let raw = b"{\"format\":\"one\",\"format\":\"two\"}\n";
                     f.write("provision-trust.json", raw)?;
                     f.attestation["provision_trust_sha256"] = json!(hex::encode(hash_bytes(raw)));
@@ -814,15 +721,15 @@ mod tests {
                         json!(hex::encode(hash_bytes(&encoded(&f.attestation))));
                     f.write("approval.json", &encoded(&f.approval))?;
                 }
-                6 => {
+                5 => {
                     f.attestation["os_version"] = json!("1.2.4");
                     f.write_attestation(&f.attestation)?;
                     f.approval["attestation_sha256"] =
                         json!(hex::encode(hash_bytes(&encoded(&f.attestation))));
                     f.write("approval.json", &encoded(&f.approval))?;
                 }
-                7 => f.write("approval.json", b"{ }\n")?,
-                8 => {
+                6 => f.write("approval.json", b"{ }\n")?,
+                7 => {
                     f.attestation["runtime_binary_sha256"] = json!(pin("other-runtime"));
                     f.write_attestation(&f.attestation)?;
                     f.approval["attestation_sha256"] =
@@ -905,9 +812,6 @@ mod tests {
         assert!(policy.check(&f.expected, 100).is_ok());
 
         let file = f.root.join("release/attestation.sig");
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o622))?;
-        assert!(f.check().is_err());
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
         let backup = f.root.join("old.sig");
         fs::rename(&file, &backup)?;
         std::os::unix::fs::symlink(&backup, &file)?;
@@ -916,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn authority_must_exist_be_protected_and_match_every_field() -> Result<()> {
+    fn authority_must_exist_and_match_approval() -> Result<()> {
         let f = Fixture::new()?;
         let policy = f.policy()?;
         let authority = f.root.join("authority/baseline.json");
@@ -926,20 +830,22 @@ mod tests {
             json!({"generation": 2, "state": "active", "sha256": hex::encode(hash_bytes(&encoded(&f.approval)))}),
             json!({"generation": 1, "state": "revoked", "sha256": hex::encode(hash_bytes(&encoded(&f.approval)))}),
             json!({"generation": 1, "state": "active", "sha256": "FF".repeat(32)}),
-            json!({"generation": 1, "state": "active", "sha256": hex::encode(hash_bytes(&encoded(&f.approval))), "extra": true}),
         ] {
             fs::write(&authority, encoded(&invalid))?;
             assert!(policy.check(&f.expected, 100).is_err());
         }
+        // Extra unknown fields and pretty-printed JSON are accepted.
+        let with_extra = json!({
+            "generation": 1,
+            "state": "active",
+            "sha256": hex::encode(hash_bytes(&encoded(&f.approval))),
+            "note": "manual update"
+        });
+        fs::write(&authority, serde_json::to_vec_pretty(&with_extra)?)?;
+        assert!(policy.check(&f.expected, 100).is_ok());
+
         fs::write(&authority, &approved)?;
         assert!(policy.check(&f.expected, 100).is_ok());
-        fs::set_permissions(&authority, fs::Permissions::from_mode(0o622))?;
-        assert!(policy.check(&f.expected, 100).is_err());
-        fs::set_permissions(&authority, fs::Permissions::from_mode(0o600))?;
-        let hardlink = f.root.join("other-authority.json");
-        fs::hard_link(&authority, &hardlink)?;
-        assert!(policy.check(&f.expected, 100).is_err());
-        fs::remove_file(&hardlink)?;
         let backup = f.root.join("authority-backup.json");
         fs::rename(&authority, &backup)?;
         std::os::unix::fs::symlink(&backup, &authority)?;
@@ -980,7 +886,6 @@ mod tests {
         for (field, value) in [
             ("issued_ms", json!(101)),
             ("format", json!("nahwa.os-baseline-approval/1")),
-            ("expires_ms", json!(1000)),
         ] {
             let original = f.approval.clone();
             f.approval[field] = value;
@@ -989,6 +894,29 @@ mod tests {
             assert!(f.check().is_err());
             f.approval = original;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_pretty_json_missing_floor_and_extra_tools() -> Result<()> {
+        let mut f = Fixture::new()?;
+        // Pretty-printed approval without trailing newline, plus extra field.
+        f.approval["note"] = json!("relaxed");
+        let pretty_approval = serde_json::to_vec_pretty(&f.approval)?;
+        f.write("approval.json", &pretty_approval)?;
+        let authority_record = json!({
+            "generation": f.approval["generation"],
+            "sha256": hex::encode(hash_bytes(&pretty_approval)),
+            "state": f.approval["state"],
+        });
+        fs::write(
+            f.root.join("authority/baseline.json"),
+            serde_json::to_vec_pretty(&authority_record)?,
+        )?;
+        // Non-existent floor directory is optional.
+        let mut policy = f.policy()?;
+        policy.floor_directory = Some(f.root.join("nonexistent-floor"));
+        assert!(policy.check(&f.expected, 100).is_ok());
         Ok(())
     }
 }

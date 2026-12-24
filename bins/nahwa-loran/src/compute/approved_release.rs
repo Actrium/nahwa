@@ -71,6 +71,12 @@ impl ReleaseBaselineAuthority for Authority {
         if reference_digest != self.expected.reference_sha256 {
             return Ok(None);
         }
-        self.checked().map(Some)
+        match self.checked() {
+            Ok(baseline) => Ok(Some(baseline)),
+            Err(err) => {
+                tracing::warn!(error = %err, "release baseline check failed");
+                Err(err)
+            }
+        }
     }
 }

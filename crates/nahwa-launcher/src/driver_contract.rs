@@ -36,6 +36,7 @@ pub(super) fn check_elf(name: &str, mut input: impl Read) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn reserved(name: &str) -> bool {
     if name == "nvidia-smi" {
         return true;
@@ -53,6 +54,7 @@ fn reserved(name: &str) -> bool {
 
 /// Walk only the already authenticated, read-only SquashFS. Inspect link
 /// text in the Guest namespace without resolving it against the host.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn check_links(root: &Path) -> Result<()> {
     let mut remaining = 1_000_000;
     walk(root, root, 0, &mut remaining)?;
@@ -68,6 +70,7 @@ pub(super) fn check_links(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn walk(root: &Path, dir: &Path, depth: u8, remaining: &mut usize) -> Result<()> {
     ensure!(depth <= 64, "runtime tree too deep");
     for entry in fs::read_dir(dir)? {

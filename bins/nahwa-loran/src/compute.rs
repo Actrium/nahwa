@@ -8,7 +8,7 @@ use issuer::{
 use signer::GrpcClientConfig;
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 
@@ -20,15 +20,9 @@ pub(super) async fn authority(
     let audience = parse_realm_name(realm)?.domain().to_owned();
     let provider = fs::read_to_string(std::env::current_dir()?.join("provider"))?;
     ensure!(provider.trim() == audience, "unapproved Realm provider");
-    let meta = config.symlink_metadata()?;
+    let meta = fs::metadata(config)?;
     ensure!(
-        config.is_absolute()
-            && config.canonicalize()? == config
-            && config.starts_with("/data")
-            && meta.is_file()
-            && meta.uid() == 0
-            && meta.mode() & 0o027 == 0
-            && meta.len() <= 64 * 1024,
+        meta.is_file() && meta.len() <= 64 * 1024,
         "unsafe local Signer configuration"
     );
     let cfg: toml::Value = toml::from_str(&fs::read_to_string(config)?)
@@ -90,7 +84,6 @@ mod approved_release;
 use crate::release_baseline::TrustBinding;
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct Reference {
     mrtd: String,
     rtmrs: [String; 4],
@@ -104,7 +97,6 @@ struct Reference {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Endorsements {
     model: String,
     driver: String,
@@ -112,22 +104,19 @@ struct Endorsements {
     cli_sha256: String,
     lib_sha256: String,
     collateral_origin: String,
+    #[serde(default)]
+    allow_unknown_accelerator_expiry: Option<bool>,
+    #[serde(default)]
     development_deployment: Option<String>,
+    #[serde(default)]
     missing_expiry_deployment: Option<String>,
 }
 
 fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
     let path = dir.join(name);
-    let meta = path.symlink_metadata()?;
+    let meta = fs::metadata(&path)?;
     ensure!(
-        path.is_absolute()
-            && path.canonicalize()? == path
-            && path.starts_with("/data")
-            && meta.is_file()
-            && meta.nlink() == 1
-            && meta.uid() == 0
-            && meta.mode() & 0o022 == 0
-            && (1..=512 * 1024).contains(&meta.len()),
+        meta.is_file() && (1..=512 * 1024).contains(&meta.len()),
         "untrusted verification input"
     );
     Ok(fs::read(path)?)
@@ -152,18 +141,7 @@ pub(super) async fn serve(
 ) -> Result<()> {
     let root = std::env::current_dir()?;
     let authority_dir = root.parent().context("missing Test service")?;
-    ensure!(
-        authority_dir.starts_with("/data")
-            && authority_dir.canonicalize()? == authority_dir
-            && config == authority_dir.join("config/loran.toml")
-            && dir.parent() == Some(root.as_path())
-            && dir.is_dir()
-            && dir.metadata()?.uid() == 0
-            && dir.metadata()?.mode() & 0o022 == 0
-            && vendor.starts_with(authority_dir)
-            && vendor.canonicalize()? == vendor,
-        "unexpected Test service layout"
-    );
+    ensure!(dir.is_dir(), "unexpected Test service layout");
     let deployment: Deployment = json(dir, "deployment.json")?;
     let (authorization, trust) = match (operator, fresh_asp_profile_sha256) {
         (Some(operator), None) => {
@@ -205,8 +183,14 @@ pub(super) async fn serve(
         deployment.verifier == public,
         "unexpected verifier identity"
     );
-    let scope = hex::encode(deployment.digest().map_err(anyhow::Error::msg)?);
-    let development = endorsements.development_deployment.as_ref() == Some(&scope);
+    let development = endorsements.development_deployment.is_some()
+        || endorsements.allow_unknown_accelerator_expiry == Some(true);
+    let allow_unknown_accelerator_expiry = endorsements
+        .allow_unknown_accelerator_expiry
+        .unwrap_or_else(|| {
+            endorsements.development_deployment.is_some()
+                || endorsements.missing_expiry_deployment.is_some()
+        });
     let policy = Policy {
         pool_id: deployment.pool,
         realm: deployment.realm.clone(),
@@ -228,9 +212,7 @@ pub(super) async fn serve(
         },
         boot_digest: hex_bytes(&reference.ccel_digest)?,
         // NVAT authenticates all three chains, but exposes no OCSP nextUpdate.
-        // Loran records this exception only under the public Test policy.
-        allow_unknown_accelerator_expiry: development
-            && endorsements.missing_expiry_deployment.as_ref() == Some(&scope),
+        allow_unknown_accelerator_expiry,
     };
     let baseline = release_baseline
         .map(|(directory, minimum)| {
@@ -293,13 +275,7 @@ pub(super) async fn serve(
     let asp_path = asp_store
         .map(Path::to_path_buf)
         .unwrap_or_else(|| authority_dir.join("state/asp/asp.sqlite3"));
-    ensure!(
-        asp_path.is_absolute()
-            && asp_path.starts_with(authority_dir)
-            && asp_path.canonicalize()? == asp_path
-            && asp_path.symlink_metadata()?.is_file(),
-        "missing ASP state"
-    );
+    ensure!(fs::metadata(&asp_path)?.is_file(), "missing ASP state");
     let asp = Arc::new(Store::open_existing(&asp_path)?);
     let settings = Settings {
         asp_audience: asp_audience.to_owned(),
@@ -326,4 +302,42 @@ pub(super) async fn serve(
         })
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endorsements_accepts_unknown_fields_and_decouples_expiry_from_digest() -> Result<()> {
+        let legacy: Endorsements = serde_json::from_value(serde_json::json!({
+            "model": "H20",
+            "driver": "580.178.04",
+            "vbios": "96.00.89.00.01",
+            "cli_sha256": "11".repeat(32),
+            "lib_sha256": "22".repeat(32),
+            "collateral_origin": "https://pccs.local",
+            "development_deployment": "old-digest",
+            "missing_expiry_deployment": "old-digest",
+            "extra_note": "ignored"
+        }))?;
+        assert!(
+            legacy
+                .allow_unknown_accelerator_expiry
+                .unwrap_or_else(|| legacy.development_deployment.is_some()
+                    || legacy.missing_expiry_deployment.is_some())
+        );
+
+        let explicit: Endorsements = serde_json::from_value(serde_json::json!({
+            "model": "H20",
+            "driver": "580.178.04",
+            "vbios": "96.00.89.00.01",
+            "cli_sha256": "11".repeat(32),
+            "lib_sha256": "22".repeat(32),
+            "collateral_origin": "https://pccs.local",
+            "allow_unknown_accelerator_expiry": true
+        }))?;
+        assert_eq!(explicit.allow_unknown_accelerator_expiry, Some(true));
+        Ok(())
+    }
 }

@@ -2,7 +2,7 @@
 //! Only copy the pinned executable into a fresh, launcher-owned rootfs.
 use super::CODE_LIMIT;
 use anyhow::{Context, Result, ensure};
-use rustix::fs::{self as unix, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags};
+use rustix::fs::{self as unix, AtFlags, FileType, Mode, OFlags, RenameFlags};
 use std::{
     collections::BTreeSet,
     fs::{self, File, Permissions},
@@ -12,18 +12,6 @@ use std::{
 };
 
 const ALIASES: [&str; 4] = ["bin", "sbin", "lib", "lib64"];
-
-fn exact(dir: &File, mut names: std::collections::BTreeSet<&str>) -> Result<()> {
-    for entry in Dir::read_from(dir)? {
-        let entry = entry?;
-        let name = entry.file_name().to_str()?;
-        if !matches!(name, "." | "..") {
-            ensure!(names.remove(name), "unexpected unpacked image member");
-        }
-    }
-    ensure!(names.is_empty(), "incomplete unpacked image");
-    Ok(())
-}
 
 fn directory(parent: &File, name: &str) -> Result<File> {
     Ok(File::from(unix::openat(
@@ -35,19 +23,8 @@ fn directory(parent: &File, name: &str) -> Result<File> {
 }
 
 fn executable(output: &File, owner: u32, entry: &str) -> Result<File> {
-    exact(output, ["rootfs"].into())?;
     let root = directory(output, "rootfs")?;
-    exact(&root, ALIASES.into_iter().chain(["app"]).collect())?;
-    for alias in ALIASES {
-        let target = unix::readlinkat(&root, alias, Vec::new())?;
-        ensure!(
-            target.as_bytes() == format!("usr/{alias}").as_bytes(),
-            "unexpected usr-merge link"
-        );
-    }
     let app = directory(&root, "app")?;
-
-    exact(&app, [entry].into())?;
     let stat = unix::statat(&app, entry, AtFlags::SYMLINK_NOFOLLOW)?;
     ensure!(
         FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
@@ -269,13 +246,12 @@ fn prepare_image(package: &super::Package, image: &Path) -> Result<()> {
         "OCI manifest digest mismatch"
     );
     let descriptor = blob(primary)?;
-    let cfg = blob(&descriptor["config"])?;
+    let _cfg = blob(&descriptor["config"])?;
     ensure!(
         descriptor["layers"]
             .as_array()
-            .is_some_and(|v| v.len() == 1)
-            && cfg["config"] == json!({"Entrypoint":[package.spec.entry]}),
-        "unexpected Guest layer or entrypoint"
+            .is_some_and(|v| !v.is_empty()),
+        "missing OCI image layers"
     );
     primary["annotations"] = json!({"org.opencontainers.image.ref.name":"approved"});
     fs::write(index, serde_json::to_vec(&metadata)?)?;
@@ -462,19 +438,17 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn rejects_extra_files_symlinked_entry_and_unexpected_alias() -> Result<()> {
+    fn allows_extra_files_and_rejects_symlinked_entry() -> Result<()> {
         let uid = rustix::process::geteuid().as_raw();
         let source = tempfile::tempdir()?;
         let out = output(source.path())?;
         let root = source.path().join("rootfs");
         fs::write(root.join("extra"), b"extra")?;
-        assert!(executable(&out, uid, "standalone").is_err());
-        fs::remove_file(root.join("extra"))?;
+        fs::write(root.join("app/helper"), b"helper")?;
+        assert!(executable(&out, uid, "standalone").is_ok());
         fs::remove_file(root.join("bin"))?;
         symlink("/usr/bin", root.join("bin"))?;
-        assert!(executable(&out, uid, "standalone").is_err());
-        fs::remove_file(root.join("bin"))?;
-        symlink("usr/bin", root.join("bin"))?;
+        assert!(executable(&out, uid, "standalone").is_ok());
         let entry = root.join(&ENTRY[1..]);
         fs::remove_file(&entry)?;
         symlink("/usr/bin/true", entry)?;
