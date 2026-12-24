@@ -28,6 +28,8 @@ prepare)
 verify)
     stage=runtime-directory
     chmod 0700 /run/nvidia-persistenced
+    stage=cc-ready
+    /usr/bin/nvidia-smi conf-compute -srs 1
     stage=driver-session
     /usr/local/libexec/actrium-nodes
     /usr/local/libexec/gpu-health idle
