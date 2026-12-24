@@ -8,7 +8,7 @@ target = "x86_64-unknown-linux-gnu"
 workload_profile = "actr.container/1"
 host_profile = "actr.oci-host/1"
 ipc = "actr.oci-ipc/1"
-actrium_revision = "1ab7dbd66e9026e1304efa3be7dbdb73aa4405ce"
+actrium_revision = "f7a8f57616af7abdddbdaca35b20ce508b803f10"
 dstack_revision = "5c93a28b3ee73f0da5c74686d4d80425afcf78bf"
 
 [build]
