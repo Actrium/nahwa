@@ -367,6 +367,24 @@ impl Launch<'_> {
                 "storage_root":self.root.join("actor-state/storage"),
                 "trust":{"kind":"static","pubkey_b64":public_key}}
         });
+        let stun_urls: Vec<&str> = d
+            .ice_urls
+            .iter()
+            .map(String::as_str)
+            .filter(|u| u.starts_with("stun:") || u.starts_with("stuns:"))
+            .collect();
+        let turn_urls: Vec<&str> = d
+            .ice_urls
+            .iter()
+            .map(String::as_str)
+            .filter(|u| u.starts_with("turn:") || u.starts_with("turns:"))
+            .collect();
+        if !stun_urls.is_empty() || !turn_urls.is_empty() {
+            config["webrtc"] = json!({
+                "stun_urls": stun_urls,
+                "turn_urls": turn_urls,
+            });
+        }
         config["verifier"] = serde_json::to_value(verifier)?;
         let config = toml::to_string(&config)?;
         let mut meta_obj = json!({

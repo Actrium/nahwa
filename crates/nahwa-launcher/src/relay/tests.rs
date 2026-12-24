@@ -579,6 +579,38 @@ fn authenticated_detached_metadata() -> Result<()> {
     );
     assert_eq!(config["verifier"]["profile_sequence"].as_integer(), Some(2));
 
+    assert!(config.get("webrtc").is_none());
+
+    let mut ice_deployment = verifier_deployment.clone();
+    ice_deployment.ice_urls = vec![
+        format!("stun:{TEST}:13478"),
+        format!("turn:{TEST}:13478"),
+        format!("turns:{TEST}:13479"),
+    ];
+    let ice_values = Launch {
+        deployment: &ice_deployment,
+        profile: &verifier_raw,
+        profile_sha256: hash_bytes(&verifier_raw),
+        ..launch
+    }
+    .metadata()?;
+    let (_, ice_cfg) = ice_values
+        .iter()
+        .find(|(name, _)| *name == "actr.toml")
+        .unwrap();
+    let ice_cfg: toml::Value = toml::from_str(std::str::from_utf8(ice_cfg)?)?;
+    assert_eq!(
+        ice_cfg["webrtc"]["stun_urls"].as_array().unwrap(),
+        &[toml::Value::String(format!("stun:{TEST}:13478"))]
+    );
+    assert_eq!(
+        ice_cfg["webrtc"]["turn_urls"].as_array().unwrap(),
+        &[
+            toml::Value::String(format!("turn:{TEST}:13478")),
+            toml::Value::String(format!("turns:{TEST}:13479")),
+        ]
+    );
+
     let wrong_verifier = SigningKey::from_bytes(&[8; 32]).verifying_key();
     verifier_profile["verifier"]["public_key"] = json!(hex::encode(wrong_verifier.as_bytes()));
     let wrong_raw = signed(verifier_profile);
