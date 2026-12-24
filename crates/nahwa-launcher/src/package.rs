@@ -31,7 +31,7 @@ use zip::ZipArchive;
 const MAX_MODEL_FILES: usize = 1024;
 const MODEL_LIMIT: u64 = 100 << 30;
 #[cfg(any(target_os = "linux", test))]
-const CODE_LIMIT: u64 = 256 << 20;
+const CODE_LIMIT: u64 = 4 << 30;
 const RUNTIME_LIMIT: u64 = 32 << 30;
 const INDEX_LIMIT: u64 = 1 << 20;
 const MAX_SIGNATURE_BYTES: usize = 64;

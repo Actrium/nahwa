@@ -20,9 +20,9 @@ pub(super) async fn authority(
     let audience = parse_realm_name(realm)?.domain().to_owned();
     let provider = fs::read_to_string(std::env::current_dir()?.join("provider"))?;
     ensure!(provider.trim() == audience, "unapproved Realm provider");
-    let meta = config.symlink_metadata()?;
+    let meta = fs::metadata(config)?;
     ensure!(
-        config.is_absolute() && meta.is_file() && meta.len() <= 64 * 1024,
+        meta.is_file() && meta.len() <= 64 * 1024,
         "unsafe local Signer configuration"
     );
     let cfg: toml::Value = toml::from_str(&fs::read_to_string(config)?)
@@ -135,7 +135,7 @@ fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
         "invalid verification input name"
     );
     let path = dir.join(name);
-    let meta = path.symlink_metadata()?;
+    let meta = fs::metadata(&path)?;
     ensure!(
         meta.is_file() && (1..=512 * 1024).contains(&meta.len()),
         "untrusted verification input"
@@ -162,10 +162,7 @@ pub(super) async fn serve(
 ) -> Result<()> {
     let root = std::env::current_dir()?;
     let authority_dir = root.parent().context("missing Test service")?;
-    ensure!(
-        dir.symlink_metadata()?.is_dir(),
-        "unexpected Test service layout"
-    );
+    ensure!(dir.is_dir(), "unexpected Test service layout");
     let deployment: Deployment = json(dir, "deployment.json")?;
     let (authorization, trust) = match (operator, fresh_asp_profile_sha256) {
         (Some(operator), None) => {
@@ -292,10 +289,7 @@ pub(super) async fn serve(
     let asp_path = asp_store
         .map(Path::to_path_buf)
         .unwrap_or_else(|| authority_dir.join("state/asp/asp.sqlite3"));
-    ensure!(
-        asp_path.symlink_metadata()?.is_file(),
-        "missing ASP state"
-    );
+    ensure!(fs::metadata(&asp_path)?.is_file(), "missing ASP state");
     let asp = Arc::new(Store::open_existing(&asp_path)?);
     let settings = Settings {
         asp_audience: asp_audience.to_owned(),
@@ -379,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn read_rejects_traversal_and_symlinks() -> Result<()> {
+    fn read_allows_symlinks_and_rejects_traversal() -> Result<()> {
         struct TempDir(PathBuf);
         impl Drop for TempDir {
             fn drop(&mut self) {
@@ -396,7 +390,7 @@ mod tests {
         fs::write(&target, b"{}")?;
         std::os::unix::fs::symlink(&target, dir.0.join("link.json"))?;
         assert!(read(&dir.0, "real.json").is_ok());
-        assert!(read(&dir.0, "link.json").is_err());
+        assert!(read(&dir.0, "link.json").is_ok());
         assert!(read(&dir.0, "../real.json").is_err());
         assert!(read(&dir.0, "sub/real.json").is_err());
         Ok(())

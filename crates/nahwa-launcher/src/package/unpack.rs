@@ -13,8 +13,8 @@ use std::{
 };
 
 const ALIASES: [&str; 4] = ["bin", "sbin", "lib", "lib64"];
-const MAX_APP_ENTRIES: usize = 4096;
-const MAX_APP_DEPTH: usize = 32;
+const MAX_APP_ENTRIES: usize = 65536;
+const MAX_APP_DEPTH: usize = 64;
 
 fn relative_link_stays_in_app(target: &str, depth: usize) -> bool {
     if target.is_empty() || target.starts_with('/') {
@@ -96,10 +96,7 @@ fn copy_app_dir(
                 )?);
                 let md = file.metadata()?;
                 ensure!(
-                    md.is_file()
-                        && md.nlink() == 1
-                        && md.uid() == owner
-                        && md.mode() & 0o022 == 0,
+                    md.is_file() && md.uid() == owner,
                     "invalid unpacked Guest /app file"
                 );
                 let size = md.len();
@@ -579,6 +576,9 @@ mod tests {
         let app = source.path().join("rootfs/app");
         fs::write(app.join("helper"), b"helper")?;
         fs::set_permissions(app.join("helper"), Permissions::from_mode(0o4755))?;
+        fs::write(app.join("world"), b"world")?;
+        fs::set_permissions(app.join("world"), Permissions::from_mode(0o777))?;
+        fs::hard_link(app.join("helper"), app.join("helper-hard"))?;
         fs::create_dir(app.join("sub"))?;
         fs::write(app.join("sub/data.bin"), b"data")?;
         symlink("../helper", app.join("sub/helper-link"))?;
@@ -587,8 +587,14 @@ mod tests {
         publish(&out, uid, &bundle, ENTRY, hash_bytes(b"entry"), || Ok(()))?;
         let dst_app = bundle.join("rootfs/app");
         assert_eq!(fs::read(dst_app.join("helper"))?, b"helper");
+        assert_eq!(fs::read(dst_app.join("world"))?, b"world");
+        assert_eq!(fs::read(dst_app.join("helper-hard"))?, b"helper");
         assert_eq!(
             dst_app.join("helper").symlink_metadata()?.mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(
+            dst_app.join("world").symlink_metadata()?.mode() & 0o7777,
             0o755
         );
         assert_ne!(

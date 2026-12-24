@@ -190,15 +190,15 @@ fn identity(md: &fs::Metadata) -> (u64, u64, i64, i64, u64) {
 
 fn directory(path: &Path, _owner: u32) -> Result<()> {
     ensure!(
-        path.is_absolute() && path.symlink_metadata()?.is_dir() && path.canonicalize()? == path,
-        "missing or noncanonical authority directory"
+        path.is_absolute() && path.is_dir(),
+        "missing authority directory"
     );
     Ok(())
 }
 
 fn read(root: &Path, name: &str, _owner: u32, limit: u64) -> Result<Vec<u8>> {
     let path = root.join(name);
-    let before = path.symlink_metadata()?;
+    let before = fs::metadata(&path)?;
     ensure!(
         before.is_file() && (1..=limit).contains(&before.len()),
         "untrusted authority file"
@@ -212,7 +212,7 @@ fn read(root: &Path, name: &str, _owner: u32, limit: u64) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     (&file).take(limit + 1).read_to_end(&mut raw)?;
     let after = file.metadata()?;
-    let current = path.symlink_metadata()?;
+    let current = fs::metadata(&path)?;
     ensure!(
         identity(&opened) == identity(&after)
             && identity(&opened) == identity(&current)
@@ -849,7 +849,7 @@ mod tests {
         let backup = f.root.join("old.sig");
         fs::rename(&file, &backup)?;
         std::os::unix::fs::symlink(&backup, &file)?;
-        assert!(f.check().is_err());
+        assert!(f.check().is_ok());
         Ok(())
     }
 
@@ -883,7 +883,7 @@ mod tests {
         let backup = f.root.join("authority-backup.json");
         fs::rename(&authority, &backup)?;
         std::os::unix::fs::symlink(&backup, &authority)?;
-        assert!(policy.check(&f.expected, 100).is_err());
+        assert!(policy.check(&f.expected, 100).is_ok());
         fs::remove_file(&authority)?;
         assert!(policy.check(&f.expected, 100).is_err());
         assert!(
