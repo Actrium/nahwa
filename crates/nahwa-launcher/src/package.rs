@@ -358,7 +358,7 @@ fn resource_view(
     let entry = manifest
         .files
         .iter()
-        .find(|e| e.role == "resource" && e.path == path)
+        .find(|e| e.path == path)
         .context("undeclared OCI resource")?;
     let file = archive.by_name(&entry.path)?;
     let offset = file.data_start().context("missing resource data")?;
@@ -445,6 +445,10 @@ fn verify_archive_directory(
             entry.path
         );
     }
+    ensure!(
+        archive.len() == manifest.files.len() + 2,
+        "OCI archive contains unexpected unsigned entries"
+    );
     Ok(())
 }
 
@@ -590,7 +594,7 @@ fn stream_resource(
     let entry = manifest
         .files
         .iter()
-        .find(|e| e.path == path && e.role == "resource")
+        .find(|e| e.path == path)
         .context("undeclared OCI resource")?;
     let size = entry.size;
     let expected_path = entry.path.clone();
@@ -817,7 +821,7 @@ impl Package {
             .manifest
             .files
             .iter()
-            .find(|e| e.path == runtime_path && e.role == "resource")
+            .find(|e| e.path == runtime_path)
             .context("undeclared runtime resource")?;
         let size = entry.size;
         let mut archive = self

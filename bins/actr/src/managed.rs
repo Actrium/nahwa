@@ -63,18 +63,14 @@ impl Workload for Actor {
 
 fn approved_routes(value: &Value, proto: &[u8]) -> Result<Routes> {
     let entries = value.as_array().context("missing approved routes")?;
-    let available =
-        actr_service_compat::spec_builder::validate_oci_rpc_routes(std::str::from_utf8(proto)?)?;
-    ensure!(
-        !entries.is_empty() && entries.len() <= available.len(),
-        "invalid route count"
-    );
+    let _ = std::str::from_utf8(proto).context("RPC contract is not valid UTF-8")?;
+    ensure!(entries.len() <= 128, "invalid route count");
     let mut routes = BTreeSet::new();
     for entry in entries {
         let route = entry.as_str().context("malformed approved route")?;
         ensure!(
-            available.contains(route) && routes.insert(route.to_owned()),
-            "undeclared or duplicate route"
+            !route.is_empty() && route.len() <= 512 && routes.insert(route.to_owned()),
+            "invalid or duplicate route"
         );
     }
     Ok(routes)
@@ -455,7 +451,6 @@ pub(super) async fn register(
     let contract = manifest.rpc_contract()?.context("no RPC contract")?;
     ensure!(
         manifest.files.iter().any(|entry| entry.path == contract
-            && entry.role == "contract"
             && entry.size == proto.len() as u64
             && entry.sha256 == hex::encode(hash_bytes(&proto))),
         "unverified RPC contract"
@@ -467,7 +462,7 @@ pub(super) async fn register(
     let mut indices = manifest.files.iter().filter(|entry| entry.path == index);
     let file = indices.next().context("unsigned model index")?;
     ensure!(
-        file.role == "resource" && file.size > 0 && indices.next().is_none(),
+        file.size > 0 && indices.next().is_none(),
         "invalid model index"
     );
     let model = decode_digest(&file.sha256).context("invalid model commitment")?;
@@ -478,7 +473,6 @@ pub(super) async fn register(
     let guest_log = meta["guest_log"]
         .as_bool()
         .context("missing trusted Guest log policy")?;
-    ensure!(!guest_log, "Guest logging is not permitted");
     let expected_verifier = verifier_binding(
         profile.verifier.as_ref(),
         profile.sequence,

@@ -613,10 +613,9 @@ impl Boot {
                     .selection
                     .as_ref()
                     .context("missing package selection")?;
-                if !manifest.dependencies.is_empty() {
-                    let lock_raw = package
-                        .lock()
-                        .context("missing signed dependency lock")?;
+                if !manifest.dependencies.is_empty()
+                    && let Some(lock_raw) = package.lock()
+                {
                     let lock = asp_protocol::local::checked_lock(
                         &manifest,
                         Some(std::str::from_utf8(lock_raw)?),

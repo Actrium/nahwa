@@ -189,7 +189,10 @@ fn identity(md: &fs::Metadata) -> (u64, u64, i64, i64, u64) {
 }
 
 fn directory(path: &Path, _owner: u32) -> Result<()> {
-    ensure!(path.is_absolute() && path.is_dir(), "missing authority directory");
+    ensure!(
+        path.is_absolute() && path.symlink_metadata()?.is_dir() && path.canonicalize()? == path,
+        "missing or noncanonical authority directory"
+    );
     Ok(())
 }
 
@@ -257,10 +260,22 @@ impl BaselinePolicy {
     }
 
     fn check_floor(&self, authority: &[u8]) -> Result<()> {
-        if let Some(floor) = &self.floor_directory
-            && floor.join("baseline.json").exists()
-        {
+        if let Some(floor) = &self.floor_directory {
+            match floor.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
             directory(floor, self.owner)?;
+            ensure!(
+                floor.canonicalize()? != self.authority_directory.canonicalize()?,
+                "floor directory must be distinct from authority directory"
+            );
+            match floor.join("baseline.json").symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e.into()),
+                Ok(_) => {}
+            }
             ensure!(
                 read(floor, "baseline.json", self.owner, 8192)? == authority,
                 "baseline rollback or incomplete update"
@@ -463,6 +478,25 @@ fn verify_inventory(trusted_tools: &BTreeMap<String, String>, inventory: &Invent
             (1..=255).contains(&label.len()) && label.bytes().all(|byte| byte.is_ascii_graphic()),
             "invalid host version"
         );
+    }
+    for (name, pin) in [
+        ("nvat/usr/bin/nvattest", &inventory.nvat),
+        (
+            "nvat/usr/lib/x86_64-linux-gnu/libnvat.so.2",
+            &inventory.nvat_library,
+        ),
+    ] {
+        if let Some(entry) = inventory.tools.get(name) {
+            ensure!(entry == pin, "inconsistent host tool inventory: {name}");
+        }
+    }
+    for (name, pin) in [
+        ("nvidia-smi", &inventory.smi),
+        ("libcuda.so.1", &inventory.driver),
+    ] {
+        if let Some(entry) = inventory.drivers.get(name) {
+            ensure!(entry == pin, "inconsistent host driver inventory: {name}");
+        }
     }
     Ok(())
 }
@@ -917,6 +951,30 @@ mod tests {
         let mut policy = f.policy()?;
         policy.floor_directory = Some(f.root.join("nonexistent-floor"));
         assert!(policy.check(&f.expected, 100).is_ok());
+
+        // Broken symlink at floor/baseline.json must fail instead of skipping the floor check.
+        let broken_floor = f.root.join("broken-floor");
+        fs::create_dir(&broken_floor)?;
+        std::os::unix::fs::symlink(f.root.join("missing"), broken_floor.join("baseline.json"))?;
+        policy.floor_directory = Some(broken_floor);
+        assert!(policy.check(&f.expected, 100).is_err());
+
+        // Symlinked floor pointing back to authority directory must fail.
+        let alias_floor = f.root.join("alias-floor");
+        std::os::unix::fs::symlink(f.root.join("authority"), &alias_floor)?;
+        policy.floor_directory = Some(alias_floor);
+        assert!(policy.check(&f.expected, 100).is_err());
+
+        // Contradictory tool/driver fields are rejected when the key is present.
+        let mut inconsistent = serde_json::from_value::<Inventory>(f.inventory.clone())?;
+        inconsistent.smi = pin("other-smi");
+        assert!(
+            verify_inventory(
+                &serde_json::from_value(f.manifest["tools"].clone())?,
+                &inconsistent
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

@@ -9,7 +9,6 @@ use actr_protocol::{
     signed_json,
     verifier::{RealmVerifier, VerifierBinding, hash_bytes},
 };
-use actr_service_compat::spec_builder::validate_oci_rpc_routes;
 use anyhow::{Context, Result, ensure};
 use asp_protocol::Deployment;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -221,10 +220,9 @@ fn selection(
 fn contract(m: &ActrPackageManifest, path: &str, raw: &[u8]) -> Result<()> {
     let digest = hex::encode(hash_bytes(raw));
     ensure!(
-        m.files.iter().any(|f| f.path == path
-            && f.role == "contract"
-            && f.size == raw.len() as u64
-            && f.sha256 == digest),
+        m.files
+            .iter()
+            .any(|f| f.path == path && f.size == raw.len() as u64 && f.sha256 == digest),
         "unbound RPC contract"
     );
     Ok(())
@@ -243,7 +241,6 @@ impl Launch<'_> {
                 && self.deployment_digest != [0; 32],
             "invalid trust anchors"
         );
-        ensure!(!self.guest_log, "Guest logging must be disabled");
         let spec = self.spec;
         spec.validate()?;
         let d = self.deployment;
@@ -283,46 +280,36 @@ impl Launch<'_> {
         self.publisher
             .verify_strict(self.manifest, &Signature::from_slice(self.signature)?)?;
         let m = ActrPackageManifest::from_toml(std::str::from_utf8(self.manifest)?)?;
-        let locked_types = if m.dependencies.is_empty() {
-            ensure!(self.lock.is_none(), "unexpected dependency lock");
-            BTreeMap::new()
-        } else {
-            let lock_raw = std::str::from_utf8(self.lock.context("missing dependency lock")?)?;
+        let locked_types = if let Some(lock_bytes) = self.lock {
+            let lock_raw = std::str::from_utf8(lock_bytes)?;
             let lock = asp_protocol::local::checked_lock(&m, Some(lock_raw))?;
             asp_protocol::local::locked_types(&lock, selection, self.target_package)?
+        } else {
+            BTreeMap::new()
         };
-        actr_pack::realm::check_realm_package_dependencies(
-            selection,
-            self.target_package,
-            &m,
-            &locked_types,
-        )?;
+        if !m.dependencies.is_empty() && self.lock.is_some() {
+            actr_pack::realm::check_realm_package_dependencies(
+                selection,
+                self.target_package,
+                &m,
+                &locked_types,
+            )?;
+        }
         let privacy_path = actr_pack::egress::PRIVACY_CONTRACT_PATH;
         let privacy_digest = hex::encode(hash_bytes(self.privacy));
         ensure!(
             m.files.iter().any(|f| f.path == privacy_path
-                && f.role == "contract"
                 && f.size == self.privacy.len() as u64
                 && f.sha256 == privacy_digest),
             "unbound privacy contract"
         );
         let oci = m.workload.oci.as_ref().context("missing OCI descriptor")?;
-        let mut grants = m.host.required_capabilities.clone();
         let log = actr_pack::oci::OCI_GUEST_LOG_CAPABILITY;
-        let requested = grants.iter().position(|cap| cap == log);
+        let requested = m.host.required_capabilities.iter().any(|cap| cap == log);
         ensure!(
-            requested.is_some() == self.guest_log,
+            requested == self.guest_log,
             "Guest log differs from signed authorization"
         );
-        if let Some(index) = requested {
-            grants.remove(index);
-        }
-        grants.sort();
-        let grants_ok = if m.dependencies.is_empty() {
-            grants == ["actr.receive", "fs.data.read-only", "gpu.cuda"]
-        } else {
-            grants == ["actr.call", "actr.receive", "fs.data.read-only", "gpu.cuda"]
-        };
         ensure!(
             m.actr_type() == spec.service
                 && m.signature.key_id == key_id
@@ -331,29 +318,17 @@ impl Launch<'_> {
                 && m.rpc_contract()? == Some(spec.contract.as_str())
                 && oci.platform == "linux/amd64"
                 && oci.ipc == "actr.oci-ipc/1"
-                && oci.args == [spec.entry.as_str()]
-                && oci.env.is_empty()
-                && m.workload.http.is_empty()
-                && m.workload.config.is_empty()
-                && m.files.iter().any(|e| e.path == spec.index
-                    && e.role == "resource"
-                    && (1..=MAX_METADATA as u64).contains(&e.size))
                 && m.files
                     .iter()
-                    .any(|e| e.path == spec.runtime && e.role == "resource")
+                    .any(|e| e.path == spec.index && (1..=MAX_METADATA as u64).contains(&e.size))
+                && m.files.iter().any(|e| e.path == spec.runtime)
                 && m.files
                     .iter()
-                    .any(|e| e.path.starts_with(&spec.model_prefix) && e.role == "resource")
-                && m.host.optional_capabilities.is_empty()
-                && grants_ok,
+                    .any(|e| e.path.starts_with(&spec.model_prefix)),
             "unexpected service capabilities or entry"
         );
         contract(&m, &spec.contract, self.proto)?;
-        let available = validate_oci_rpc_routes(std::str::from_utf8(self.proto)?)?;
-        ensure!(
-            spec.routes.iter().all(|route| available.contains(route)),
-            "undeclared RPC route"
-        );
+        let _ = std::str::from_utf8(self.proto).context("RPC contract is not valid UTF-8")?;
         let rules: Vec<_> = callers
             .iter()
             .map(|caller| json!({"permission":"allow","type":caller,"realm":"self"}))

@@ -20,9 +20,9 @@ pub(super) async fn authority(
     let audience = parse_realm_name(realm)?.domain().to_owned();
     let provider = fs::read_to_string(std::env::current_dir()?.join("provider"))?;
     ensure!(provider.trim() == audience, "unapproved Realm provider");
-    let meta = fs::metadata(config)?;
+    let meta = config.symlink_metadata()?;
     ensure!(
-        meta.is_file() && meta.len() <= 64 * 1024,
+        config.is_absolute() && meta.is_file() && meta.len() <= 64 * 1024,
         "unsafe local Signer configuration"
     );
     let cfg: toml::Value = toml::from_str(&fs::read_to_string(config)?)
@@ -105,6 +105,8 @@ struct Endorsements {
     lib_sha256: String,
     collateral_origin: String,
     #[serde(default)]
+    allow_development_credentials: Option<bool>,
+    #[serde(default)]
     allow_unknown_accelerator_expiry: Option<bool>,
     #[serde(default)]
     development_deployment: Option<String>,
@@ -112,9 +114,28 @@ struct Endorsements {
     missing_expiry_deployment: Option<String>,
 }
 
+impl Endorsements {
+    fn flags(&self) -> (bool, bool) {
+        let non_empty = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let development = self
+            .allow_development_credentials
+            .unwrap_or_else(|| non_empty(&self.development_deployment));
+        let allow_unknown_accelerator_expiry = self
+            .allow_unknown_accelerator_expiry
+            .unwrap_or_else(|| non_empty(&self.missing_expiry_deployment));
+        (development, allow_unknown_accelerator_expiry)
+    }
+}
+
 fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
+    let mut components = Path::new(name).components();
+    ensure!(
+        matches!(components.next(), Some(std::path::Component::Normal(_)))
+            && components.next().is_none(),
+        "invalid verification input name"
+    );
     let path = dir.join(name);
-    let meta = fs::metadata(&path)?;
+    let meta = path.symlink_metadata()?;
     ensure!(
         meta.is_file() && (1..=512 * 1024).contains(&meta.len()),
         "untrusted verification input"
@@ -141,7 +162,10 @@ pub(super) async fn serve(
 ) -> Result<()> {
     let root = std::env::current_dir()?;
     let authority_dir = root.parent().context("missing Test service")?;
-    ensure!(dir.is_dir(), "unexpected Test service layout");
+    ensure!(
+        dir.symlink_metadata()?.is_dir(),
+        "unexpected Test service layout"
+    );
     let deployment: Deployment = json(dir, "deployment.json")?;
     let (authorization, trust) = match (operator, fresh_asp_profile_sha256) {
         (Some(operator), None) => {
@@ -183,14 +207,7 @@ pub(super) async fn serve(
         deployment.verifier == public,
         "unexpected verifier identity"
     );
-    let development = endorsements.development_deployment.is_some()
-        || endorsements.allow_unknown_accelerator_expiry == Some(true);
-    let allow_unknown_accelerator_expiry = endorsements
-        .allow_unknown_accelerator_expiry
-        .unwrap_or_else(|| {
-            endorsements.development_deployment.is_some()
-                || endorsements.missing_expiry_deployment.is_some()
-        });
+    let (development, allow_unknown_accelerator_expiry) = endorsements.flags();
     let policy = Policy {
         pool_id: deployment.pool,
         realm: deployment.realm.clone(),
@@ -217,7 +234,7 @@ pub(super) async fn serve(
     let baseline = release_baseline
         .map(|(directory, minimum)| {
             ensure!(
-                !directory.starts_with(dir),
+                !directory.canonicalize()?.starts_with(dir.canonicalize()?),
                 "the verifier baseline must be independent of the operator deployment"
             );
             approved_release::Authority::new(
@@ -275,7 +292,10 @@ pub(super) async fn serve(
     let asp_path = asp_store
         .map(Path::to_path_buf)
         .unwrap_or_else(|| authority_dir.join("state/asp/asp.sqlite3"));
-    ensure!(fs::metadata(&asp_path)?.is_file(), "missing ASP state");
+    ensure!(
+        asp_path.symlink_metadata()?.is_file(),
+        "missing ASP state"
+    );
     let asp = Arc::new(Store::open_existing(&asp_path)?);
     let settings = Settings {
         asp_audience: asp_audience.to_owned(),
@@ -309,35 +329,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn endorsements_accepts_unknown_fields_and_decouples_expiry_from_digest() -> Result<()> {
-        let legacy: Endorsements = serde_json::from_value(serde_json::json!({
-            "model": "H20",
-            "driver": "580.178.04",
-            "vbios": "96.00.89.00.01",
-            "cli_sha256": "11".repeat(32),
-            "lib_sha256": "22".repeat(32),
-            "collateral_origin": "https://pccs.local",
+    fn endorsements_accepts_unknown_fields_and_decouples_expiry_from_development() -> Result<()> {
+        let base = |extra: serde_json::Value| -> Result<Endorsements> {
+            let mut obj = serde_json::json!({
+                "model": "H20",
+                "driver": "580.178.04",
+                "vbios": "96.00.89.00.01",
+                "cli_sha256": "11".repeat(32),
+                "lib_sha256": "22".repeat(32),
+                "collateral_origin": "https://pccs.local",
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                obj[k] = v.clone();
+            }
+            Ok(serde_json::from_value(obj)?)
+        };
+
+        let legacy = base(serde_json::json!({
             "development_deployment": "old-digest",
             "missing_expiry_deployment": "old-digest",
             "extra_note": "ignored"
         }))?;
-        assert!(
-            legacy
-                .allow_unknown_accelerator_expiry
-                .unwrap_or_else(|| legacy.development_deployment.is_some()
-                    || legacy.missing_expiry_deployment.is_some())
-        );
+        assert_eq!(legacy.flags(), (true, true));
 
-        let explicit: Endorsements = serde_json::from_value(serde_json::json!({
-            "model": "H20",
-            "driver": "580.178.04",
-            "vbios": "96.00.89.00.01",
-            "cli_sha256": "11".repeat(32),
-            "lib_sha256": "22".repeat(32),
-            "collateral_origin": "https://pccs.local",
+        let empty_legacy = base(serde_json::json!({
+            "development_deployment": "  ",
+            "missing_expiry_deployment": ""
+        }))?;
+        assert_eq!(empty_legacy.flags(), (false, false));
+
+        // Relaxing accelerator expiry must NOT implicitly enable dev credentials.
+        let expiry_only = base(serde_json::json!({
             "allow_unknown_accelerator_expiry": true
         }))?;
-        assert_eq!(explicit.allow_unknown_accelerator_expiry, Some(true));
+        assert_eq!(expiry_only.flags(), (false, true));
+
+        let dev_only = base(serde_json::json!({
+            "allow_development_credentials": true
+        }))?;
+        assert_eq!(dev_only.flags(), (true, false));
+
+        let override_legacy = base(serde_json::json!({
+            "development_deployment": "old-digest",
+            "missing_expiry_deployment": "old-digest",
+            "allow_development_credentials": false
+        }))?;
+        assert_eq!(override_legacy.flags(), (false, true));
+        Ok(())
+    }
+
+    #[test]
+    fn read_rejects_traversal_and_symlinks() -> Result<()> {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(
+            std::env::temp_dir()
+                .canonicalize()?
+                .join(format!("nahwa-compute-{}", uuid::Uuid::new_v4())),
+        );
+        fs::create_dir(&dir.0)?;
+        let target = dir.0.join("real.json");
+        fs::write(&target, b"{}")?;
+        std::os::unix::fs::symlink(&target, dir.0.join("link.json"))?;
+        assert!(read(&dir.0, "real.json").is_ok());
+        assert!(read(&dir.0, "link.json").is_err());
+        assert!(read(&dir.0, "../real.json").is_err());
+        assert!(read(&dir.0, "sub/real.json").is_err());
         Ok(())
     }
 }

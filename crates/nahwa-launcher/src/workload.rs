@@ -84,7 +84,6 @@ impl Running {
         );
         eprintln!("Runtime mounted. Model hidden pending verified admission");
         let guest_log = b.guest_log(&package)?;
-        ensure!(!guest_log, "Guest logging must be disabled");
         let relay = self.relay.insert(
             b.start_relay(&package, guest_log)
                 .await

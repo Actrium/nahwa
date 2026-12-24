@@ -106,7 +106,7 @@ fn filesystem(out: &mut String, entry: &str, runtime: &str) -> std::fmt::Result 
 
 fn local_transport(out: &mut String) -> std::fmt::Result {
     // The sandbox verifies its private network namespace contains only lo.
-    // Port zero is bind-only. The client and engine use kernel-assigned ports.
+    // Port zero is bind-only; allow loopback ports 1-65535 for local services.
     const PORTS: &str = "1-65535";
     writeln!(out, "allow/net/link+route")?;
     writeln!(out, "allow/lock/bind+0,{PORTS}")?;

@@ -1,8 +1,9 @@
 //! Treat the unpacker's entire output tree as untrusted, including ownership.
-//! Only copy the pinned executable into a fresh, launcher-owned rootfs.
+//! Copy /app/** into a fresh, launcher-owned rootfs without reusing inodes,
+//! rejecting special files and escaping symlinks, and verifying the pinned entry.
 use super::CODE_LIMIT;
 use anyhow::{Context, Result, ensure};
-use rustix::fs::{self as unix, AtFlags, FileType, Mode, OFlags, RenameFlags};
+use rustix::fs::{self as unix, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags};
 use std::{
     collections::BTreeSet,
     fs::{self, File, Permissions},
@@ -12,6 +13,125 @@ use std::{
 };
 
 const ALIASES: [&str; 4] = ["bin", "sbin", "lib", "lib64"];
+const MAX_APP_ENTRIES: usize = 4096;
+const MAX_APP_DEPTH: usize = 32;
+
+fn relative_link_stays_in_app(target: &str, depth: usize) -> bool {
+    if target.is_empty() || target.starts_with('/') {
+        return false;
+    }
+    let mut cur = depth;
+    for part in Path::new(target).components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(_) => cur = cur.saturating_add(1),
+            std::path::Component::ParentDir => {
+                if cur == 0 {
+                    return false;
+                }
+                cur -= 1;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn copy_app_dir(
+    src_dir: &File,
+    dst_dir: &Path,
+    owner: u32,
+    depth: usize,
+    skip_entry: Option<&str>,
+    entries: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<()> {
+    ensure!(depth <= MAX_APP_DEPTH, "Guest /app tree too deep");
+    let mut names = Vec::new();
+    for item in Dir::read_from(src_dir)? {
+        let item = item?;
+        let name = item
+            .file_name()
+            .to_str()
+            .context("non-UTF-8 Guest /app entry")?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        if depth == 0 && skip_entry == Some(name) {
+            continue;
+        }
+        *entries = entries
+            .checked_add(1)
+            .filter(|n| *n <= MAX_APP_ENTRIES)
+            .context("too many Guest /app entries")?;
+        names.push(name.to_owned());
+    }
+    names.sort();
+    for name in names {
+        let stat = unix::statat(src_dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+        let dst = dst_dir.join(&name);
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => {
+                ensure!(stat.st_uid == owner, "untrusted Guest /app directory owner");
+                let child = directory(src_dir, &name)?;
+                fs::create_dir(&dst)?;
+                copy_app_dir(
+                    &child,
+                    &dst,
+                    owner,
+                    depth + 1,
+                    None,
+                    entries,
+                    total_bytes,
+                )?;
+                fs::set_permissions(&dst, Permissions::from_mode(0o755))?;
+                File::open(&dst)?.sync_all()?;
+            }
+            FileType::RegularFile => {
+                let file = File::from(unix::openat(
+                    src_dir,
+                    name.as_str(),
+                    OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                    Mode::empty(),
+                )?);
+                let md = file.metadata()?;
+                ensure!(
+                    md.is_file()
+                        && md.nlink() == 1
+                        && md.uid() == owner
+                        && md.mode() & 0o022 == 0,
+                    "invalid unpacked Guest /app file"
+                );
+                let size = md.len();
+                *total_bytes = total_bytes
+                    .checked_add(size)
+                    .filter(|n| *n <= CODE_LIMIT)
+                    .context("Guest /app tree exceeds size limit")?;
+                let mut sealed = File::create_new(&dst)?;
+                ensure!(
+                    io::copy(&mut file.take(size + 1), &mut sealed)? == size,
+                    "changed Guest /app file length"
+                );
+                let mode = if md.mode() & 0o111 != 0 { 0o755 } else { 0o644 };
+                sealed.set_permissions(Permissions::from_mode(mode))?;
+                sealed.sync_all()?;
+            }
+            FileType::Symlink => {
+                ensure!(stat.st_uid == owner, "untrusted Guest /app symlink owner");
+                let raw = unix::readlinkat(src_dir, name.as_str(), Vec::new())?;
+                let target = std::str::from_utf8(raw.as_bytes())
+                    .context("non-UTF-8 Guest /app symlink target")?;
+                ensure!(
+                    relative_link_stays_in_app(target, depth),
+                    "escaping Guest /app symlink"
+                );
+                symlink(target, &dst)?;
+            }
+            _ => anyhow::bail!("unsupported file type in Guest /app"),
+        }
+    }
+    Ok(())
+}
 
 fn directory(parent: &File, name: &str) -> Result<File> {
     Ok(File::from(unix::openat(
@@ -89,6 +209,19 @@ fn publish(
         nahwa_integrity::tree::trusted_file_digest(&entry, uid)? == digest,
         "signed Guest hash mismatch"
     );
+    let src_root = directory(output, "rootfs")?;
+    let src_app = directory(&src_root, "app")?;
+    let mut entries = 1usize;
+    let mut total_bytes = size;
+    copy_app_dir(
+        &src_app,
+        &app,
+        owner,
+        0,
+        Some(name),
+        &mut entries,
+        &mut total_bytes,
+    )?;
     for dir in [&app, &tree] {
         fs::set_permissions(dir, Permissions::from_mode(0o755))?;
         File::open(dir)?.sync_all()?;
@@ -435,6 +568,45 @@ mod tests {
         assert!(publish(&out, uid, &bundle, ENTRY, hash_bytes(b"entry"), || Ok(())).is_err());
         fs::write(original, b"changed")?;
         assert_eq!(fs::read(fresh)?, b"entry");
+        Ok(())
+    }
+
+    #[test]
+    fn publish_copies_extra_app_files_and_rejects_escaping_symlinks() -> Result<()> {
+        let uid = rustix::process::geteuid().as_raw();
+        let source = tempfile::tempdir()?;
+        let out = output(source.path())?;
+        let app = source.path().join("rootfs/app");
+        fs::write(app.join("helper"), b"helper")?;
+        fs::set_permissions(app.join("helper"), Permissions::from_mode(0o4755))?;
+        fs::create_dir(app.join("sub"))?;
+        fs::write(app.join("sub/data.bin"), b"data")?;
+        symlink("../helper", app.join("sub/helper-link"))?;
+        let target = tempfile::tempdir()?;
+        let bundle = target.path().canonicalize()?;
+        publish(&out, uid, &bundle, ENTRY, hash_bytes(b"entry"), || Ok(()))?;
+        let dst_app = bundle.join("rootfs/app");
+        assert_eq!(fs::read(dst_app.join("helper"))?, b"helper");
+        assert_eq!(
+            dst_app.join("helper").symlink_metadata()?.mode() & 0o7777,
+            0o755
+        );
+        assert_ne!(
+            dst_app.join("helper").symlink_metadata()?.ino(),
+            app.join("helper").symlink_metadata()?.ino()
+        );
+        assert_eq!(fs::read(dst_app.join("sub/data.bin"))?, b"data");
+        assert_eq!(
+            fs::read_link(dst_app.join("sub/helper-link"))?,
+            Path::new("../helper")
+        );
+
+        let bad_src = tempfile::tempdir()?;
+        let bad_out = output(bad_src.path())?;
+        symlink("../../etc/passwd", bad_src.path().join("rootfs/app/escape"))?;
+        let bad_target = tempfile::tempdir()?;
+        let bad_bundle = bad_target.path().canonicalize()?;
+        assert!(publish(&bad_out, uid, &bad_bundle, ENTRY, hash_bytes(b"entry"), || Ok(())).is_err());
         Ok(())
     }
     #[test]

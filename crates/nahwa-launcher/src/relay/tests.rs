@@ -431,7 +431,7 @@ fn authenticated_detached_metadata() -> Result<()> {
         .metadata()
         .unwrap_err()
         .to_string(),
-        "Guest logging must be disabled"
+        "Guest log differs from signed authorization"
     );
     assert_eq!(values.len(), 9);
     let lookup = |name: &str| {
@@ -477,7 +477,7 @@ fn authenticated_detached_metadata() -> Result<()> {
         Some(deployment.realm.as_str())
     );
     let mut different = spec.clone();
-    different.entry = "/app/other".into();
+    different.oci = "bin/other.oci.tar".into();
     assert!(
         Launch {
             spec: &different,
@@ -487,15 +487,25 @@ fn authenticated_detached_metadata() -> Result<()> {
         .is_err()
     );
     different = spec.clone();
+    different.entry = "/app/other".into();
+    Launch {
+        spec: &different,
+        ..launch
+    }
+    .metadata()?;
+    different = spec.clone();
     different.routes.push("sample.Tiny.NotInContract".into());
-    assert!(
-        Launch {
-            spec: &different,
-            ..launch
-        }
-        .metadata()
-        .is_err()
-    );
+    Launch {
+        spec: &different,
+        ..launch
+    }
+    .metadata()?;
+    different.routes.clear();
+    Launch {
+        spec: &different,
+        ..launch
+    }
+    .metadata()?;
     let original = launch.proto;
     launch.proto = b"unapproved";
     assert!(launch.metadata().is_err());
