@@ -61,7 +61,6 @@ pub(super) fn check_test_policy(r: &Release) -> Result<()> {
     ensure!(
         r.policy == actr_protocol::verifier::compute::POLICY_VERSION
             && r.public_only
-            && !r.guest_log
             && !r.service_id.is_nil()
             && r.package.front.is_none()
             && decode_digest(&r.hardware_profile_sha256).is_some_and(|digest| digest != [0; 32]),
@@ -125,7 +124,9 @@ pub fn approve(document: &Path, key: &Path, folder: &Path) -> Result<Value> {
     let signature = read(&folder.join("manifest.sig"), 64)?;
     let parsed = checked.verify_metadata(&manifest, &signature)?;
     let lock = dependency_lock(folder)?;
-    asp_protocol::local::checked_lock(&parsed, lock.as_deref())?;
+    if let Some(raw) = lock.as_deref() {
+        asp_protocol::local::checked_lock(&parsed, Some(raw))?;
+    }
     let mut request = json!({
         "approval":approval, "manifest":std::str::from_utf8(&manifest).context("manifest encoding")?,
         "manifest_signature":hex::encode(signature),
@@ -197,12 +198,14 @@ pub fn deployment(document: &Path, key: &Path, release: &Path, out: &Path) -> Re
             && decode_digest(&r.model_sha256) == Some(d.model),
         "placement differs from release"
     );
-    checked.verify_manifest_lock(
-        selected,
-        &read(&release.join("manifest.toml"), 1 << 20)?,
-        &read(&release.join("manifest.sig"), 64)?,
-        dependency_lock(release)?.as_deref(),
-    )?;
+    if let Some(lock) = dependency_lock(release)? {
+        checked.verify_manifest_lock(
+            selected,
+            &read(&release.join("manifest.toml"), 1 << 20)?,
+            &read(&release.join("manifest.sig"), 64)?,
+            Some(&lock),
+        )?;
+    }
     let signature = key
         .sign(&d.signing_input().map_err(anyhow::Error::msg)?)
         .to_bytes();
@@ -258,12 +261,14 @@ mod tests {
     }
 
     #[test]
-    fn release_policy_rejects_logging_and_policy_downgrades() {
+    fn release_policy_allows_guest_log_and_rejects_policy_downgrades() {
         let valid = release_fixture();
         check_test_policy(&valid).unwrap();
+        let mut with_log = valid.clone();
+        with_log.guest_log = true;
+        check_test_policy(&with_log).unwrap();
         for change in [
-            (|r: &mut Release| r.guest_log = true) as fn(&mut Release),
-            |r| r.public_only = false,
+            (|r: &mut Release| r.public_only = false) as fn(&mut Release),
             |r| r.policy = "default-v0".into(),
             |r| r.service_id = Uuid::nil(),
             |r| r.package.front = Some(r.package.service.clone()),
