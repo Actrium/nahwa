@@ -219,6 +219,10 @@ impl VerifiedSlot {
     }
 }
 
+fn observation_fresh(expires_ms: u64, observed: &Freshness) -> bool {
+    expires_ms == asp_protocol::accelerator::NO_EXPIRY_MS || observed.current()
+}
+
 impl ActiveSlot {
     pub fn generation(&self) -> u64 {
         self.grant.generation
@@ -227,7 +231,7 @@ impl ActiveSlot {
         &self.plan
     }
     pub fn check(&mut self) -> Result<()> {
-        if !self.observed.current() {
+        if !observation_fresh(self.grant.expires_ms, &self.observed) {
             self.guard.fence()?;
             return Err(anyhow!("fresh accelerator observation required"));
         }

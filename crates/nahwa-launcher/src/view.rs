@@ -6,7 +6,6 @@ mod state;
 mod tests;
 
 use crate::package::ResourceView;
-use actr_protocol::verifier::now_ms;
 use anyhow::{Context, Result, ensure};
 use fuser::{
     FileAttr, FileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEntry, ReplyOpen,
@@ -33,19 +32,6 @@ use std::{
 type Tree = BTreeMap<u64, Node<ResourceView>>;
 type FsResult<T> = Result<T, i32>;
 
-async fn before_admission_deadline<T>(
-    end: Instant,
-    action: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    ensure!(Instant::now() < end, "runtime admission expired");
-    let result = tokio::time::timeout_at(tokio::time::Instant::from_std(end), action)
-        .await
-        .context("runtime admission expired")?;
-    // A synchronous check inside the future may return without yielding.
-    ensure!(Instant::now() < end, "runtime admission expired");
-    result
-}
-
 struct Model {
     tree: Tree,
     uid: u32,
@@ -63,7 +49,7 @@ impl Model {
     }
 
     fn current(&self) -> bool {
-        self.gate().visible(now_ms(), Instant::now())
+        self.gate().visible()
     }
 
     fn checked(&self, uid: u32, ino: u64) -> FsResult<&Node<ResourceView>> {
@@ -131,10 +117,10 @@ impl Model {
                 ensure!(file.read_at(&mut [], 0)? == 0, "invalid archive resource");
             }
         }
-        let mut gate = self.gate();
+        let gate = self.gate();
         ensure!(
-            matches!(*gate, Gate::Hidden) || gate.visible(now_ms(), Instant::now()),
-            "model fenced or expired"
+            matches!(*gate, Gate::Hidden | Gate::Admitted),
+            "model fenced"
         );
         Ok(())
     }
@@ -244,7 +230,7 @@ impl Filesystem for ModelFs {
             *gate = Gate::Fenced;
             return reply.error(libc::EIO);
         }
-        if !gate.visible(now_ms(), Instant::now()) {
+        if !gate.visible() {
             return reply.error(libc::EACCES);
         }
         reply.data(&bytes);
@@ -439,30 +425,18 @@ impl Volume {
         state.inspect_err(|_| self.fence())
     }
 
-    pub(crate) fn authorize(&self, until_ms: u64) -> Result<()> {
+    pub(crate) fn authorize(&self) -> Result<()> {
         self.check()?;
-        self.model
-            .gate()
-            .authorize(until_ms, now_ms(), Instant::now())
+        self.model.gate().authorize()
     }
 
     pub(crate) async fn while_authorized<T>(
         &self,
         action: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let end = {
-            let mut gate = self.model.gate();
-            ensure!(
-                gate.visible(now_ms(), Instant::now()),
-                "runtime admission expired"
-            );
-            match *gate {
-                Gate::Admitted { end, .. } => end,
-                _ => anyhow::bail!("runtime admission expired"),
-            }
-        };
-        let result = before_admission_deadline(end, action).await?;
-        ensure!(self.model.current(), "runtime admission expired");
+        ensure!(self.model.current(), "model view fenced");
+        let result = action.await?;
+        ensure!(self.model.current(), "model view fenced");
         Ok(result)
     }
 

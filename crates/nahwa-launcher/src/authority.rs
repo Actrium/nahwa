@@ -66,7 +66,6 @@ pub struct Cleanup {
 #[derive(Clone, Copy)]
 pub(crate) enum AcceleratorAction {
     Reserve,
-    Observe(Lease),
     Revoke(Lease),
     FenceGeneration(Lease),
     Quarantine(Lease),
@@ -305,7 +304,6 @@ impl Client {
         use AcceleratorAction::*;
         let (op, previous, cleanup) = match action {
             Reserve => ("acquire", None, None),
-            Observe(lease) => ("status", Some(lease), None),
             Revoke(lease) => ("revoke", Some(lease), None),
             FenceGeneration(lease) => ("fence-generation", Some(lease), None),
             Quarantine(lease) => ("quarantine", Some(lease), None),
@@ -406,11 +404,11 @@ impl Client {
         };
         let lease = observation.lease;
         ensure!(
-            observation.revoked == !matches!(action, Reserve | Observe(_)),
+            observation.revoked == !matches!(action, Reserve),
             "unexpected accelerator state"
         );
         if let Some(old) = previous {
-            if matches!(action, Observe(_) | FenceGeneration(_)) {
+            if matches!(action, FenceGeneration(_)) {
                 ensure!(
                     lease.generation == old.generation
                         && (lease == old || lease.issued_at_ms > old.issued_at_ms),
@@ -664,46 +662,25 @@ mod tests {
         for (op, action, result, revoked, ok) in [
             ("acquire", AcceleratorAction::Reserve, lease, false, true),
             (
-                "status",
-                AcceleratorAction::Observe(lease),
-                lease,
-                false,
-                true,
-            ),
-            (
-                "status",
-                AcceleratorAction::Observe(lease),
-                renewed,
-                false,
-                true,
-            ),
-            (
-                "status",
-                AcceleratorAction::Observe(lease),
-                shortened,
-                false,
-                true,
-            ),
-            (
-                "status",
-                AcceleratorAction::Observe(lease),
-                changed,
-                false,
-                false,
-            ),
-            (
-                "status",
-                AcceleratorAction::Observe(lease),
-                ambiguous,
-                false,
-                false,
-            ),
-            (
                 "fence-generation",
                 AcceleratorAction::FenceGeneration(lease),
                 shortened,
                 true,
                 true,
+            ),
+            (
+                "fence-generation",
+                AcceleratorAction::FenceGeneration(lease),
+                changed,
+                true,
+                false,
+            ),
+            (
+                "fence-generation",
+                AcceleratorAction::FenceGeneration(lease),
+                ambiguous,
+                true,
+                false,
             ),
             (
                 "revoke",

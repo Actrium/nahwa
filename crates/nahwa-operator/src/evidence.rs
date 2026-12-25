@@ -7,7 +7,7 @@ use actr_protocol::{
     verifier::{
         ActrStateRef, check_proof,
         compute::{
-            Binding, TICKET_DOMAIN,
+            Binding, NO_EXPIRY_MS, TICKET_DOMAIN,
             context::{Context as Transcript, Purpose},
             execution::{Deployment, Grant},
             proofs::ResultClaims,
@@ -268,7 +268,15 @@ impl Record {
             "attachment":a.coverage.attachment,"tcb":a.tcb,"advisories":a.advisories,"warnings":a.warnings,
             "gpu":"success","model_visibility":"public","private_release":false,"gpu_ocsp_verified":true
         });
-        let covers = |v: &Value| v.as_u64().is_some_and(|ms| ms >= claims.not_after_ms);
+        let covers = |v: &Value| {
+            v.as_u64().is_some_and(|ms| {
+                if claims.not_after_ms == NO_EXPIRY_MS {
+                    ms > claims.issued_at_ms
+                } else {
+                    ms >= claims.not_after_ms
+                }
+            })
+        };
         let authority = field::<32>(&signed["authority_digest"])?;
         for name in ["release_debug_enabled", "guest_log_capture"] {
             ensure!(
@@ -350,7 +358,9 @@ impl History {
         let previous = self.runtime;
         ensure!(
             g.assessment.previous == previous.map(|p| p.id)
-                && previous.is_none_or(|p| p.issued_at_ms < c.issued_at_ms
+                && previous.is_none_or(|p| p.not_after_ms != NO_EXPIRY_MS
+                    && c.not_after_ms != NO_EXPIRY_MS
+                    && p.issued_at_ms < c.issued_at_ms
                     && c.issued_at_ms < p.not_after_ms
                     && p.not_after_ms < c.not_after_ms),
             "invalid renewal chain"
@@ -807,5 +817,56 @@ mod tests {
             row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
             assert_eq!(row.verify(&d, true).is_ok(), accepted);
         }
+    }
+
+    #[test]
+    fn startup_once_receipt_verifies_collateral_and_forbids_chained_renewal() {
+        let d = deployment();
+        let make_startup_once = |id: u8| {
+            let mut row = fixture(&d, id, None);
+            let ctx = row.transcript(&d).unwrap();
+            row.grant.claims.not_after_ms = NO_EXPIRY_MS;
+            row.grant.current.deadline_ms = NO_EXPIRY_MS;
+            row.grant.signature = hex::encode(
+                key(2)
+                    .sign(&row.grant.claims.signing_input(&ctx).unwrap())
+                    .to_bytes(),
+            );
+            row.grant.ticket["claims"]["expires"] = json!(NO_EXPIRY_MS);
+            row.grant.ticket["claims"]["cpu_collateral_expires"] =
+                json!(row.grant.claims.issued_at_ms + 1_000);
+            row.grant.ticket["claims"]["gpu_collateral_expires"] =
+                json!(row.grant.claims.issued_at_ms + 1_000);
+            row.grant.ticket["claims"]["gpu_expiry_exception"] = json!(false);
+            row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
+            row
+        };
+
+        let valid = make_startup_once(1);
+        let verified = valid.verify(&d, true).unwrap();
+
+        // Expired CPU collateral at startup is rejected.
+        let mut expired_cpu = make_startup_once(1);
+        expired_cpu.grant.ticket["claims"]["cpu_collateral_expires"] =
+            json!(expired_cpu.grant.claims.issued_at_ms);
+        expired_cpu.grant.ticket["signature"] = json!(sign(&expired_cpu.grant.ticket["claims"]));
+        assert!(expired_cpu.verify(&d, true).is_err());
+
+        // Expired non-null GPU collateral at startup is rejected.
+        let mut expired_gpu = make_startup_once(1);
+        expired_gpu.grant.ticket["claims"]["gpu_collateral_expires"] =
+            json!(expired_gpu.grant.claims.issued_at_ms);
+        expired_gpu.grant.ticket["signature"] = json!(sign(&expired_gpu.grant.ticket["claims"]));
+        assert!(expired_gpu.verify(&d, true).is_err());
+
+        // History accepts startup-once receipt, then rejects any chained renewal.
+        let mut history = History::default();
+        history.push(&valid, &verified).unwrap();
+        let renewal = fixture(&d, 2, Some(1));
+        assert!(
+            history
+                .push(&renewal, &renewal.verify(&d, true).unwrap())
+                .is_err()
+        );
     }
 }

@@ -70,6 +70,32 @@ fn an_old_or_foreign_slot_cannot_authorize_a_device() {
     assert!(!stale.current());
 }
 
+#[test]
+fn startup_once_no_expiry_lease_keeps_startup_freshness_but_skips_steady_state_expiry() {
+    let (a, key) = fixture([17; 32]);
+    let request = a.lookup().unwrap();
+    let mut o = sample(&a, request.challenge());
+    o.lease.expires_at_ms = asp_protocol::accelerator::NO_EXPIRY_MS;
+    let sig = key.sign(&o.signing_input().unwrap()).to_bytes();
+    let pending = request.verify(&o, &sig).unwrap();
+    assert_eq!(
+        pending.0.expires_ms,
+        asp_protocol::accelerator::NO_EXPIRY_MS
+    );
+    assert!(pending.1.current());
+
+    let stale = Freshness {
+        started: Instant::now(),
+        deadline_ms: now_ms(),
+    };
+    assert!(!stale.current());
+    assert!(observation_fresh(
+        asp_protocol::accelerator::NO_EXPIRY_MS,
+        &stale
+    ));
+    assert!(!observation_fresh(now_ms() + 90_000, &stale));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a dedicated idle H20, isolated lease mount and an operator-pinned CDI record"]

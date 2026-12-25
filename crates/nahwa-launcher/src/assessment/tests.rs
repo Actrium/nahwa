@@ -429,3 +429,47 @@ fn signed_results_bind_all_default_policy_combinations() {
         }
     }
 }
+
+#[test]
+fn startup_once_grant_accepts_no_expiry_and_checks_startup_collateral() {
+    let f = Fixture::new();
+    let proof = f.proof();
+    let mut grant = f.grant();
+    grant.claims.not_after_ms = NO_EXPIRY_MS;
+    grant.current.deadline_ms = NO_EXPIRY_MS;
+    grant.signature = hex::encode(
+        key(2)
+            .sign(&grant.claims.signing_input(&f.ctx).unwrap())
+            .to_bytes(),
+    );
+    let mut claims = grant.ticket["claims"].clone();
+    claims["expires"] = json!(NO_EXPIRY_MS);
+    claims["cpu_collateral_expires"] = json!(f.now + 10_000);
+    grant.ticket = signed(claims.clone());
+    f.input()
+        .verify_grant(&grant, &f.issued, &proof, DIGEST, f.now)
+        .unwrap();
+
+    // Expired CPU collateral at startup is still rejected.
+    let mut stale_cpu = grant.clone();
+    let mut bad = claims.clone();
+    bad["cpu_collateral_expires"] = json!(f.now);
+    stale_cpu.ticket = signed(bad);
+    assert!(
+        f.input()
+            .verify_grant(&stale_cpu, &f.issued, &proof, DIGEST, f.now)
+            .is_err()
+    );
+
+    // Non-null GPU collateral must also be valid at startup.
+    let mut bad_gpu = grant.clone();
+    let mut bad = claims;
+    bad["gpu_expiry_exception"] = json!(false);
+    bad["gpu_collateral_expires"] = json!(f.now);
+    bad_gpu.ticket = signed(bad);
+    assert!(
+        f.input()
+            .verify_grant(&bad_gpu, &f.issued, &proof, DIGEST, f.now)
+            .is_err()
+    );
+}

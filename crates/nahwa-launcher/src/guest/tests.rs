@@ -253,3 +253,32 @@ fn guest_rejects_ambiguous_results_and_malformed_collateral() {
     current["gpu_collateral_expires"] = json!(599);
     assert!(!signed_ok(&current));
 }
+
+#[test]
+fn startup_once_guest_ticket_has_no_expiry_and_rejects_second_admission() {
+    let p = peer();
+    let purpose = Purpose::RuntimeAdmission;
+    let issuer = key(7).verifying_key();
+    let mut grants = Grants::default();
+    grants.challenge(purpose, [4; 32], 100).unwrap();
+    let mut claims = trial(&p, purpose, 4, NO_EXPIRY_MS);
+    claims["cpu_collateral_expires"] = json!(500);
+    let receipt = signed(&claims);
+    let ticket = grants.ticket(&p, &issuer, &receipt, purpose, 110).unwrap();
+    grants.admission = Some(ticket.grant);
+    grants.launch = Some(ticket.launch);
+    assert!(grants.check_admission(9_999_999_999).is_ok());
+    // Further admission challenges are refused after startup-once admission.
+    assert!(grants.challenge(purpose, [5; 32], 120).is_err());
+
+    // Expired startup collateral is still rejected.
+    let mut fresh = Grants::default();
+    fresh.challenge(purpose, [6; 32], 100).unwrap();
+    let mut expired_collateral = trial(&p, purpose, 6, NO_EXPIRY_MS);
+    expired_collateral["cpu_collateral_expires"] = json!(100);
+    assert!(
+        fresh
+            .ticket(&p, &issuer, &signed(&expired_collateral), purpose, 110)
+            .is_err()
+    );
+}

@@ -7,7 +7,7 @@ use actr_protocol::{
     prost::Message,
     verifier::{
         compute::{
-            TICKET_DOMAIN,
+            NO_EXPIRY_MS, TICKET_DOMAIN,
             context::{Context as ComputeContext, Purpose},
             execution::{Challenge, Deployment, Grant, Launch, Registration},
             proofs::{CurrentResult, Possession, VerifiedChallenge, verify_challenge},
@@ -228,17 +228,23 @@ impl Inputs<'_> {
             "policy_version":a.policy_version, "attachment":a.coverage.attachment,
             "tcb":a.tcb, "advisories":a.advisories, "warnings":a.warnings
         });
+        let collateral_ok = |value: u64| {
+            if c.not_after_ms == NO_EXPIRY_MS {
+                value > c.issued_at_ms
+            } else {
+                value >= c.not_after_ms
+            }
+        };
         ensure!(
             claims.get("strict").is_none()
                 && claims.get("client_sign").is_none()
                 && claims.get("client_dh").is_none()
                 && claims["cpu_collateral_expires"]
                     .as_u64()
-                    .is_some_and(|t| t >= c.not_after_ms)
+                    .is_some_and(collateral_ok)
                 && claims.get("gpu_collateral_expires").is_some_and(|expiry| {
                     claims["gpu_expiry_exception"] == expiry.is_null()
-                        && (expiry.is_null()
-                            || expiry.as_u64().is_some_and(|t| t >= c.not_after_ms))
+                        && (expiry.is_null() || expiry.as_u64().is_some_and(collateral_ok))
                 })
                 && [required, observations].iter().all(|projection| {
                     projection.as_object().is_some_and(|fields| {

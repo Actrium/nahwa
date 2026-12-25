@@ -1,5 +1,5 @@
 //! Keep the signed ASP grant and host lock together through teardown.
-//! Dropping a live slot stops the watcher but leaves durable quarantine.
+//! Dropping a live slot leaves durable quarantine until explicit cleanup.
 use crate::authority::{AcceleratorAction, Cleanup, Client};
 use anyhow::{Context, Result, anyhow, ensure};
 use asp_protocol::accelerator::Lease;
@@ -15,16 +15,9 @@ use tokio::{
     io::AsyncReadExt,
     process::Command,
     sync::watch,
-    task::{JoinHandle, spawn_blocking},
-    time::{Instant, Interval, MissedTickBehavior, interval_at, sleep, timeout},
+    task::spawn_blocking,
+    time::{sleep, timeout},
 };
-
-const INTERVAL: Duration = Duration::from_secs(7);
-const TRANSIENT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
-
-fn should_retry_refresh(err: &anyhow::Error, slot_still_fresh: bool) -> bool {
-    crate::authority::is_transient_verifier_error(err) && slot_still_fresh
-}
 
 async fn finish_release<T, L, LocalFuture, F, Fut>(
     drained: bool,
@@ -101,70 +94,9 @@ fn lock(state: &Shared) -> Result<std::sync::MutexGuard<'_, State>> {
         .map_err(|_| anyhow!("accelerator guard poisoned"))
 }
 
-async fn refresh(client: &Client, assignment: &Assignment, state: &Shared) -> Result<()> {
-    let prior = {
-        let mut state = lock(state)?;
-        state.active.check()?;
-        state.lease
-    };
-    // Only the appraised admission advances this generation's deadline.
-    let (observation, lease) = client
-        .accelerator(assignment, AcceleratorAction::Observe(prior))
-        .await?;
-    let mut state = lock(state)?;
-    state.active.observe(observation)?;
-    state.lease = lease;
-    Ok(())
-}
-
-async fn tick(timer: &mut Interval, stop: &mut watch::Receiver<bool>) -> bool {
-    tokio::select! {
-        biased;
-        _ = stop.wait_for(|stopped| *stopped) => false,
-        _ = timer.tick() => true,
-    }
-}
-
-struct Monitor {
-    stop: watch::Sender<bool>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for Monitor {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl Monitor {
-    fn start(start: Instant, client: Client, assignment: Arc<Assignment>, state: Shared) -> Self {
-        let (stop, mut rx) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            let mut timer = interval_at(start + INTERVAL, INTERVAL);
-            timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            while tick(&mut timer, &mut rx).await {
-                if let Err(err) = refresh(&client, &assignment, &state).await {
-                    let still_fresh = lock(&state).is_ok_and(|mut g| g.active.check().is_ok());
-                    if should_retry_refresh(&err, still_fresh) {
-                        let retry_after = Instant::now() + TRANSIENT_RETRY_INTERVAL;
-                        timer.reset_at(retry_after);
-                        continue;
-                    }
-                    // Receiver closure also notifies revoked() on a panic.
-                    if let Ok(mut guard) = lock(&state) {
-                        let _ = guard.active.fence();
-                    }
-                    return;
-                }
-            }
-        });
-        Self { stop, task }
-    }
-}
-
 #[must_use]
 pub struct Slot {
-    monitor: Monitor,
+    fenced: watch::Sender<bool>,
     client: Client,
     assignment: Arc<Assignment>,
     state: Shared,
@@ -178,7 +110,6 @@ impl Slot {
             assignment.device_digest == plan.uuid_sha256(),
             "wrong GPU assignment"
         );
-        let start = Instant::now();
         let (observation, lease) = client
             .accelerator(&assignment, AcceleratorAction::Reserve)
             .await?;
@@ -200,9 +131,9 @@ impl Slot {
         let generation = active.generation();
         let assignment = Arc::new(assignment);
         let state = Arc::new(Mutex::new(State { active, lease }));
-        let monitor = Monitor::start(start, client.clone(), assignment.clone(), state.clone());
+        let (fenced, _) = watch::channel(false);
         Ok(Self {
-            monitor,
+            fenced,
             client,
             assignment,
             state,
@@ -221,10 +152,7 @@ impl Slot {
 
     pub fn check(&self) -> Result<()> {
         let mut state = lock(&self.state)?;
-        ensure!(
-            !self.monitor.stop.is_closed() && !*self.monitor.stop.borrow(),
-            "accelerator monitor stopped"
-        );
+        ensure!(!*self.fenced.borrow(), "accelerator slot fenced");
         state.active.check()
     }
 
@@ -234,12 +162,16 @@ impl Slot {
         lock(&self.state)?.active.private_devices(uid)
     }
 
-    /// Wake immediately on an authority failure and also check the local
-    /// monotonic observation deadline while an authority request is pending.
+    /// Wake immediately on local fencing or if local lease integrity fails.
     pub async fn revoked(&self) {
+        let mut rx = self.fenced.subscribe();
         while self.check().is_ok() {
             tokio::select! {
-                _ = self.monitor.stop.closed() => break,
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        break;
+                    }
+                }
                 _ = sleep(Duration::from_secs(1)) => {}
             }
         }
@@ -247,7 +179,7 @@ impl Slot {
 
     /// Stop local delivery before stopping the guest and removing devices.
     pub fn fence(&self) -> Result<()> {
-        self.monitor.stop.send_replace(true);
+        self.fenced.send_replace(true);
         lock(&self.state)?.active.fence()
     }
 
@@ -258,26 +190,23 @@ impl Slot {
     }
 
     pub(crate) async fn shutdown_with_checkpoint(
-        mut self,
+        self,
         drained: bool,
         checkpoint: impl FnOnce(Lease),
     ) -> Result<()> {
         let fenced = self.fence();
-        let joined = (&mut self.monitor.task).await;
-        let state = Arc::into_inner(self.state).context("accelerator monitor still running")?;
+        let state = Arc::into_inner(self.state).context("accelerator state still referenced")?;
         let poisoned = state.is_poisoned();
         let State { active, mut lease } = state.into_inner().unwrap_or_else(|e| e.into_inner());
         let client = &self.client;
         let assignment = &self.assignment;
         let result: Result<()> = async {
-            // Recover a newer token only by fencing the same owner and
-            // generation, including if a renewal response was lost.
+            // Fence the same owner and generation in ASP before local release.
             let (revoked, fenced_lease) = client
                 .accelerator(assignment, AcceleratorAction::FenceGeneration(lease))
                 .await?;
             lease = fenced_lease;
             fenced?;
-            joined.context("accelerator monitor failed")?;
             finish_release(
                 drained,
                 poisoned,
@@ -407,30 +336,5 @@ mod tests {
         .unwrap();
         assert!(checkpointed.get());
         assert_eq!(*order.borrow(), ["local", "checkpoint", "remote"]);
-    }
-
-    #[tokio::test]
-    async fn stop_wins_over_a_due_lookup_and_closed_channels_stop_the_worker() {
-        let (tx, mut rx) = watch::channel(false);
-        let mut timer = interval_at(Instant::now(), INTERVAL);
-        assert!(tick(&mut timer, &mut rx).await);
-        tx.send_replace(true);
-        timer.reset_immediately();
-        assert!(!tick(&mut timer, &mut rx).await);
-        let (tx, mut rx) = watch::channel(false);
-        drop(tx);
-        assert!(!tick(&mut timer, &mut rx).await);
-    }
-
-    #[test]
-    fn refresh_retries_only_transient_errors_while_slot_is_fresh() {
-        let transient = anyhow::Error::new(crate::authority::TransientVerifierError(
-            "ASP accelerator temporarily unavailable",
-        ));
-        let permanent = anyhow!("ASP refused accelerator transition");
-        assert!(should_retry_refresh(&transient, true));
-        assert!(!should_retry_refresh(&transient, false));
-        assert!(!should_retry_refresh(&permanent, true));
-        assert!(!should_retry_refresh(&permanent, false));
     }
 }

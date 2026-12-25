@@ -11,7 +11,10 @@ use actr_protocol::{
     app_profile::jcs,
     signed_json,
     verifier::{
-        compute::{POLICY_VERSION, TICKET_DOMAIN, context::Purpose, receipt::check_advisories},
+        compute::{
+            NO_EXPIRY_MS, POLICY_VERSION, TICKET_DOMAIN, context::Purpose, is_expired,
+            receipt::check_advisories,
+        },
         hash_bytes,
     },
 };
@@ -148,7 +151,14 @@ struct Ticket {
 
 /// Reject inconsistent signed projections before sending them to the Guest.
 /// This checks the encoding of Loran's decision, not the hardware evidence.
-fn check_projection(c: &Value, expires: u64) -> Result<()> {
+fn check_projection(c: &Value, issued: u64, expires: u64) -> Result<()> {
+    let collateral_ok = |value: u64| {
+        if expires == NO_EXPIRY_MS {
+            value > issued
+        } else {
+            value >= expires
+        }
+    };
     ensure!(
         c["domain"] == TICKET_DOMAIN
             && c["policy_version"] == POLICY_VERSION
@@ -160,7 +170,7 @@ fn check_projection(c: &Value, expires: u64) -> Result<()> {
             && c["gpu_ocsp_verified"] == true
             && c["cpu_collateral_expires"]
                 .as_u64()
-                .is_some_and(|v| v >= expires),
+                .is_some_and(collateral_ok),
         "invalid admission decision or collateral"
     );
     match (
@@ -168,7 +178,7 @@ fn check_projection(c: &Value, expires: u64) -> Result<()> {
         c["gpu_expiry_exception"].as_bool(),
     ) {
         (Some(Value::Null), Some(true)) => {}
-        (Some(v), Some(false)) if v.as_u64().is_some_and(|n| n >= expires) => {}
+        (Some(v), Some(false)) if v.as_u64().is_some_and(collateral_ok) => {}
         _ => anyhow::bail!("inconsistent accelerator expiry"),
     }
     let ids: Vec<String> = serde_json::from_value(c["advisories"].clone())?;
@@ -188,7 +198,7 @@ fn check_projection(c: &Value, expires: u64) -> Result<()> {
 impl Grants {
     fn check_admission(&self, now: u64) -> Result<Grant> {
         self.admission
-            .filter(|g| now < g.expires)
+            .filter(|g| !is_expired(g.expires, now))
             .context("missing or expired runtime admission")
     }
 
@@ -197,8 +207,11 @@ impl Grants {
             purpose == Purpose::RuntimeAdmission,
             "unsupported Guest purpose"
         );
-        if self.admission.is_some() {
-            self.check_admission(now)?;
+        if let Some(existing) = self.admission {
+            ensure!(
+                existing.expires != NO_EXPIRY_MS && now < existing.expires,
+                "runtime admission already established or expired"
+            );
         }
         self.pending.retain(|_, p| p.expires > now);
         self.consumed.retain(|_, expires| *expires > now);
@@ -250,14 +263,15 @@ impl Grants {
             issued: c["issued"].as_u64().context("missing issue time")?,
             expires: c["expires"].as_u64().context("missing expiry")?,
         };
-        check_projection(c, grant.expires)?;
+        check_projection(c, grant.issued, grant.expires)?;
+        let valid_window = grant.expires == NO_EXPIRY_MS
+            || (now < grant.expires && grant.expires - grant.issued <= 600_000);
         ensure!(
             pending.purpose == purpose
                 && pending.expires > now
                 && grant.issued > 0
                 && grant.issued <= now
-                && now < grant.expires
-                && grant.expires - grant.issued <= 600_000
+                && valid_window
                 && c["audience"] == "runtime-verifier"
                 && c["purpose"] == purpose.as_str()
                 && c["instance"] == peer.instance.to_string()
@@ -307,7 +321,9 @@ impl Grants {
         let predecessor = c.get("previous").context("missing grant predecessor")?;
         if let Some(last) = previous {
             ensure!(
-                last.id != grant.id
+                last.expires != NO_EXPIRY_MS
+                    && grant.expires != NO_EXPIRY_MS
+                    && last.id != grant.id
                     && field::<16>(predecessor)? == last.id
                     && last.expires > now
                     && last.issued < grant.issued

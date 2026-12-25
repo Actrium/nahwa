@@ -1,10 +1,7 @@
 //! Authorization and immutable directory index. None of the names are
 //! resolved against the host filesystem after the package has been verified.
 use anyhow::{Result, ensure};
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    time::{Duration, Instant},
-};
+use std::collections::{BTreeMap, btree_map::Entry};
 
 pub(super) const ROOT: u64 = 1;
 
@@ -72,61 +69,26 @@ pub(super) fn index<T>(files: BTreeMap<String, T>) -> Result<BTreeMap<u64, Node<
 
 pub(super) enum Gate {
     Hidden,
-    Admitted {
-        until: u64,
-        end: Instant,
-        observed: u64,
-    },
+    Admitted,
     Fenced,
 }
 
 impl Gate {
-    // Never reopen an expired instance, even after a wall clock rollback.
-    pub fn visible(&mut self, now: u64, tick: Instant) -> bool {
-        match self {
-            Self::Admitted {
-                until,
-                end,
-                observed,
-            } if now >= *observed && now < *until && tick < *end => {
-                *observed = now;
-                true
-            }
-            Self::Admitted { .. } => {
-                *self = Self::Fenced;
-                false
-            }
-            _ => false,
-        }
+    pub fn visible(&self) -> bool {
+        matches!(self, Self::Admitted)
     }
 
-    pub fn authorize(&mut self, until: u64, now: u64, tick: Instant) -> Result<()> {
-        self.visible(now, tick);
-        let valid = match self {
-            Self::Fenced => false,
-            Self::Admitted { until: prior, .. } => until >= *prior,
-            Self::Hidden => true,
-        };
-        if !valid || now == 0 || until <= now || until - now > 600_000 {
-            *self = Self::Fenced;
-            anyhow::bail!("invalid or superseded model authorization");
+    pub fn authorize(&mut self) -> Result<()> {
+        match self {
+            Self::Hidden => {
+                *self = Self::Admitted;
+                Ok(())
+            }
+            Self::Admitted | Self::Fenced => {
+                *self = Self::Fenced;
+                anyhow::bail!("invalid or superseded model authorization");
+            }
         }
-        let mut end = tick + Duration::from_millis(until - now);
-        if let Self::Admitted {
-            until: prior,
-            end: old,
-            ..
-        } = self
-        {
-            // Re-sampling the same signed wall deadline cannot extend it.
-            end = end.min(*old + Duration::from_millis(until - *prior));
-        }
-        *self = Self::Admitted {
-            until,
-            end,
-            observed: now,
-        };
-        Ok(())
     }
 }
 
@@ -201,20 +163,19 @@ mod tests {
     }
 
     #[test]
-    fn hidden_until_admission_fenced_on_rollback_or_expiry() -> Result<()> {
-        let t = Instant::now();
-        for (now, elapsed) in [(2100, 20), (1300, 1100), (1200, 110)] {
-            let mut gate = Gate::Hidden;
-            assert!(!gate.visible(1000, t));
-            gate.authorize(2000, 1000, t)?;
-            assert!(gate.visible(1300, t + Duration::from_millis(10)));
-            gate.authorize(2100, 1300, t + Duration::from_millis(15))?;
-            assert!(!gate.visible(now, t + Duration::from_millis(elapsed)));
-            assert!(
-                gate.authorize(3100, 1450, t + Duration::from_millis(1150))
-                    .is_err()
-            );
-        }
+    fn hidden_until_startup_once_admission_and_permanent_fence() -> Result<()> {
+        let mut gate = Gate::Hidden;
+        assert!(!gate.visible());
+        gate.authorize()?;
+        assert!(gate.visible());
+        // Duplicate authorization fences permanently.
+        assert!(gate.authorize().is_err());
+        assert!(!gate.visible());
+        assert!(gate.authorize().is_err());
+
+        let mut fenced = Gate::Fenced;
+        assert!(!fenced.visible());
+        assert!(fenced.authorize().is_err());
         Ok(())
     }
 

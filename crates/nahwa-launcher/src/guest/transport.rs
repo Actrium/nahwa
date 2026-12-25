@@ -330,13 +330,13 @@ impl Guest {
         )
         .await?;
         ensure!(
-            grant.grant.expires > now_ms(),
+            !is_expired(grant.grant.expires, now_ms()),
             "Guest ticket expired in transit"
         );
         Ok(grant)
     }
 
-    /// Initial admission and subsequent signed renewals use the same operation.
+    /// Startup-once runtime admission for this measured Guest.
     pub async fn admit(&mut self, ticket: &Value) -> Result<()> {
         let approved = self.push(ticket, Purpose::RuntimeAdmission).await?;
         self.grants.admission = Some(approved.grant);

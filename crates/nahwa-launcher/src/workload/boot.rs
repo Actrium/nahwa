@@ -13,11 +13,10 @@ use std::{
     thread,
 };
 
-const AUTHORITY_CACHE: Duration = Duration::from_secs(5);
 const AUTHORITY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Cache only a recent successful observation from the authority. Any failed
-/// local or remote check permanently fences this launch instance.
+/// Record startup online authorization and guard runtime local checks. Any
+/// failed local or remote check permanently fences this launch instance.
 #[derive(Default)]
 struct CurrentAuthority(Mutex<AuthorityState>);
 
@@ -25,17 +24,28 @@ struct CurrentAuthority(Mutex<AuthorityState>);
 enum AuthorityState {
     #[default]
     Unchecked,
-    Fresh(Instant),
-    Degraded {
-        since: Instant,
-    },
+    Verified,
     Fenced,
 }
 
 impl CurrentAuthority {
-    fn check(
+    fn check_local_only(&self, mut check_local: impl FnMut() -> Result<()>) -> Result<()> {
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("authority cache poisoned"))?;
+        ensure!(
+            matches!(*state, AuthorityState::Verified),
+            "current authorization permanently lost"
+        );
+        let previous = std::mem::replace(&mut *state, AuthorityState::Fenced);
+        check_local()?;
+        *state = previous;
+        Ok(())
+    }
+
+    fn check_online(
         &self,
-        force: bool,
         mut check_local: impl FnMut() -> Result<()>,
         verify: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
@@ -48,44 +58,18 @@ impl CurrentAuthority {
             "current authorization permanently lost"
         );
         // Set the terminal state before either check. A failure must not be
-        // hidden by a later cached hit or an independently successful retry.
-        let previous = std::mem::replace(&mut *state, AuthorityState::Fenced);
+        // hidden by an independently successful retry.
+        *state = AuthorityState::Fenced;
         check_local()?;
-        if let AuthorityState::Fresh(at) = previous
-            && !force
-            && at.elapsed() < AUTHORITY_CACHE
-        {
-            *state = AuthorityState::Fresh(at);
-            return Ok(());
-        }
         let start = Instant::now();
-        if let Err(err) = verify() {
-            if !force
-                && matches!(
-                    previous,
-                    AuthorityState::Fresh(_) | AuthorityState::Degraded { .. }
-                )
-                && crate::authority::is_transient_verifier_error(&err)
-            {
-                let since = match previous {
-                    AuthorityState::Degraded { since } => since,
-                    _ => start,
-                };
-                if since.elapsed() < super::monitor::CONTROL_PLANE_GRACE {
-                    check_local()?;
-                    *state = AuthorityState::Degraded { since };
-                    return Ok(());
-                }
-            }
-            return Err(err);
-        }
+        verify()?;
         // The assignment can change while the online check is in flight.
         check_local()?;
         ensure!(
-            start.elapsed() < AUTHORITY_CACHE,
+            start.elapsed() < AUTHORITY_TIMEOUT,
             "authority check timed out"
         );
-        *state = AuthorityState::Fresh(start);
+        *state = AuthorityState::Verified;
         Ok(())
     }
 }
@@ -241,11 +225,6 @@ fn check_local_authorization(root: &Path, service: Uuid, expected: &[[u8; 32]; 4
     Ok(())
 }
 
-fn check_current(root: &Path, service: Uuid, expected: &[[u8; 32]; 4]) -> Result<()> {
-    check_local_authorization(root, service, expected)?;
-    verify_current(service, &expected[1])?;
-    check_local_authorization(root, service, expected)
-}
 fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
     fs::create_dir(path)?;
     chown(path, Some(uid), Some(gid))?;
@@ -440,7 +419,7 @@ impl Boot {
             profile,
         } = authorize(root, service, operation, revision, &asp)?;
         let authority = CurrentAuthority::default();
-        authority.check(true, || approval.check_local(root, service), || approval.check_online(service, operation, revision))?;
+        authority.check_online(|| approval.check_local(root, service), || approval.check_online(service, operation, revision))?;
         let control = root.join("control");
         let key = SigningKey::from_bytes(
             read(&control.join("launcher.key"), 32, true)?
@@ -507,29 +486,25 @@ impl Boot {
         })
     }
     pub(super) fn check(&self) -> Result<()> {
-        self.check_with_freshness(false)
+        self.authority.check_local_only(|| self.check_local_state())
     }
 
     pub(super) fn check_fresh(&self) -> Result<()> {
-        self.check_with_freshness(true)
-    }
-
-    fn check_with_freshness(&self, force: bool) -> Result<()> {
-        self.authority.check(
-            force,
-            || {
-                let (service, operation, revision, _) =
-                    control::assignment(&self.root, &self.snapshot)?;
-                ensure!(
-                    service == self.deployment.service
-                        && operation == self.operation
-                        && revision == self.revision,
-                    "operation superseded"
-                );
-                self.approval.check_local(&self.root, service)
-            },
+        self.authority.check_online(
+            || self.check_local_state(),
             || self.approval.check_online(self.deployment.service, self.operation, self.revision),
         )
+    }
+
+    fn check_local_state(&self) -> Result<()> {
+        let (service, operation, revision, _) = control::assignment(&self.root, &self.snapshot)?;
+        ensure!(
+            service == self.deployment.service
+                && operation == self.operation
+                && revision == self.revision,
+            "operation superseded"
+        );
+        self.approval.check_local(&self.root, service)
     }
 
     /// Keep checking while long-running operations are awaiting their peers.
@@ -767,108 +742,24 @@ impl Boot {
 mod tests {
     use super::*;
     use std::sync::{
-        Arc, Barrier,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     };
 
     #[test]
-    fn current_authority_caches_only_fresh_successes_and_forced_checks() -> Result<()> {
+    fn current_authority_requires_initial_online_check_and_fences_on_failure() -> Result<()> {
         let authority = CurrentAuthority::default();
-        let calls = AtomicUsize::new(0);
-        let success = || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        };
-        authority.check(false, || Ok(()), success)?;
-        authority.check(false, || Ok(()), success)?;
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(authority.check_local_only(|| Ok(())).is_err());
 
-        authority.check(true, || Ok(()), success)?;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        *authority.0.lock().unwrap() =
-            AuthorityState::Fresh(Instant::now().checked_sub(AUTHORITY_CACHE).unwrap());
-        authority.check(false, || Ok(()), success)?;
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        Ok(())
-    }
-
-    #[test]
-    fn current_authority_grace_covers_only_transient_steady_state_failures() -> Result<()> {
-        let transient = || {
-            Err(anyhow::Error::new(
-                crate::authority::TransientVerifierError("ASP temporarily unavailable"),
-            ))
-        };
-
-        // Initial unchecked failure still fences immediately.
-        let unchecked = CurrentAuthority::default();
-        assert!(unchecked.check(false, || Ok(()), transient).is_err());
-        assert!(unchecked.check(false, || Ok(()), || Ok(())).is_err());
-
-        // Forced check still fences immediately on transient error.
-        let forced = CurrentAuthority::default();
-        forced.check(false, || Ok(()), || Ok(()))?;
-        assert!(forced.check(true, || Ok(()), transient).is_err());
-        assert!(forced.check(false, || Ok(()), || Ok(())).is_err());
-
-        // Steady-state transient error enters Degraded and preserves first `since`.
-        let degraded = CurrentAuthority::default();
-        degraded.check(false, || Ok(()), || Ok(()))?;
-        *degraded.0.lock().unwrap() =
-            AuthorityState::Fresh(Instant::now().checked_sub(AUTHORITY_CACHE).unwrap());
-        degraded.check(false, || Ok(()), transient)?;
-        let first_since = match *degraded.0.lock().unwrap() {
-            AuthorityState::Degraded { since } => since,
-            _ => panic!("expected Degraded state"),
-        };
-        degraded.check(false, || Ok(()), transient)?;
-        assert!(matches!(
-            *degraded.0.lock().unwrap(),
-            AuthorityState::Degraded { since } if since == first_since
-        ));
-
-        // Local check failure still fences even while Degraded.
-        let local_fail = CurrentAuthority::default();
-        local_fail.check(false, || Ok(()), || Ok(()))?;
-        *local_fail.0.lock().unwrap() =
-            AuthorityState::Fresh(Instant::now().checked_sub(AUTHORITY_CACHE).unwrap());
-        local_fail.check(false, || Ok(()), transient)?;
+        authority.check_online(|| Ok(()), || Ok(()))?;
+        authority.check_local_only(|| Ok(()))?;
         assert!(
-            local_fail
-                .check(false, || anyhow::bail!("operation superseded"), || Ok(()))
+            authority
+                .check_local_only(|| anyhow::bail!("operation superseded"))
                 .is_err()
         );
-        assert!(local_fail.check(false, || Ok(()), || Ok(())).is_err());
-
-        // Non-transient error still fences immediately even while Degraded.
-        let perm_fail = CurrentAuthority::default();
-        perm_fail.check(false, || Ok(()), || Ok(()))?;
-        *perm_fail.0.lock().unwrap() =
-            AuthorityState::Fresh(Instant::now().checked_sub(AUTHORITY_CACHE).unwrap());
-        perm_fail.check(false, || Ok(()), transient)?;
-        assert!(
-            perm_fail
-                .check(false, || Ok(()), || anyhow::bail!("approval changed"))
-                .is_err()
-        );
-        assert!(perm_fail.check(false, || Ok(()), || Ok(())).is_err());
-
-        // Recovery resets state back to Fresh.
-        degraded.check(false, || Ok(()), || Ok(()))?;
-        assert!(matches!(
-            *degraded.0.lock().unwrap(),
-            AuthorityState::Fresh(_)
-        ));
-
-        // Grace expiry permanently fences.
-        *degraded.0.lock().unwrap() = AuthorityState::Degraded {
-            since: Instant::now()
-                .checked_sub(super::monitor::CONTROL_PLANE_GRACE)
-                .unwrap(),
-        };
-        assert!(degraded.check(false, || Ok(()), transient).is_err());
-        assert!(degraded.check(false, || Ok(()), || Ok(())).is_err());
+        assert!(authority.check_local_only(|| Ok(())).is_err());
+        assert!(authority.check_online(|| Ok(()), || Ok(())).is_err());
         Ok(())
     }
 
@@ -876,10 +767,9 @@ mod tests {
     fn failed_checks_permanently_fence_the_launch() -> Result<()> {
         for local_failure in [false, true] {
             let authority = CurrentAuthority::default();
-            authority.check(false, || Ok(()), || Ok(()))?;
+            authority.check_online(|| Ok(()), || Ok(()))?;
             let error = authority
-                .check(
-                    !local_failure,
+                .check_online(
                     || {
                         if local_failure {
                             anyhow::bail!("operation superseded");
@@ -897,21 +787,20 @@ mod tests {
                     "revoked"
                 }
             );
-            for force in [false, true] {
-                let error = authority.check(force, || Ok(()), || Ok(())).unwrap_err();
-                assert_eq!(error.to_string(), "current authorization permanently lost");
-            }
+            let error = authority.check_online(|| Ok(()), || Ok(())).unwrap_err();
+            assert_eq!(error.to_string(), "current authorization permanently lost");
+            let error = authority.check_local_only(|| Ok(())).unwrap_err();
+            assert_eq!(error.to_string(), "current authorization permanently lost");
         }
         Ok(())
     }
 
     #[test]
-    fn assignment_change_during_online_check_fences_without_caching_success() {
+    fn assignment_change_during_online_check_fences_permanently() {
         let authority = CurrentAuthority::default();
         let checks = AtomicUsize::new(0);
         let error = authority
-            .check(
-                true,
+            .check_online(
                 || {
                     if checks.fetch_add(1, Ordering::SeqCst) != 0 {
                         anyhow::bail!("operation superseded");
@@ -923,55 +812,24 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.to_string(), "operation superseded");
         assert_eq!(checks.load(Ordering::SeqCst), 2);
-        assert!(authority.check(false, || Ok(()), || Ok(())).is_err());
+        assert!(authority.check_local_only(|| Ok(())).is_err());
+        assert!(authority.check_online(|| Ok(()), || Ok(())).is_err());
     }
 
     #[test]
-    fn late_success_is_never_cached_or_reused() {
+    fn late_online_success_fences_permanently() {
         let authority = CurrentAuthority::default();
         let error = authority
-            .check(
-                true,
+            .check_online(
                 || Ok(()),
                 || {
-                    thread::sleep(AUTHORITY_CACHE);
+                    thread::sleep(AUTHORITY_TIMEOUT);
                     Ok(())
                 },
             )
             .unwrap_err();
         assert_eq!(error.to_string(), "authority check timed out");
-        assert!(authority.check(false, || Ok(()), || Ok(())).is_err());
-    }
-
-    #[test]
-    fn concurrent_authority_checks_share_one_observation() {
-        let authority = Arc::new(CurrentAuthority::default());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(Barrier::new(8));
-        let workers: Vec<_> = (0..8)
-            .map(|_| {
-                let (authority, calls, barrier) =
-                    (authority.clone(), calls.clone(), barrier.clone());
-                thread::spawn(move || {
-                    barrier.wait();
-                    authority
-                        .check(
-                            false,
-                            || Ok(()),
-                            || {
-                                calls.fetch_add(1, Ordering::SeqCst);
-                                thread::sleep(Duration::from_millis(10));
-                                Ok(())
-                            },
-                        )
-                        .unwrap();
-                })
-            })
-            .collect();
-        for worker in workers {
-            worker.join().unwrap();
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(authority.check_local_only(|| Ok(())).is_err());
     }
 
     #[test]
@@ -983,8 +841,7 @@ mod tests {
         let first = {
             let authority = authority.clone();
             thread::spawn(move || {
-                authority.check(
-                    true,
+                authority.check_online(
                     || Ok(()),
                     || {
                         started.send(()).unwrap();
@@ -998,8 +855,7 @@ mod tests {
         let second = {
             let (authority, calls) = (authority.clone(), calls.clone());
             thread::spawn(move || {
-                authority.check(
-                    false,
+                authority.check_online(
                     || Ok(()),
                     || {
                         calls.fetch_add(1, Ordering::SeqCst);

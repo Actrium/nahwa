@@ -12,6 +12,7 @@ use actr_protocol::{
     verifier::{
         ActrStateRef,
         compute::{
+            NO_EXPIRY_MS,
             context::{Context as Claim, Purpose},
             proofs::{CurrentResult, ResultClaims, verify_challenge},
             receipt::{Assessment, Receipt},
@@ -63,6 +64,7 @@ impl Grants {
         self.pending.retain(|_, (c, _)| c.expires_at_ms > now);
         ensure!(
             !self.closed
+                && !self.admission.is_some_and(|g| g.1 == NO_EXPIRY_MS)
                 && self.report_deadline.is_some_and(|until| until > now)
                 && ctx.purpose == Purpose::RuntimeAdmission
                 && ctx.expires_at_ms > now
@@ -90,26 +92,23 @@ impl Authority {
     fn set_report(&self, state: &mut Grants, deadline: Option<u64>) -> Result<bool> {
         ensure!(!state.closed, "runtime authorization closed");
         let Some(deadline) = deadline else {
-            if state.report_deadline.is_some() {
-                state.closed = true;
-                self.gate.close()?;
-                bail!("runtime report no longer current");
-            }
+            // Temporarily missing (e.g., control-plane outage or lock contention):
+            // keep SessionGate alive (it fails closed once its current deadline
+            // expires) so the relay recovers automatically on the next fresh report.
             return Ok(false);
         };
         if deadline <= now_ms() || state.report_deadline.is_some_and(|old| deadline < old) {
-            state.closed = true;
-            self.gate.close()?;
-            bail!("invalid runtime report deadline");
+            return Ok(false);
         }
-        if state.report_deadline != Some(deadline)
-            && let Err(error) = self.gate.set_report_deadline(deadline)
-        {
-            state.closed = true;
-            let _ = self.gate.close();
-            return Err(error.into());
+        if state.report_deadline != Some(deadline) {
+            if let Err(err) = self.gate.set_report_deadline(deadline) {
+                if deadline <= now_ms() {
+                    return Ok(false);
+                }
+                return Err(err.into());
+            }
+            state.report_deadline = Some(deadline);
         }
-        state.report_deadline = Some(deadline);
         Ok(true)
     }
 
@@ -218,17 +217,25 @@ impl Authority {
         }
         .verify_default(&ctx, &current, self.hardware_profile, &self.verifier, now)
         .map_err(anyhow::Error::msg)?;
+        let startup_once = claims.not_after_ms == NO_EXPIRY_MS;
         ensure!(
             ctx.purpose == Purpose::RuntimeAdmission
                 && ctx.instance_id == self.instance
                 && assessment.admission.is_none()
                 && assessment.previous == state.admission.map(|g| g.0)
-                && state
-                    .admission
-                    .is_none_or(|(_, until, launch, generation)| now < until
-                        && until < claims.not_after_ms
-                        && launch == ctx.launch_digest
-                        && generation == ctx.lease_generation),
+                && if startup_once {
+                    state.admission.is_none()
+                } else {
+                    state
+                        .admission
+                        .is_none_or(|(_, until, launch, generation)| {
+                            until != NO_EXPIRY_MS
+                                && now < until
+                                && until < claims.not_after_ms
+                                && launch == ctx.launch_digest
+                                && generation == ctx.lease_generation
+                        })
+                },
             "broken runtime grant chain"
         );
         self.gate.admit(
@@ -456,8 +463,8 @@ pub(super) async fn managed_service(
         authority.gate.clone(),
         dependencies,
     )
-        .await
-        .context(Stage("Guest initialization"))?;
+    .await
+    .context(Stage("Guest initialization"))?;
     *shared.lock().await = Some(relay);
     // IPC startup permits identity proofs. Application RPCs require the
     // live Runtime admission and the physical channel's Verifier ticket.
@@ -601,7 +608,11 @@ mod tests {
         let current = CurrentResult {
             id: ctx.challenge_id,
             revocation_generation: generation,
-            deadline_ms: now + 500_000,
+            deadline_ms: if expires == NO_EXPIRY_MS {
+                NO_EXPIRY_MS
+            } else {
+                now + 500_000
+            },
         };
         let claims = ResultClaims {
             id: current.id,
@@ -727,20 +738,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn report_loss_or_regression_permanently_fences_authority() -> Result<()> {
+    async fn startup_once_admission_succeeds_once_and_rejects_overwrite() -> Result<()> {
+        let key = SigningKey::from_bytes(&[35; 32]);
+        let authority = authority(&key);
+        let now = now_ms();
+        assert!(set_report(&authority, Some(now + 90_000)).await?);
+        let (first, first_request) =
+            request(&authority, &key, now, 1, None, ([17; 32], 9), NO_EXPIRY_MS);
+        let (second, second_request) = request(
+            &authority,
+            &key,
+            now,
+            2,
+            Some([1; 16]),
+            ([17; 32], 9),
+            NO_EXPIRY_MS,
+        );
+        let (third, third_request) =
+            request(&authority, &key, now, 3, None, ([17; 32], 9), NO_EXPIRY_MS);
+        let (fourth, fourth_request) = request(
+            &authority,
+            &key,
+            now,
+            4,
+            Some([1; 16]),
+            ([17; 32], 9),
+            now + 240_000,
+        );
+        {
+            let mut grants = authority.grants.lock().await;
+            grants.remember(first, now)?;
+            grants.remember(second, now)?;
+            grants.remember(third, now)?;
+            grants.remember(fourth, now)?;
+        }
+        authority.authorize(&first_request).await?;
+        // Pre-staged follow-up grants are rejected at authorize() regardless of previous/expiry.
+        assert!(authority.authorize(&second_request).await.is_err());
+        assert!(authority.authorize(&third_request).await.is_err());
+        assert!(authority.authorize(&fourth_request).await.is_err());
+        // New prove challenges are also rejected once startup-once admission is installed.
+        let (fifth, _) = request(&authority, &key, now, 5, None, ([17; 32], 9), NO_EXPIRY_MS);
+        assert!(authority.grants.lock().await.remember(fifth, now).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn report_outage_or_regression_keeps_authority_alive_until_explicit_fence() -> Result<()>
+    {
         let key = SigningKey::from_bytes(&[34; 32]);
         let now = now_ms();
-        let lost = authority(&key);
-        assert!(set_report(&lost, Some(now + 60_000)).await?);
-        assert!(set_report(&lost, Some(now + 60_000)).await?);
-        assert!(set_report(&lost, Some(now + 90_000)).await?);
-        assert!(set_report(&lost, None).await.is_err());
-        assert!(set_report(&lost, Some(now + 120_000)).await.is_err());
-
-        let regressed = authority(&key);
-        assert!(set_report(&regressed, Some(now + 60_000)).await?);
-        assert!(set_report(&regressed, Some(now + 30_000)).await.is_err());
-        assert!(set_report(&regressed, Some(now + 120_000)).await.is_err());
+        let auth = authority(&key);
+        assert!(set_report(&auth, Some(now + 60_000)).await?);
+        assert!(set_report(&auth, Some(now + 60_000)).await?);
+        assert!(set_report(&auth, Some(now + 90_000)).await?);
+        // Temporary missing, expired, or regressed reports do not permanently close.
+        assert!(!set_report(&auth, None).await?);
+        assert!(!set_report(&auth, Some(now)).await?);
+        assert!(!set_report(&auth, Some(now + 30_000)).await?);
+        // Fresh report recovers seamlessly.
+        assert!(set_report(&auth, Some(now + 120_000)).await?);
+        // Explicit fence permanently closes.
+        auth.fence().await?;
+        assert!(set_report(&auth, Some(now + 180_000)).await.is_err());
         Ok(())
     }
 }

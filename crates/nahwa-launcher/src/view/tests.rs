@@ -1,36 +1,5 @@
 use super::*;
 
-#[tokio::test]
-async fn admission_deadline_bounds_pending_authority_work() -> Result<()> {
-    assert_eq!(
-        before_admission_deadline(Instant::now() + Duration::from_secs(1), async { Ok(7) }).await?,
-        7
-    );
-    let pending = before_admission_deadline(
-        Instant::now() + Duration::from_millis(10),
-        std::future::pending::<Result<()>>(),
-    )
-    .await;
-    assert_eq!(
-        pending.unwrap_err().to_string(),
-        "runtime admission expired"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn admission_deadline_rejects_late_synchronous_completion() {
-    let mut ran = false;
-    let result = before_admission_deadline(Instant::now() + Duration::from_millis(100), async {
-        ran = true;
-        thread::sleep(Duration::from_millis(125));
-        Ok(())
-    })
-    .await;
-    assert!(ran, "the test must exercise late synchronous completion");
-    assert_eq!(result.unwrap_err().to_string(), "runtime admission expired");
-}
-
 fn empty_tree() -> Tree {
     BTreeMap::from([
         (
@@ -67,19 +36,13 @@ fn root_metadata_is_stable_when_the_model_is_hidden() -> Result<()> {
         assert_eq!(model.attr(uid, 2), Err(libc::ENOENT));
     }
     assert_eq!(model.attr(124, ROOT), Err(libc::EACCES));
-    let now = now_ms();
-    model.gate().authorize(now + 60_000, now, Instant::now())?;
+    model.gate().authorize()?;
     assert_eq!(model.attr(123, 2).unwrap().kind, FileType::Directory);
     assert_eq!(model.attr(124, 2), Err(libc::EACCES));
     *model.gate() = Gate::Fenced;
     assert!(model.validate().is_err());
     assert_eq!(model.attr(123, 2), Err(libc::ENOENT));
-    assert!(
-        model
-            .gate()
-            .authorize(now + 61_000, now, Instant::now())
-            .is_err()
-    );
+    assert!(model.gate().authorize().is_err());
     Ok(())
 }
 
@@ -118,7 +81,7 @@ fn mount_empty_view() -> Result<()> {
         !model.try_exists()? && fs::read_dir(&path)?.next().is_none(),
         "model visible before admission"
     );
-    view.authorize(now_ms() + 60_000)?;
+    view.authorize()?;
     ensure!(
         model.is_dir() && fs::read_dir(&path)?.count() == 1,
         "model missing after admission"
@@ -127,16 +90,12 @@ fn mount_empty_view() -> Result<()> {
         fs::create_dir(model.join("unapproved")).is_err(),
         "writable view"
     );
-    view.authorize(now_ms() + 61_000)?;
     view.check()?;
     view.fence();
     ensure!(
         view.check().is_err() && !model.try_exists()? && fs::read_dir(&path)?.next().is_none(),
         "model visible after fence"
     );
-    ensure!(
-        view.authorize(now_ms() + 62_000).is_err(),
-        "reopened fenced view"
-    );
+    ensure!(view.authorize().is_err(), "reopened fenced view");
     view.unmount()
 }

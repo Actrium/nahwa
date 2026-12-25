@@ -38,7 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    signal::unix::{Signal, SignalKind, signal},
+    signal::unix::{SignalKind, signal},
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -55,13 +55,7 @@ struct Running {
 }
 
 impl Running {
-    async fn execute(
-        &mut self,
-        b: &Boot,
-        mut package: Package,
-        slot: &Slot,
-        renew: &mut Signal,
-    ) -> Result<()> {
+    async fn execute(&mut self, b: &Boot, mut package: Package, slot: &Slot) -> Result<()> {
         let a = &b.accounts;
         b.check_fresh()?;
         slot.check()?;
@@ -128,8 +122,8 @@ impl Running {
         .context("register live Service with Loran")?;
         self.registered = true;
         eprintln!("Managed identity and live accelerator assignment verified");
-        let mut grant = auth
-            .admission(host.guest, volume, None)
+        let grant = auth
+            .admission(host.guest, volume)
             .await
             .context("runtime admission")?;
         host.check(b)?;
@@ -158,12 +152,6 @@ impl Running {
                     sleep(Duration::from_secs(3)).await;
                     host.check(b)?;
                     auth.relay.live()?;
-                    auth.current(&grant)
-                        .await
-                        .context("runtime authorization while loading")?;
-                    if grant.claims.not_after_ms.saturating_sub(now_ms()) < 165_000 {
-                        grant = auth.admission(host.guest, volume, Some(&grant)).await?;
-                    }
                     host.guest.health().await
                 })
                 .await?;
@@ -175,7 +163,22 @@ impl Running {
             .while_authorized(async {
                 let engine = host.engine(b).context("exclusive engine and bundled ABI")?;
                 host.check(b)?;
-                auth.ready(&grant).await?;
+                let mut attempt = 0u32;
+                loop {
+                    match auth.ready(&grant).await {
+                        Ok(()) => break,
+                        Err(err)
+                            if crate::authority::is_transient_verifier_error(&err)
+                                && attempt < 5 =>
+                        {
+                            attempt += 1;
+                            sleep(Duration::from_secs(2)).await;
+                            host.check(b)?;
+                            auth.relay.live()?;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
                 Ok(engine)
             })
             .await?;
@@ -185,7 +188,7 @@ impl Running {
             json!({"event":"ready","gpu_memory_mib":engine.2,"private_devices":true,
            "direct_archive":true,"profile":"actr.container/1"})
         );
-        monitor::run(&auth, &mut host, grant, engine, renew).await
+        monitor::run(&auth, &mut host, engine).await
     }
 
     async fn cleanup(&mut self, b: &Boot, slot: &Slot) -> Result<()> {
@@ -352,7 +355,7 @@ pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
     let mut stop = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut revoke = signal(SignalKind::user_defined1())?;
-    let mut renew = signal(SignalKind::user_defined2())?;
+    let _renew = signal(SignalKind::user_defined2())?;
     let b = Boot::prepare(root, deployment).context("authenticate local inputs")?;
     let cancelled = AtomicBool::new(false);
     let package = tokio::select! {
@@ -377,7 +380,7 @@ pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
         _=revoke.recv()=>Err(anyhow::anyhow!("runtime revocation requested")),
         _=slot.revoked()=>Err(anyhow::anyhow!("accelerator revoked")),
         error=b.authorization_failure()=>Err(error),
-        result=service.execute(&b,package,&slot,&mut renew)=>result,
+        result=service.execute(&b,package,&slot)=>result,
     };
     cancelled.store(true, Ordering::Release);
     if let Err(ref err) = result {

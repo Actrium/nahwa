@@ -2,7 +2,9 @@
 //! bytes, raw attestation report or model input are emitted to logs.
 use super::*;
 use crate::assessment::{Inputs, Pins};
-use actr_protocol::verifier::compute::{context::Context as Transcript, proofs::CurrentResult};
+use actr_protocol::verifier::compute::{
+    NO_EXPIRY_MS, context::Context as Transcript, proofs::CurrentResult,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub(super) struct Auth<'a> {
@@ -154,27 +156,18 @@ impl<'a> Auth<'a> {
         );
         self.current(g).await
     }
-    async fn request(&self, guest: &mut Guest, previous: Option<&Grant>) -> Result<Grant> {
+    async fn request(&self, guest: &mut Guest) -> Result<Grant> {
         self.boot.check()?;
         let grant = assessment::request(self.inputs()?, guest, &self.relay).await?;
         ensure!(
-            grant.assessment.previous == previous.map(|g| g.claims.id)
-                && previous.is_none_or(|prior| prior.claims.not_after_ms
-                    < grant.claims.not_after_ms
-                    && prior.claims.issued_at_ms < grant.claims.issued_at_ms
-                    && prior.claims.not_after_ms > now_ms()),
-            "broken renewal chain"
+            grant.assessment.previous.is_none() && grant.claims.not_after_ms == NO_EXPIRY_MS,
+            "expected startup-once runtime admission"
         );
         self.boot.check()?;
         Ok(grant)
     }
-    pub(super) async fn admission(
-        &self,
-        guest: &mut Guest,
-        view: &Volume,
-        previous: Option<&Grant>,
-    ) -> Result<Grant> {
-        let grant = self.request(guest, previous).await?;
+    pub(super) async fn admission(&self, guest: &mut Guest, view: &Volume) -> Result<Grant> {
+        let grant = self.request(guest).await?;
         ensure!(
             grant.assessment.admission.is_none(),
             "unexpected parent grant"
@@ -182,13 +175,13 @@ impl<'a> Auth<'a> {
         guest.admit(&grant.ticket).await?;
         self.current(&grant).await?;
         self.authorize_relay(&grant).await?;
-        view.authorize(grant.claims.not_after_ms)?;
+        view.authorize()?;
         eprintln!(
             "{}",
             json!({"event":"admission","policy":grant.assessment.policy_version,
             "decision":grant.assessment.permission,"tcb":grant.assessment.tcb,"attachment":grant.assessment.coverage.attachment,
             "advisories":grant.assessment.advisories,"warnings":grant.assessment.warnings,
-            "renewed":previous.is_some(),"boot_events":grant.ticket["claims"]["events"]})
+            "renewed":false,"boot_events":grant.ticket["claims"]["events"]})
         );
         Ok(grant)
     }

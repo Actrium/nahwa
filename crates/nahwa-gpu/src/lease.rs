@@ -53,7 +53,11 @@ impl LeaseGrant {
         ensure!(
             self.revoked == revoked
                 && self.issued_ms != 0
-                && (self.issued_ms..self.expires_ms).contains(&now),
+                && if !revoked && self.expires_ms == asp_protocol::accelerator::NO_EXPIRY_MS {
+                    self.issued_ms <= now
+                } else {
+                    (self.issued_ms..self.expires_ms).contains(&now)
+                },
             "inactive or stale ASP statement"
         );
         Ok(())
@@ -608,6 +612,23 @@ mod tests {
         assert!(f.acquire(f.grant(6)).is_err());
         drop(offline);
         assert!(f.acquire(grant).is_err());
+        assert!(f.acquire(f.grant(6)).is_ok());
+    }
+
+    #[test]
+    fn startup_once_lease_with_no_expiry_survives_elapsed_time_until_fence_and_release() {
+        let f = Fixture::new();
+        let mut g = f.grant(5);
+        g.expires_ms = asp_protocol::accelerator::NO_EXPIRY_MS;
+        let mut lease = f.acquire(g).unwrap();
+        // Simulate running far past the old 30s/30m lease window.
+        lease.started -= std::time::Duration::from_secs(7200);
+        lease.check(&g).unwrap();
+        lease.fence().unwrap();
+        assert!(lease.check(&g).is_err());
+        let mut rev = revoked(g);
+        rev.expires_ms = rev.issued_ms + 30_000;
+        lease.release(&rev, || Ok(())).unwrap();
         assert!(f.acquire(f.grant(6)).is_ok());
     }
 
