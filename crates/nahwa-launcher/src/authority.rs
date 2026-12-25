@@ -600,7 +600,6 @@ mod tests {
             owner,
             generation: 2,
             issued_at_ms: now_ms() - 1000,
-            expires_at_ms: now_ms() + 20_000,
         };
         let assignment = Assignment {
             owner,
@@ -633,23 +632,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grant_renewal_and_revocation_preserve_the_exact_owner_and_generation() {
+    async fn grant_and_revocation_preserve_the_exact_owner_and_generation() {
         let (assignment, lease) = assignment();
         let renewed = Lease {
             issued_at_ms: now_ms(),
-            expires_at_ms: lease.expires_at_ms + 1000,
             ..lease
         };
         let changed = Lease {
             generation: 3,
-            ..renewed
-        };
-        let shortened = Lease {
-            expires_at_ms: lease.expires_at_ms - 1000,
-            ..renewed
-        };
-        let ambiguous = Lease {
-            issued_at_ms: lease.issued_at_ms,
             ..renewed
         };
         assert!(
@@ -664,7 +654,7 @@ mod tests {
             (
                 "fence-generation",
                 AcceleratorAction::FenceGeneration(lease),
-                shortened,
+                renewed,
                 true,
                 true,
             ),
@@ -672,13 +662,6 @@ mod tests {
                 "fence-generation",
                 AcceleratorAction::FenceGeneration(lease),
                 changed,
-                true,
-                false,
-            ),
-            (
-                "fence-generation",
-                AcceleratorAction::FenceGeneration(lease),
-                ambiguous,
                 true,
                 false,
             ),

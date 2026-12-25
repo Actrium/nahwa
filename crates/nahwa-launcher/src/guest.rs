@@ -11,10 +11,7 @@ use actr_protocol::{
     app_profile::jcs,
     signed_json,
     verifier::{
-        compute::{
-            NO_EXPIRY_MS, POLICY_VERSION, TICKET_DOMAIN, context::Purpose, is_expired,
-            receipt::check_advisories,
-        },
+        compute::{POLICY_VERSION, TICKET_DOMAIN, context::Purpose, receipt::check_advisories},
         hash_bytes,
     },
 };
@@ -124,13 +121,6 @@ impl Peer {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Grant {
-    id: [u8; 16],
-    issued: u64,
-    expires: u64,
-}
-
 struct Pending {
     purpose: Purpose,
     expires: u64,
@@ -140,25 +130,14 @@ struct Pending {
 struct Grants {
     pending: HashMap<[u8; 32], Pending>,
     consumed: HashMap<[u8; 32], u64>,
-    admission: Option<Grant>,
+    admitted: bool,
     launch: Option<[u8; 32]>,
-}
-
-struct Ticket {
-    grant: Grant,
-    launch: [u8; 32],
 }
 
 /// Reject inconsistent signed projections before sending them to the Guest.
 /// This checks the encoding of Loran's decision, not the hardware evidence.
-fn check_projection(c: &Value, issued: u64, expires: u64) -> Result<()> {
-    let collateral_ok = |value: u64| {
-        if expires == NO_EXPIRY_MS {
-            value > issued
-        } else {
-            value >= expires
-        }
-    };
+fn check_projection(c: &Value, issued: u64) -> Result<()> {
+    let collateral_ok = |value: u64| value > issued;
     ensure!(
         c["domain"] == TICKET_DOMAIN
             && c["policy_version"] == POLICY_VERSION
@@ -196,10 +175,9 @@ fn check_projection(c: &Value, issued: u64, expires: u64) -> Result<()> {
 }
 
 impl Grants {
-    fn check_admission(&self, now: u64) -> Result<Grant> {
-        self.admission
-            .filter(|g| !is_expired(g.expires, now))
-            .context("missing or expired runtime admission")
+    fn check_admission(&self) -> Result<()> {
+        ensure!(self.admitted, "missing runtime admission");
+        Ok(())
     }
 
     fn challenge(&mut self, purpose: Purpose, context: [u8; 32], now: u64) -> Result<()> {
@@ -207,12 +185,7 @@ impl Grants {
             purpose == Purpose::RuntimeAdmission,
             "unsupported Guest purpose"
         );
-        if let Some(existing) = self.admission {
-            ensure!(
-                existing.expires != NO_EXPIRY_MS && now < existing.expires,
-                "runtime admission already established or expired"
-            );
-        }
+        ensure!(!self.admitted, "runtime admission already established");
         self.pending.retain(|_, p| p.expires > now);
         self.consumed.retain(|_, expires| *expires > now);
         ensure!(
@@ -244,7 +217,7 @@ impl Grants {
         signed: &Value,
         purpose: Purpose,
         now: u64,
-    ) -> Result<Ticket> {
+    ) -> Result<[u8; 32]> {
         ensure!(
             purpose == Purpose::RuntimeAdmission,
             "unsupported Guest purpose"
@@ -258,20 +231,15 @@ impl Grants {
             .remove(&context)
             .context("unproven Guest challenge")?;
         self.consumed.insert(context, pending.expires);
-        let grant = Grant {
-            id: field(&c["id"])?,
-            issued: c["issued"].as_u64().context("missing issue time")?,
-            expires: c["expires"].as_u64().context("missing expiry")?,
-        };
-        check_projection(c, grant.issued, grant.expires)?;
-        let valid_window = grant.expires == NO_EXPIRY_MS
-            || (now < grant.expires && grant.expires - grant.issued <= 600_000);
+        let _id: [u8; 16] = field(&c["id"])?;
+        let issued = c["issued"].as_u64().context("missing issue time")?;
+        check_projection(c, issued)?;
         ensure!(
-            pending.purpose == purpose
+            !self.admitted
+                && pending.purpose == purpose
                 && pending.expires > now
-                && grant.issued > 0
-                && grant.issued <= now
-                && valid_window
+                && issued > 0
+                && issued <= now
                 && c["audience"] == "runtime-verifier"
                 && c["purpose"] == purpose.as_str()
                 && c["instance"] == peer.instance.to_string()
@@ -279,6 +247,8 @@ impl Grants {
                 && field::<32>(&c["guest_sign"])? == *peer.key.as_bytes()
                 && field::<32>(&c["guest_dh"])? == peer.dh
                 && field::<32>(&c["model_digest"])? == peer.model
+                && c.get("previous").is_none()
+                && c.get("expires").is_none()
                 && c.get("client_sign").is_none()
                 && c.get("client_dh").is_none(),
             "receipt does not match the public Guest launch"
@@ -317,23 +287,7 @@ impl Grants {
             c.get("admission") == Some(&Value::Null),
             "unexpected runtime parent"
         );
-        let previous = self.admission;
-        let predecessor = c.get("previous").context("missing grant predecessor")?;
-        if let Some(last) = previous {
-            ensure!(
-                last.expires != NO_EXPIRY_MS
-                    && grant.expires != NO_EXPIRY_MS
-                    && last.id != grant.id
-                    && field::<16>(predecessor)? == last.id
-                    && last.expires > now
-                    && last.issued < grant.issued
-                    && last.expires < grant.expires,
-                "invalid Guest renewal"
-            );
-        } else {
-            ensure!(predecessor.is_null(), "unexpected grant predecessor");
-        }
-        Ok(Ticket { grant, launch })
+        Ok(launch)
     }
 }
 

@@ -64,7 +64,6 @@ impl Assignment {
             generation,
             assignment: self.fingerprint()?,
             issued_ms: 0,
-            expires_ms: 0,
             revoked: true,
         })
     }
@@ -151,10 +150,10 @@ impl Lookup<'_> {
                 .checked_add(MAX_OBSERVATION_MS)
                 .ok_or_else(|| anyhow!("invalid fence expiry"))?,
         };
-        let (issued_ms, expires_ms) = if o.revoked {
-            (o.observed_at_ms, observed.deadline_ms)
+        let issued_ms = if o.revoked {
+            o.observed_at_ms
         } else {
-            (o.lease.issued_at_ms, o.lease.expires_at_ms)
+            o.lease.issued_at_ms
         };
         Ok(VerifiedSlot(
             LeaseGrant {
@@ -164,7 +163,6 @@ impl Lookup<'_> {
                 assignment,
                 generation: o.lease.generation,
                 issued_ms,
-                expires_ms,
                 revoked: o.revoked,
             },
             observed,
@@ -177,7 +175,6 @@ pub struct ActiveSlot {
     guard: DeviceLease,
     plan: DevicePlan,
     grant: LeaseGrant,
-    observed: Freshness,
 }
 
 impl VerifiedSlot {
@@ -200,7 +197,6 @@ impl VerifiedSlot {
             guard,
             plan,
             grant: self.0,
-            observed: self.1,
         };
         slot.check()?;
         Ok(slot)
@@ -219,10 +215,6 @@ impl VerifiedSlot {
     }
 }
 
-fn observation_fresh(expires_ms: u64, observed: &Freshness) -> bool {
-    expires_ms == asp_protocol::accelerator::NO_EXPIRY_MS || observed.current()
-}
-
 impl ActiveSlot {
     pub fn generation(&self) -> u64 {
         self.grant.generation
@@ -231,29 +223,7 @@ impl ActiveSlot {
         &self.plan
     }
     pub fn check(&mut self) -> Result<()> {
-        if !observation_fresh(self.grant.expires_ms, &self.observed) {
-            self.guard.fence()?;
-            return Err(anyhow!("fresh accelerator observation required"));
-        }
         self.guard.check(&self.grant)
-    }
-    pub fn observe(&mut self, next: VerifiedSlot) -> Result<()> {
-        self.check()?;
-        if !next.1.current()
-            || next.1.started <= self.observed.started
-            || next.1.deadline_ms < self.observed.deadline_ms
-        {
-            self.guard.fence()?;
-            return Err(anyhow!("reordered or expired accelerator observation"));
-        }
-        if self.grant == next.0 {
-            self.guard.check(&next.0)?;
-        } else {
-            self.guard.renew(next.0)?;
-        }
-        self.grant = next.0;
-        self.observed = next.1;
-        self.check()
     }
     pub fn fence(&mut self) -> Result<()> {
         self.guard.fence()

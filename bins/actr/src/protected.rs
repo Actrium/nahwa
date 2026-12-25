@@ -12,7 +12,6 @@ use actr_protocol::{
     verifier::{
         ActrStateRef,
         compute::{
-            NO_EXPIRY_MS,
             context::{Context as Claim, Purpose},
             proofs::{CurrentResult, ResultClaims, verify_challenge},
             receipt::{Assessment, Receipt},
@@ -53,7 +52,7 @@ struct Authority {
 struct Grants {
     // Keep consumed IDs until challenge expiry, including failed authorization attempts.
     pending: BTreeMap<[u8; 16], (Claim, bool)>,
-    admission: Option<([u8; 16], u64, [u8; 32], u64)>,
+    admitted: bool,
     report_deadline: Option<u64>,
     closed: bool,
     fenced: bool,
@@ -64,7 +63,7 @@ impl Grants {
         self.pending.retain(|_, (c, _)| c.expires_at_ms > now);
         ensure!(
             !self.closed
-                && !self.admission.is_some_and(|g| g.1 == NO_EXPIRY_MS)
+                && !self.admitted
                 && self.report_deadline.is_some_and(|until| until > now)
                 && ctx.purpose == Purpose::RuntimeAdmission
                 && ctx.expires_at_ms > now
@@ -217,41 +216,20 @@ impl Authority {
         }
         .verify_default(&ctx, &current, self.hardware_profile, &self.verifier, now)
         .map_err(anyhow::Error::msg)?;
-        let startup_once = claims.not_after_ms == NO_EXPIRY_MS;
         ensure!(
-            ctx.purpose == Purpose::RuntimeAdmission
+            !state.admitted
+                && ctx.purpose == Purpose::RuntimeAdmission
                 && ctx.instance_id == self.instance
-                && assessment.admission.is_none()
-                && assessment.previous == state.admission.map(|g| g.0)
-                && if startup_once {
-                    state.admission.is_none()
-                } else {
-                    state
-                        .admission
-                        .is_none_or(|(_, until, launch, generation)| {
-                            until != NO_EXPIRY_MS
-                                && now < until
-                                && until < claims.not_after_ms
-                                && launch == ctx.launch_digest
-                                && generation == ctx.lease_generation
-                        })
-                },
-            "broken runtime grant chain"
+                && assessment.admission.is_none(),
+            "runtime admission already established or invalid"
         );
         self.gate.admit(
             ctx.instance_id,
             ctx.launch_digest,
             claims.id,
-            assessment.previous,
-            claims.not_after_ms,
             ctx.lease_generation,
         )?;
-        state.admission = Some((
-            claims.id,
-            claims.not_after_ms,
-            ctx.launch_digest,
-            ctx.lease_generation,
-        ));
+        state.admitted = true;
         Ok(())
     }
 }
@@ -556,9 +534,7 @@ mod tests {
         key: &SigningKey,
         now: u64,
         id: u8,
-        previous: Option<[u8; 16]>,
         (launch, generation): ([u8; 32], u64),
-        expires: u64,
     ) -> (Claim, Value) {
         let ctx = Claim {
             challenge_id: [id; 16],
@@ -602,23 +578,16 @@ mod tests {
             },
             profile_digest: authority.hardware_profile,
             findings_digest: [6; 32],
-            previous,
             admission: None,
         };
         let current = CurrentResult {
             id: ctx.challenge_id,
             revocation_generation: generation,
-            deadline_ms: if expires == NO_EXPIRY_MS {
-                NO_EXPIRY_MS
-            } else {
-                now + 500_000
-            },
         };
         let claims = ResultClaims {
             id: current.id,
             revocation_generation: generation,
             issued_at_ms: now,
-            not_after_ms: expires,
             evidence_digest: [4; 32],
             assessment_digest: assessment.digest().unwrap(),
         };
@@ -654,12 +623,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_admission_requires_report_proof_and_same_launch_and_lease() -> Result<()> {
+    async fn runtime_admission_requires_report_proof_and_rejects_overwrite_or_bad_sig() -> Result<()>
+    {
         let key = SigningKey::from_bytes(&[33; 32]);
         let authority = authority(&key);
         let now = now_ms();
-        let (first, first_request) =
-            request(&authority, &key, now, 1, None, ([17; 32], 9), now + 180_000);
+        let (first, first_request) = request(&authority, &key, now, 1, ([17; 32], 9));
+        let (second, second_request) = request(&authority, &key, now, 2, ([17; 32], 9));
+        let (bad_ctx, mut bad_signature) = request(&authority, &key, now, 3, ([17; 32], 9));
+        bad_signature["signature"] = json!("00".repeat(64));
+
+        // Missing report fails closed.
         assert!(!set_report(&authority, None).await?);
         assert!(
             authority
@@ -670,61 +644,27 @@ mod tests {
                 .is_err()
         );
         assert!(authority.authorize(&first_request).await.is_err());
+
         assert!(set_report(&authority, Some(now + 90_000)).await?);
-        authority.grants.lock().await.remember(first.clone(), now)?;
-        authority.authorize(&first_request).await?;
-        assert!(authority.authorize(&first_request).await.is_err());
-        assert!(authority.grants.lock().await.remember(first, now).is_err());
-
-        for (id, launch, generation) in [(3, [18; 32], 9), (4, [17; 32], 10)] {
-            let (ctx, req) = request(
-                &authority,
-                &key,
-                now,
-                id,
-                Some([1; 16]),
-                (launch, generation),
-                now + 240_000,
-            );
-            authority.grants.lock().await.remember(ctx, now)?;
-            assert!(authority.authorize(&req).await.is_err());
+        {
+            let mut grants = authority.grants.lock().await;
+            grants.remember(bad_ctx, now)?;
+            grants.remember(first.clone(), now)?;
+            grants.remember(second, now)?;
         }
-        let (ctx, mut bad_signature) = request(
-            &authority,
-            &key,
-            now,
-            5,
-            Some([1; 16]),
-            ([17; 32], 9),
-            now + 240_000,
-        );
-        authority.grants.lock().await.remember(ctx, now)?;
-        bad_signature["signature"] = json!("00".repeat(64));
         assert!(authority.authorize(&bad_signature).await.is_err());
+        authority.authorize(&first_request).await?;
+        // Replay, pre-staged overwrite, and new challenges are all rejected.
+        assert!(authority.authorize(&first_request).await.is_err());
+        assert!(authority.authorize(&second_request).await.is_err());
+        assert!(authority.grants.lock().await.remember(first, now).is_err());
+        let (extra, _) = request(&authority, &key, now, 4, ([17; 32], 9));
+        assert!(authority.grants.lock().await.remember(extra, now).is_err());
 
-        let (renewal, req) = request(
-            &authority,
-            &key,
-            now,
-            6,
-            Some([1; 16]),
-            ([17; 32], 9),
-            now + 300_000,
-        );
-        authority.grants.lock().await.remember(renewal, now)?;
-        authority.authorize(&req).await?;
         authority.fence().await?;
         authority.fence().await?;
         assert!(set_report(&authority, Some(now + 120_000)).await.is_err());
-        let (after_close, req) = request(
-            &authority,
-            &key,
-            now,
-            7,
-            Some([6; 16]),
-            ([17; 32], 9),
-            now + 360_000,
-        );
+        let (after_close, req) = request(&authority, &key, now, 5, ([17; 32], 9));
         assert!(
             authority
                 .grants
@@ -734,52 +674,6 @@ mod tests {
                 .is_err()
         );
         assert!(authority.authorize(&req).await.is_err());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn startup_once_admission_succeeds_once_and_rejects_overwrite() -> Result<()> {
-        let key = SigningKey::from_bytes(&[35; 32]);
-        let authority = authority(&key);
-        let now = now_ms();
-        assert!(set_report(&authority, Some(now + 90_000)).await?);
-        let (first, first_request) =
-            request(&authority, &key, now, 1, None, ([17; 32], 9), NO_EXPIRY_MS);
-        let (second, second_request) = request(
-            &authority,
-            &key,
-            now,
-            2,
-            Some([1; 16]),
-            ([17; 32], 9),
-            NO_EXPIRY_MS,
-        );
-        let (third, third_request) =
-            request(&authority, &key, now, 3, None, ([17; 32], 9), NO_EXPIRY_MS);
-        let (fourth, fourth_request) = request(
-            &authority,
-            &key,
-            now,
-            4,
-            Some([1; 16]),
-            ([17; 32], 9),
-            now + 240_000,
-        );
-        {
-            let mut grants = authority.grants.lock().await;
-            grants.remember(first, now)?;
-            grants.remember(second, now)?;
-            grants.remember(third, now)?;
-            grants.remember(fourth, now)?;
-        }
-        authority.authorize(&first_request).await?;
-        // Pre-staged follow-up grants are rejected at authorize() regardless of previous/expiry.
-        assert!(authority.authorize(&second_request).await.is_err());
-        assert!(authority.authorize(&third_request).await.is_err());
-        assert!(authority.authorize(&fourth_request).await.is_err());
-        // New prove challenges are also rejected once startup-once admission is installed.
-        let (fifth, _) = request(&authority, &key, now, 5, None, ([17; 32], 9), NO_EXPIRY_MS);
-        assert!(authority.grants.lock().await.remember(fifth, now).is_err());
         Ok(())
     }
 

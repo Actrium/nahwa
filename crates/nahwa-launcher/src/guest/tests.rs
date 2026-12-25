@@ -18,15 +18,15 @@ fn peer() -> Peer {
     .unwrap()
 }
 
-fn trial(peer: &Peer, purpose: Purpose, n: u8, expires: u64) -> Value {
+fn trial(peer: &Peer, purpose: Purpose, n: u8) -> Value {
     let sign = hex::encode(peer.key.as_bytes());
     let guest_dh = hex::encode(peer.dh);
     json!({
         "purpose":purpose.as_str(),"instance":peer.instance,"epoch":peer.epoch,
-        "context":h(n),"issued":100,"expires":expires,"id":hex::encode([n;16]),"previous":null,
+        "context":h(n),"issued":100,"id":hex::encode([n;16]),
         "domain":TICKET_DOMAIN,"decision":"ALLOW","policy_version":POLICY_VERSION,"model_visibility":"public","model_digest":hex::encode(peer.model),
         "admission":null,
-        "cpu_collateral_expires":expires,"gpu_collateral_expires":null,
+        "cpu_collateral_expires":600,"gpu_collateral_expires":null,
         "gpu_expiry_exception":true,"gpu_ocsp_verified":true,
         "archive_digest":h(18),"findings":h(19),"advisories":["TEST-SA-99999"],
         "warnings":[],
@@ -95,66 +95,62 @@ fn proof_binds_the_exact_context_and_endpoint() {
 }
 
 #[test]
-fn challenge_lifetime_signature_and_renewal_are_enforced() {
+fn challenge_lifetime_signature_and_startup_once_are_enforced() {
     let p = peer();
     let runtime = Purpose::RuntimeAdmission;
     let issuer = key(7).verifying_key();
     let mut grants = Grants::default();
     grants.challenge(runtime, [4; 32], 100).unwrap();
     assert!(grants.challenge(runtime, [4; 32], 100).is_err());
-    let receipt = signed(&trial(&p, runtime, 4, 600));
+    // Pre-stage a second challenge before initial admission to verify overwrite is refused.
+    grants.challenge(runtime, [5; 32], 100).unwrap();
+    let receipt = signed(&trial(&p, runtime, 4));
     assert!(
         grants
             .ticket(&p, &key(5).verifying_key(), &receipt, runtime, 110)
             .is_err()
     );
-    let t = grants.ticket(&p, &issuer, &receipt, runtime, 110).unwrap();
-    grants.admission = Some(t.grant);
-    grants.launch = Some(t.launch);
+    let launch = grants.ticket(&p, &issuer, &receipt, runtime, 110).unwrap();
+    grants.admitted = true;
+    grants.launch = Some(launch);
+    assert!(grants.check_admission().is_ok());
     assert!(grants.challenge(runtime, [4; 32], 110).is_err());
+    assert!(grants.challenge(runtime, [6; 32], 110).is_err());
     assert!(grants.ticket(&p, &issuer, &receipt, runtime, 110).is_err());
-    let mut renewed = trial(&p, runtime, 5, 700);
-    renewed["previous"] = receipt["claims"]["id"].clone();
-    renewed["issued"] = json!(130);
-    grants.challenge(runtime, [5; 32], 130).unwrap();
-    let t = grants
-        .ticket(&p, &issuer, &signed(&renewed), runtime, 135)
-        .unwrap();
-    assert_eq!(t.grant.id, [5; 16]);
-    grants.admission = Some(t.grant);
+    let second = signed(&trial(&p, runtime, 5));
+    assert!(grants.ticket(&p, &issuer, &second, runtime, 110).is_err());
+
     for (index, (name, wrong)) in [
         ("previous", json!(null)),
+        ("expires", json!(650)),
         ("admission", json!(hex::encode([7; 16]))),
-        ("archive_digest", json!(h(21))),
+        ("archive_digest", json!(h(0))),
         ("epoch", json!(7)),
         ("attachment", json!("contradicted")),
         ("private_release", json!(true)),
-        ("expires", json!(650)),
         ("model_digest", json!(h(11))),
         ("guest_dh", json!(h(7))),
         ("channel", json!(h(0))),
         ("client_sign", json!(h(5))),
         ("client_dh", json!(null)),
-        ("state", json!(h(11))),
-        ("reference", json!(h(12))),
+        ("state", json!(h(0))),
+        ("reference", json!(h(0))),
     ]
     .into_iter()
     .enumerate()
     {
         let n = index as u8 + 10;
-        let mut next = trial(&p, runtime, n, 750);
-        next["previous"] = renewed["id"].clone();
-        next["issued"] = json!(150);
+        let mut fresh = Grants::default();
+        let mut next = trial(&p, runtime, n);
         next[name] = wrong;
-        grants.challenge(runtime, [n; 32], 140).unwrap();
+        fresh.challenge(runtime, [n; 32], 100).unwrap();
         assert!(
-            grants
-                .ticket(&p, &issuer, &signed(&next), runtime, 151)
+            fresh
+                .ticket(&p, &issuer, &signed(&next), runtime, 110)
                 .is_err(),
             "{name}"
         );
     }
-    assert!(grants.challenge(runtime, [7; 32], 700).is_err());
 }
 
 #[test]
@@ -164,7 +160,7 @@ fn expired_proofs_and_cross_purpose_results_are_rejected() {
     grants
         .challenge(Purpose::RuntimeAdmission, [18; 32], 1)
         .unwrap();
-    let ticket = trial(&p, Purpose::RuntimeAdmission, 18, 300_000);
+    let ticket = trial(&p, Purpose::RuntimeAdmission, 18);
     let issuer = key(7).verifying_key();
     assert!(
         grants
@@ -180,7 +176,7 @@ fn expired_proofs_and_cross_purpose_results_are_rejected() {
     grants
         .challenge(Purpose::RuntimeAdmission, [19; 32], 10)
         .unwrap();
-    let mut other_purpose = trial(&p, Purpose::RuntimeAdmission, 19, 500);
+    let mut other_purpose = trial(&p, Purpose::RuntimeAdmission, 19);
     other_purpose["purpose"] = json!("serve-session");
     assert!(
         grants
@@ -206,7 +202,7 @@ fn guest_rejects_ambiguous_results_and_malformed_collateral() {
             .ticket(&p, &key(7).verifying_key(), &signed(claims), purpose, 110)
             .is_ok()
     };
-    let base = trial(&p, purpose, 4, 600);
+    let base = trial(&p, purpose, 4);
     for (tcb, binding) in [
         ("UpToDate", "verified"),
         ("UpToDate", "unknown"),
@@ -238,7 +234,7 @@ fn guest_rejects_ambiguous_results_and_malformed_collateral() {
         ("gpu_ocsp_verified", json!(false)),
         ("gpu_expiry_exception", json!(false)),
         ("gpu_collateral_expires", json!(1000)),
-        ("cpu_collateral_expires", json!(599)),
+        ("cpu_collateral_expires", json!(100)),
         ("admission", json!(hex::encode([5; 16]))),
         ("findings", json!(h(0))),
     ] {
@@ -248,37 +244,8 @@ fn guest_rejects_ambiguous_results_and_malformed_collateral() {
     }
     let mut current = base;
     current["gpu_expiry_exception"] = json!(false);
-    current["gpu_collateral_expires"] = json!(600);
+    current["gpu_collateral_expires"] = json!(101);
     assert!(signed_ok(&current));
-    current["gpu_collateral_expires"] = json!(599);
+    current["gpu_collateral_expires"] = json!(100);
     assert!(!signed_ok(&current));
-}
-
-#[test]
-fn startup_once_guest_ticket_has_no_expiry_and_rejects_second_admission() {
-    let p = peer();
-    let purpose = Purpose::RuntimeAdmission;
-    let issuer = key(7).verifying_key();
-    let mut grants = Grants::default();
-    grants.challenge(purpose, [4; 32], 100).unwrap();
-    let mut claims = trial(&p, purpose, 4, NO_EXPIRY_MS);
-    claims["cpu_collateral_expires"] = json!(500);
-    let receipt = signed(&claims);
-    let ticket = grants.ticket(&p, &issuer, &receipt, purpose, 110).unwrap();
-    grants.admission = Some(ticket.grant);
-    grants.launch = Some(ticket.launch);
-    assert!(grants.check_admission(9_999_999_999).is_ok());
-    // Further admission challenges are refused after startup-once admission.
-    assert!(grants.challenge(purpose, [5; 32], 120).is_err());
-
-    // Expired startup collateral is still rejected.
-    let mut fresh = Grants::default();
-    fresh.challenge(purpose, [6; 32], 100).unwrap();
-    let mut expired_collateral = trial(&p, purpose, 6, NO_EXPIRY_MS);
-    expired_collateral["cpu_collateral_expires"] = json!(100);
-    assert!(
-        fresh
-            .ticket(&p, &issuer, &signed(&expired_collateral), purpose, 110)
-            .is_err()
-    );
 }

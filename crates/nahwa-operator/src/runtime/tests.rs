@@ -178,7 +178,6 @@ fn requires_fresh_operator_authorization_after_retirement() {
         },
         generation: 5,
         issued_at_ms: 1,
-        expires_at_ms: 2000,
     };
     let value = json!({"format":"nahwa.runtime.activation/1","policy_sha256":hex::encode([12;32]),
         "retired_deployment":hex::encode(old.digest().unwrap()),"lease":lease,

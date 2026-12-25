@@ -7,7 +7,7 @@ use actr_protocol::{
     prost::Message,
     verifier::{
         compute::{
-            NO_EXPIRY_MS, TICKET_DOMAIN,
+            TICKET_DOMAIN,
             context::{Context as ComputeContext, Purpose},
             execution::{Challenge, Deployment, Grant, Launch, Registration},
             proofs::{CurrentResult, Possession, VerifiedChallenge, verify_challenge},
@@ -188,7 +188,7 @@ impl Inputs<'_> {
                 && c.id == ctx.challenge_id
                 && c.evidence_digest == digest
                 && now < ctx.expires_at_ms
-                && (a.admission.is_none() || a.admission != a.previous),
+                && a.admission.is_none(),
             "mismatched public result or stale challenge"
         );
         self.verify_receipt(grant, ctx, &grant.current, now)?;
@@ -219,8 +219,8 @@ impl Inputs<'_> {
             "scope":hex::encode(ctx.scope_digest()), "findings":hex::encode(a.findings_digest),
             "recipient":hex::encode(ctx.recipient_key_digest), "channel":hex::encode(ctx.channel_digest),
             "guest_sign":hex::encode(self.launch.guest_sign), "guest_dh":hex::encode(self.launch.guest_dh),
-            "issued":c.issued_at_ms, "expires":c.not_after_ms, "evidence":hex::encode(digest),
-            "previous":a.previous.map(hex::encode), "admission":a.admission.map(hex::encode),
+            "issued":c.issued_at_ms, "evidence":hex::encode(digest),
+            "admission":a.admission.map(hex::encode),
             "decision":a.permission, "model_visibility":"public", "private_release":false,
             "gpu":"success", "gpu_ocsp_verified":true
         });
@@ -228,15 +228,11 @@ impl Inputs<'_> {
             "policy_version":a.policy_version, "attachment":a.coverage.attachment,
             "tcb":a.tcb, "advisories":a.advisories, "warnings":a.warnings
         });
-        let collateral_ok = |value: u64| {
-            if c.not_after_ms == NO_EXPIRY_MS {
-                value > c.issued_at_ms
-            } else {
-                value >= c.not_after_ms
-            }
-        };
+        let collateral_ok = |value: u64| value > c.issued_at_ms;
         ensure!(
             claims.get("strict").is_none()
+                && claims.get("previous").is_none()
+                && claims.get("expires").is_none()
                 && claims.get("client_sign").is_none()
                 && claims.get("client_dh").is_none()
                 && claims["cpu_collateral_expires"]

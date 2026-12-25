@@ -2,9 +2,7 @@
 //! bytes, raw attestation report or model input are emitted to logs.
 use super::*;
 use crate::assessment::{Inputs, Pins};
-use actr_protocol::verifier::compute::{
-    NO_EXPIRY_MS, context::Context as Transcript, proofs::CurrentResult,
-};
+use actr_protocol::verifier::compute::{context::Context as Transcript, proofs::CurrentResult};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub(super) struct Auth<'a> {
@@ -159,10 +157,6 @@ impl<'a> Auth<'a> {
     async fn request(&self, guest: &mut Guest) -> Result<Grant> {
         self.boot.check()?;
         let grant = assessment::request(self.inputs()?, guest, &self.relay).await?;
-        ensure!(
-            grant.assessment.previous.is_none() && grant.claims.not_after_ms == NO_EXPIRY_MS,
-            "expected startup-once runtime admission"
-        );
         self.boot.check()?;
         Ok(grant)
     }

@@ -36,7 +36,6 @@ pub struct LeaseGrant {
     pub assignment: [u8; 32],
     pub generation: u64,
     pub issued_ms: u64,
-    pub expires_ms: u64,
     pub revoked: bool,
 }
 
@@ -51,13 +50,7 @@ impl LeaseGrant {
             "incomplete accelerator lease"
         );
         ensure!(
-            self.revoked == revoked
-                && self.issued_ms != 0
-                && if !revoked && self.expires_ms == asp_protocol::accelerator::NO_EXPIRY_MS {
-                    self.issued_ms <= now
-                } else {
-                    (self.issued_ms..self.expires_ms).contains(&now)
-                },
+            self.revoked == revoked && self.issued_ms != 0 && self.issued_ms <= now,
             "inactive or stale ASP statement"
         );
         Ok(())
@@ -406,16 +399,8 @@ impl DeviceLease {
         Ok(current)
     }
 
-    /// Check a fresh, authenticated ASP observation before every sensitive transition.
+    /// Check local integrity and lease ownership before sensitive transitions.
     pub fn check(&mut self, current: &LeaseGrant) -> Result<()> {
-        self.validate(current, false)
-    }
-
-    pub fn renew(&mut self, current: LeaseGrant) -> Result<()> {
-        self.validate(&current, true)
-    }
-
-    fn validate(&mut self, current: &LeaseGrant, renewal: bool) -> Result<()> {
         ensure!(self.active, "lease fenced");
         // Invalidate first. Any I/O error, failed check or panic must leave
         // the device unusable even if the caller retries with an old grant.
@@ -423,25 +408,16 @@ impl DeviceLease {
         let now = self.now()?;
         self.grant.validate(now, false)?;
         current.validate(now, false)?;
-        let mut record = self.slot.check()?;
+        let record = self.slot.check()?;
         ensure!(
-            record.phase == Phase::Dirty && self.grant.scope() == current.scope(),
-            "lease scope changed"
+            record.phase == Phase::Dirty
+                && self.grant.scope() == current.scope()
+                && self.grant == *current,
+            "lease superseded or scope changed"
         );
-        if renewal {
-            // An authenticated admission may shorten a boot reservation.
-            // Only a strictly newer grant can change the active deadline.
-            ensure!(current.issued_ms > self.grant.issued_ms, "stale renewal");
-            record.issued_ms = current.issued_ms;
-            record.observed_ms = self.last_ms;
-            self.slot.persist(record)?;
-        } else {
-            ensure!(self.grant == *current, "lease superseded");
-        }
         let after = self.now()?;
         self.grant.validate(after, false)?;
         current.validate(after, false)?;
-        self.grant = *current;
         self.active = true;
         Ok(())
     }
@@ -565,7 +541,6 @@ mod tests {
                 assignment: [4; 32],
                 generation,
                 issued_ms: now - 5000,
-                expires_ms: now + 30000,
                 revoked: false,
             }
         }
@@ -616,19 +591,16 @@ mod tests {
     }
 
     #[test]
-    fn startup_once_lease_with_no_expiry_survives_elapsed_time_until_fence_and_release() {
+    fn startup_once_lease_survives_elapsed_time_until_fence_and_release() {
         let f = Fixture::new();
-        let mut g = f.grant(5);
-        g.expires_ms = asp_protocol::accelerator::NO_EXPIRY_MS;
+        let g = f.grant(5);
         let mut lease = f.acquire(g).unwrap();
-        // Simulate running far past the old 30s/30m lease window.
+        // Simulate running far past any old lease window.
         lease.started -= std::time::Duration::from_secs(7200);
         lease.check(&g).unwrap();
         lease.fence().unwrap();
         assert!(lease.check(&g).is_err());
-        let mut rev = revoked(g);
-        rev.expires_ms = rev.issued_ms + 30_000;
-        lease.release(&rev, || Ok(())).unwrap();
+        lease.release(&revoked(g), || Ok(())).unwrap();
         assert!(f.acquire(f.grant(6)).is_ok());
     }
 
@@ -670,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_expired_or_substituted_authorization_permanently_fences() {
+    fn substituted_or_future_authorization_permanently_fences() {
         for change in [
             |g: &mut LeaseGrant| g.generation += 1,
             |g: &mut LeaseGrant| g.service = [9; 16],
@@ -678,71 +650,19 @@ mod tests {
             |g: &mut LeaseGrant| g.instance = [8; 16],
             |g: &mut LeaseGrant| g.assignment = [8; 32],
             |g: &mut LeaseGrant| g.revoked = true,
-            |g: &mut LeaseGrant| g.expires_ms = wall_ms().unwrap(),
             |g: &mut LeaseGrant| g.issued_ms = wall_ms().unwrap() + 10000,
         ] {
             let f = Fixture::new();
             let g = f.grant(5);
             let mut lease = f.acquire(g).unwrap();
-            let mut next = LeaseGrant {
-                issued_ms: g.issued_ms + 500,
-                expires_ms: g.expires_ms + 500,
-                ..g
-            };
-            change(&mut next);
-            assert!(lease.renew(next).is_err());
+            let mut other = g;
+            change(&mut other);
+            assert!(lease.check(&other).is_err());
             assert!(lease.check(&g).is_err());
             drop(lease);
             assert!(f.acquire(f.grant(6)).is_err());
             f.recover(&revoked(g)).unwrap();
         }
-    }
-
-    #[test]
-    fn renewal_cannot_resurrect_an_expired_or_superseded_grant() {
-        let f = Fixture::new();
-        let g = f.grant(5);
-        let mut lease = f.acquire(g).unwrap();
-        let next = LeaseGrant {
-            issued_ms: g.issued_ms + 1000,
-            expires_ms: g.expires_ms + 500,
-            ..g
-        };
-        lease.renew(next).unwrap();
-        lease.check(&next).unwrap();
-        assert!(lease.check(&g).is_err());
-        assert!(lease.check(&next).is_err());
-        lease.release(&revoked(next), || Ok(())).unwrap();
-        let g = f.grant(6);
-        let mut lease = f.acquire(g).unwrap();
-        lease.started -= std::time::Duration::from_secs(40);
-        assert!(
-            lease
-                .renew(LeaseGrant {
-                    issued_ms: g.issued_ms + 1,
-                    expires_ms: g.expires_ms + 50000,
-                    ..g
-                })
-                .is_err()
-        );
-        assert!(lease.check(&g).is_err());
-    }
-
-    #[test]
-    fn appraised_admission_shortens_a_provisional_deadline() {
-        let f = Fixture::new();
-        let reserved = f.grant(5);
-        let mut lease = f.acquire(reserved).unwrap();
-        let admitted = LeaseGrant {
-            issued_ms: reserved.issued_ms + 1,
-            expires_ms: reserved.expires_ms - 5_000,
-            ..reserved
-        };
-        lease.renew(admitted).unwrap();
-        lease.check(&admitted).unwrap();
-        assert!(lease.renew(reserved).is_err());
-        assert!(lease.check(&admitted).is_err());
-        lease.release(&revoked(admitted), || Ok(())).unwrap();
     }
 
     #[test]
@@ -802,7 +722,7 @@ mod tests {
                     ..g
                 }),
                 LeaseGrant {
-                    expires_ms: wall_ms().unwrap(),
+                    issued_ms: wall_ms().unwrap() + 10_000,
                     ..revoked(g)
                 },
             ] {

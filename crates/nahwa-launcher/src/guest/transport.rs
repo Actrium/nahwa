@@ -320,8 +320,8 @@ impl Guest {
             .await
     }
 
-    async fn push(&mut self, ticket: &Value, purpose: Purpose) -> Result<Ticket> {
-        let grant = self
+    async fn push(&mut self, ticket: &Value, purpose: Purpose) -> Result<[u8; 32]> {
+        let launch = self
             .grants
             .ticket(&self.peer, &self.verifier, ticket, purpose, now_ms())?;
         self.ack(
@@ -329,24 +329,20 @@ impl Guest {
             "admitted",
         )
         .await?;
-        ensure!(
-            !is_expired(grant.grant.expires, now_ms()),
-            "Guest ticket expired in transit"
-        );
-        Ok(grant)
+        Ok(launch)
     }
 
     /// Startup-once runtime admission for this measured Guest.
     pub async fn admit(&mut self, ticket: &Value) -> Result<()> {
-        let approved = self.push(ticket, Purpose::RuntimeAdmission).await?;
-        self.grants.admission = Some(approved.grant);
-        self.grants.launch = Some(approved.launch);
+        let launch = self.push(ticket, Purpose::RuntimeAdmission).await?;
+        self.grants.admitted = true;
+        self.grants.launch = Some(launch);
         Ok(())
     }
 
     /// Call only after authorization, model verification and read-only publication.
     pub async fn load_public(&mut self) -> Result<()> {
-        self.grants.check_admission(now_ms())?;
+        self.grants.check_admission()?;
         ensure!(!self.loading, "model already loading");
         self.ack(
             json!({"op":"load-public","model":hex::encode(self.peer.model)}),
@@ -354,20 +350,20 @@ impl Guest {
         )
         .await?;
         self.loading = true;
-        self.grants.check_admission(now_ms())?;
+        self.grants.check_admission()?;
         Ok(())
     }
 
     /// This is the Guest readiness signal. The supervisor checks GPU ownership independently.
     pub async fn health(&mut self) -> Result<bool> {
-        self.grants.check_admission(now_ms())?;
+        self.grants.check_admission()?;
         self.ready = self
             .exchange(json!({"op":"health"}), |_, v| {
                 v["ready"].as_bool().context("invalid health reply")
             })
             .await?;
         ensure!(!self.ready || self.loading, "unexpected Guest readiness");
-        self.grants.check_admission(now_ms())?;
+        self.grants.check_admission()?;
         Ok(self.ready)
     }
 

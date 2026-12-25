@@ -7,7 +7,7 @@ use actr_protocol::{
     verifier::{
         ActrStateRef, check_proof,
         compute::{
-            Binding, NO_EXPIRY_MS, TICKET_DOMAIN,
+            Binding, TICKET_DOMAIN,
             context::{Context as Transcript, Purpose},
             execution::{Deployment, Grant},
             proofs::ResultClaims,
@@ -237,8 +237,7 @@ impl Record {
         ensure!(
             claims.id == ctx.challenge_id
                 && claims.revocation_generation == ctx.lease_generation
-                && claims.issued_at_ms <= now_ms()
-                && g.current.deadline_ms == claims.not_after_ms,
+                && claims.issued_at_ms <= now_ms(),
             "inconsistent historical result"
         );
         // The embedded pointer is a snapshot only. Never use it to authorize
@@ -260,23 +259,15 @@ impl Record {
             "audience":x[18],"purpose":x[19],"scope":x[20],"recipient":x[21],"channel":x[22],
             "model_digest":hex::encode(d.model),"archive_digest":hex::encode(d.archive),"profile":hex::encode(d.profile),
             "release_digest":hex::encode(d.release),"manifest_digest":hex::encode(d.manifest),
-            "issued":claims.issued_at_ms,"expires":claims.not_after_ms,"evidence":hex::encode(claims.evidence_digest)
+            "issued":claims.issued_at_ms,"evidence":hex::encode(claims.evidence_digest)
         });
         let facts = json!({
-            "previous":a.previous.map(hex::encode),"admission":a.admission.map(hex::encode),
+            "admission":a.admission.map(hex::encode),
             "findings":hex::encode(a.findings_digest),"decision":a.permission,"policy_version":a.policy_version,
             "attachment":a.coverage.attachment,"tcb":a.tcb,"advisories":a.advisories,"warnings":a.warnings,
             "gpu":"success","model_visibility":"public","private_release":false,"gpu_ocsp_verified":true
         });
-        let covers = |v: &Value| {
-            v.as_u64().is_some_and(|ms| {
-                if claims.not_after_ms == NO_EXPIRY_MS {
-                    ms > claims.issued_at_ms
-                } else {
-                    ms >= claims.not_after_ms
-                }
-            })
-        };
+        let covers = |v: &Value| v.as_u64().is_some_and(|ms| ms > claims.issued_at_ms);
         let authority = field::<32>(&signed["authority_digest"])?;
         for name in ["release_debug_enabled", "guest_log_capture"] {
             ensure!(
@@ -297,6 +288,8 @@ impl Record {
         ensure!(
             authority != [0; 32]
                 && signed["reporter_bound"].is_boolean()
+                && signed.get("previous").is_none()
+                && signed.get("expires").is_none()
                 && signed.get("client_sign").is_none()
                 && signed.get("client_dh").is_none()
                 && signed.get("strict").is_none()
@@ -355,16 +348,7 @@ impl History {
             ctx.lease_generation == self.generation && self.instance == identity,
             "stale or inconsistent launch"
         );
-        let previous = self.runtime;
-        ensure!(
-            g.assessment.previous == previous.map(|p| p.id)
-                && previous.is_none_or(|p| p.not_after_ms != NO_EXPIRY_MS
-                    && c.not_after_ms != NO_EXPIRY_MS
-                    && p.issued_at_ms < c.issued_at_ms
-                    && c.issued_at_ms < p.not_after_ms
-                    && p.not_after_ms < c.not_after_ms),
-            "invalid renewal chain"
-        );
+        ensure!(self.runtime.is_none(), "duplicate runtime admission");
         self.runtime = Some(c);
         Ok(())
     }
@@ -410,7 +394,7 @@ pub(super) fn audit(operator: &str, dir: &Path) -> Result<Value> {
         history.push(&row, &ctx)?;
         let a = &g.assessment;
         let signed = &g.ticket["claims"];
-        reports.push(json!({"purpose":ctx.purpose.as_str(),"renewal":a.previous.is_some(),"policy_version":a.policy_version,
+        reports.push(json!({"purpose":ctx.purpose.as_str(),"renewal":false,"policy_version":a.policy_version,
             "recorded_decision":a.permission,"tcb":a.tcb,"advisories":a.advisories,"attachment":a.coverage.attachment,
             "warnings":a.warnings,"events":signed["events"],"gpu_expiry_exception":signed["gpu_expiry_exception"],
             "authority_digest":signed["authority_digest"],"reporter_bound":signed["reporter_bound"],
@@ -558,17 +542,11 @@ mod tests {
         hex::encode(key(2).sign(jcs(v).as_bytes()).to_bytes())
     }
 
-    fn fixture(d: &Deployment, id: u8, prev: Option<u8>) -> Record {
-        fixture_for(d, id, prev, 8, Uuid::from_u128(5))
+    fn fixture(d: &Deployment, id: u8) -> Record {
+        fixture_for(d, id, 8, Uuid::from_u128(5))
     }
 
-    fn fixture_for(
-        d: &Deployment,
-        id: u8,
-        prev: Option<u8>,
-        generation: u64,
-        instance: Uuid,
-    ) -> Record {
+    fn fixture_for(d: &Deployment, id: u8, generation: u64, instance: Uuid) -> Record {
         let launch = Launch {
             actor: format!("1.{}", d.realm),
             operation: Uuid::from_u128(4),
@@ -613,23 +591,19 @@ mod tests {
             coverage,
             profile_digest: d.hardware_profile,
             findings_digest: [18; 32],
-            previous: prev.map(|n| [n; 16]),
             admission: None,
         };
         let issued = u64::from(id) * 1000;
-        let expires = issued + 300_000;
         let claims = ResultClaims {
             id: challenge.id,
             revocation_generation: generation,
             issued_at_ms: issued,
-            not_after_ms: expires,
             evidence_digest: [id; 32],
             assessment_digest: assessment.digest().unwrap(),
         };
         let current = CurrentResult {
             id: claims.id,
             revocation_generation: generation,
-            deadline_ms: expires,
         };
         let signature = hex::encode(key(2).sign(&claims.signing_input(&ctx).unwrap()).to_bytes());
         let x = ctx.fields().unwrap();
@@ -644,12 +618,12 @@ mod tests {
             "release_debug_enabled":false,"guest_log_capture":false,
             "closed_oci_network":[hex::encode([19; 32]),hex::encode([20; 32])],
             "guest_sign":hex::encode(launch.guest_sign),"guest_dh":hex::encode(launch.guest_dh),
-            "issued":issued,"expires":expires,"evidence":hex::encode(claims.evidence_digest)
+            "issued":issued,"evidence":hex::encode(claims.evidence_digest)
         });
         let facts = json!({
             "policy_version":"default-v1","tcb":"OutOfDate","advisories":["NEW-ADVISORY"],"decision":"ALLOW",
             "warnings":[],"attachment":"unknown",
-            "admission":assessment.admission.map(hex::encode),"previous":assessment.previous.map(hex::encode),
+            "admission":assessment.admission.map(hex::encode),
             "findings":hex::encode(assessment.findings_digest),"model_visibility":"public","private_release":false,
             "gpu":"success","gpu_ocsp_verified":true,"gpu_expiry_exception":true,"events":1,
             "cpu_collateral_expires":400_000,"gpu_collateral_expires":null
@@ -671,42 +645,37 @@ mod tests {
     }
 
     #[test]
-    fn historical_chain_requires_matching_renewals_and_unique_evidence() {
+    fn history_allows_one_admission_per_generation_and_rejects_old_or_duplicate() {
         let d = deployment();
         let mut history = History::default();
-        let mut append = |id, previous| {
-            let row = fixture(&d, id, previous);
-            history.push(&row, &row.verify(&d, true).unwrap())
-        };
-        assert!(append(7, Some(1)).is_err());
-        append(1, None).unwrap();
-        append(2, Some(1)).unwrap();
-        append(3, Some(2)).unwrap();
-        assert!(append(3, Some(2)).is_err());
-        assert!(append(4, Some(1)).is_err());
-        append(5, Some(3)).unwrap();
-        assert!(append(6, None).is_err());
-    }
-
-    #[test]
-    fn history_rejects_old_generations_and_instance_replacement() {
-        let d = deployment();
-        let mut history = History::default();
-        let first = fixture(&d, 1, None);
+        let first = fixture(&d, 1);
         history
             .push(&first, &first.verify(&d, true).unwrap())
             .unwrap();
-        let replacement = fixture_for(&d, 2, Some(1), 8, Uuid::from_u128(6));
+        // Duplicate or second admission in same generation is rejected.
+        assert!(
+            history
+                .push(&first, &first.verify(&d, true).unwrap())
+                .is_err()
+        );
+        let second = fixture(&d, 2);
+        assert!(
+            history
+                .push(&second, &second.verify(&d, true).unwrap())
+                .is_err()
+        );
+        let replacement = fixture_for(&d, 3, 8, Uuid::from_u128(6));
         assert!(
             history
                 .push(&replacement, &replacement.verify(&d, true).unwrap())
                 .is_err()
         );
-        let next = fixture_for(&d, 3, None, 9, Uuid::from_u128(6));
+        // Newer generation starts fresh.
+        let next = fixture_for(&d, 4, 9, Uuid::from_u128(6));
         history
             .push(&next, &next.verify(&d, true).unwrap())
             .unwrap();
-        let stale = fixture(&d, 4, Some(1));
+        let stale = fixture(&d, 5);
         assert!(
             history
                 .push(&stale, &stale.verify(&d, true).unwrap())
@@ -717,16 +686,18 @@ mod tests {
     #[test]
     fn reject_mixed_signed_versions_facts_and_unapproved_expiry() {
         let d = deployment();
-        assert!(fixture(&d, 1, None).verify(&d, false).is_err());
+        assert!(fixture(&d, 1).verify(&d, false).is_err());
         for (name, value) in [
             ("policy_version", json!("v0")),
             ("decision", json!("DENY")),
             ("warnings", json!(["UNEXPECTED_WARNING"])),
             ("strict", json!("UNKNOWN")),
+            ("previous", json!(null)),
+            ("expires", json!(400_000)),
             ("advisories", json!(["DIFFERENT"])),
             ("gpu_ocsp_verified", json!(false)),
             ("attachment", json!("verified")),
-            ("cpu_collateral_expires", json!(3)),
+            ("cpu_collateral_expires", json!(1000)),
             ("gpu_expiry_exception", json!(false)),
             ("authority_digest", json!("00".repeat(32))),
             ("authority_digest", json!("AB".repeat(32))),
@@ -746,17 +717,27 @@ mod tests {
                 json!([hex::encode([19; 32]), hex::encode([0; 32])]),
             ),
         ] {
-            let mut row = fixture(&d, 1, None);
+            let mut row = fixture(&d, 1);
             row.grant.ticket["claims"][name] = value;
             row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
             assert!(row.verify(&d, true).is_err(), "{name}");
         }
+        // Non-null GPU collateral must be valid after issued_at_ms.
+        let mut row = fixture(&d, 1);
+        row.grant.ticket["claims"]["gpu_expiry_exception"] = json!(false);
+        row.grant.ticket["claims"]["gpu_collateral_expires"] =
+            json!(row.grant.claims.issued_at_ms + 1);
+        row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
+        assert!(row.verify(&d, true).is_ok());
+        row.grant.ticket["claims"]["gpu_collateral_expires"] = json!(row.grant.claims.issued_at_ms);
+        row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
+        assert!(row.verify(&d, true).is_err());
     }
 
     #[test]
     fn signed_history_never_claims_optional_observations_or_current_authority() {
         let d = deployment();
-        let mut row = fixture(&d, 1, None);
+        let mut row = fixture(&d, 1);
         for name in [
             "release_debug_enabled",
             "guest_log_capture",
@@ -784,89 +765,16 @@ mod tests {
         for change in [
             (|r: &mut Record| r.grant.signature.clear()) as fn(&mut Record),
             |r| r.grant.ticket["claims"]["events"] = json!(5),
-            |r| r.grant.current.deadline_ms += 1,
             |r| r.grant.current.revocation_generation += 1,
             |r| r.grant.assessment.advisories.clear(),
             |r| r.context[15] = hex::encode([0; 32]),
             |r| r.grant.challenge.nonce[1] ^= 1,
         ] {
-            let mut row = fixture(&d, 1, None);
+            let mut row = fixture(&d, 1);
             change(&mut row);
             assert!(row.verify(&d, true).is_err());
         }
         assert!(input([0; 0].as_slice()).is_err());
         assert!(input(io::repeat(1)).is_err());
-    }
-
-    #[test]
-    fn historical_admissions_keep_their_lifetime_limit() {
-        let d = deployment();
-        for (extra, accepted) in [(0, true), (1, false)] {
-            let mut row = fixture(&d, 2, None);
-            let ctx = row.transcript(&d).unwrap();
-            let expiry = row.grant.claims.issued_at_ms + 600_000 + extra;
-            row.grant.claims.not_after_ms = expiry;
-            row.grant.current.deadline_ms = expiry;
-            row.grant.signature = hex::encode(
-                key(2)
-                    .sign(&row.grant.claims.signing_input(&ctx).unwrap())
-                    .to_bytes(),
-            );
-            row.grant.ticket["claims"]["expires"] = json!(expiry);
-            row.grant.ticket["claims"]["cpu_collateral_expires"] = json!(expiry);
-            row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
-            assert_eq!(row.verify(&d, true).is_ok(), accepted);
-        }
-    }
-
-    #[test]
-    fn startup_once_receipt_verifies_collateral_and_forbids_chained_renewal() {
-        let d = deployment();
-        let make_startup_once = |id: u8| {
-            let mut row = fixture(&d, id, None);
-            let ctx = row.transcript(&d).unwrap();
-            row.grant.claims.not_after_ms = NO_EXPIRY_MS;
-            row.grant.current.deadline_ms = NO_EXPIRY_MS;
-            row.grant.signature = hex::encode(
-                key(2)
-                    .sign(&row.grant.claims.signing_input(&ctx).unwrap())
-                    .to_bytes(),
-            );
-            row.grant.ticket["claims"]["expires"] = json!(NO_EXPIRY_MS);
-            row.grant.ticket["claims"]["cpu_collateral_expires"] =
-                json!(row.grant.claims.issued_at_ms + 1_000);
-            row.grant.ticket["claims"]["gpu_collateral_expires"] =
-                json!(row.grant.claims.issued_at_ms + 1_000);
-            row.grant.ticket["claims"]["gpu_expiry_exception"] = json!(false);
-            row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
-            row
-        };
-
-        let valid = make_startup_once(1);
-        let verified = valid.verify(&d, true).unwrap();
-
-        // Expired CPU collateral at startup is rejected.
-        let mut expired_cpu = make_startup_once(1);
-        expired_cpu.grant.ticket["claims"]["cpu_collateral_expires"] =
-            json!(expired_cpu.grant.claims.issued_at_ms);
-        expired_cpu.grant.ticket["signature"] = json!(sign(&expired_cpu.grant.ticket["claims"]));
-        assert!(expired_cpu.verify(&d, true).is_err());
-
-        // Expired non-null GPU collateral at startup is rejected.
-        let mut expired_gpu = make_startup_once(1);
-        expired_gpu.grant.ticket["claims"]["gpu_collateral_expires"] =
-            json!(expired_gpu.grant.claims.issued_at_ms);
-        expired_gpu.grant.ticket["signature"] = json!(sign(&expired_gpu.grant.ticket["claims"]));
-        assert!(expired_gpu.verify(&d, true).is_err());
-
-        // History accepts startup-once receipt, then rejects any chained renewal.
-        let mut history = History::default();
-        history.push(&valid, &verified).unwrap();
-        let renewal = fixture(&d, 2, Some(1));
-        assert!(
-            history
-                .push(&renewal, &renewal.verify(&d, true).unwrap())
-                .is_err()
-        );
     }
 }

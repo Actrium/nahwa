@@ -51,7 +51,6 @@ fn recovery_fixture(ticket: &Ticket) -> (Ready, RecoveryRecord) {
             owner,
             generation: 5,
             issued_at_ms: 100,
-            expires_at_ms: 200,
         },
     };
     (ready, record)
@@ -724,9 +723,6 @@ fn reconciliation_requires_every_field_of_the_persisted_lease() -> Result<()> {
     variants.push(changed);
     let mut changed = record.lease;
     changed.issued_at_ms += 1;
-    variants.push(changed);
-    let mut changed = record.lease;
-    changed.expires_at_ms += 1;
     variants.push(changed);
     for changed in variants {
         assert!(require_pending_recovery(&root, &changed).is_err());

@@ -176,21 +176,18 @@ impl Fixture {
             coverage,
             profile_digest: self.d.hardware_profile,
             findings_digest: [23; 32],
-            previous: None,
             admission: None,
         };
         let claims = ResultClaims {
             id: self.ctx.challenge_id,
             revocation_generation: 5,
             issued_at_ms: self.now,
-            not_after_ms: self.now + 110_000,
             evidence_digest: DIGEST,
             assessment_digest: assessment.digest().unwrap(),
         };
         let current = CurrentResult {
             id: claims.id,
             revocation_generation: 5,
-            deadline_ms: claims.not_after_ms,
         };
         let signature = key(2).sign(&claims.signing_input(&self.ctx).unwrap());
         let mut projection = json!({
@@ -200,14 +197,14 @@ impl Fixture {
             "policy":x[14],"deployment":x[15],"reference":x[16],"launch":x[17],
             "audience":x[18],"purpose":x[19],"scope":x[20],"recipient":x[21],"channel":x[22],
             "guest_sign":hex::encode(self.l.guest_sign),"guest_dh":hex::encode(self.l.guest_dh),
-            "model_digest":hex::encode(self.d.model), "issued":self.now,"expires":claims.not_after_ms,
+            "model_digest":hex::encode(self.d.model), "issued":self.now,
             "archive_digest":hex::encode(self.d.archive), "findings":hex::encode(assessment.findings_digest),
-            "previous":null,"admission":assessment.admission.map(hex::encode),"evidence":hex::encode(DIGEST),
+            "admission":assessment.admission.map(hex::encode),"evidence":hex::encode(DIGEST),
         });
         let observations = json!({
             "decision":"ALLOW","gpu":"success","tcb":tcb,"private_release":false,
             "policy_version":POLICY_VERSION,"warnings":assessment.warnings,"advisories":assessment.advisories,
-            "cpu_collateral_expires":claims.not_after_ms, "gpu_collateral_expires":null,
+            "cpu_collateral_expires":self.now + 10_000, "gpu_collateral_expires":null,
             "gpu_expiry_exception":true,"gpu_ocsp_verified":true,
             "model_visibility":"public","attachment":attachment
         });
@@ -333,14 +330,10 @@ fn receipt_and_guest_ticket_must_agree_on_all_authorization_fields() {
         ("client_dh", json!(null)),
         ("gpu_ocsp_verified", json!(false)),
         ("attachment", json!("verified")),
-        (
-            "cpu_collateral_expires",
-            json!(grant.claims.not_after_ms - 1),
-        ),
-        (
-            "gpu_collateral_expires",
-            json!(grant.claims.not_after_ms - 1),
-        ),
+        ("cpu_collateral_expires", json!(grant.claims.issued_at_ms)),
+        ("gpu_collateral_expires", json!(grant.claims.issued_at_ms)),
+        ("previous", json!(null)),
+        ("expires", json!(grant.claims.issued_at_ms + 60_000)),
         ("admission", json!(hex::encode([99; 16]))),
     ] {
         let mut changed = grant.clone();
@@ -356,42 +349,11 @@ fn receipt_and_guest_ticket_must_agree_on_all_authorization_fields() {
             revocation_generation: old.revocation_generation + 1,
             ..old
         },
-        CurrentResult {
-            deadline_ms: old.deadline_ms - 1,
-            ..old
-        },
     ] {
         assert!(
             input
                 .verify_receipt(&grant, &f.ctx, &pointer, f.now)
                 .is_err()
-        );
-    }
-}
-
-#[test]
-fn runtime_admission_keeps_its_short_lifetime() {
-    let ttl = 600_000;
-    let f = Fixture::new();
-    let proof = f.proof();
-    for (extra, accepted) in [(0, true), (1, false)] {
-        let mut grant = f.grant();
-        grant.claims.not_after_ms = f.now + ttl + extra;
-        grant.current.deadline_ms = grant.claims.not_after_ms;
-        grant.signature = hex::encode(
-            key(2)
-                .sign(&grant.claims.signing_input(&f.ctx).unwrap())
-                .to_bytes(),
-        );
-        let mut claims = grant.ticket["claims"].clone();
-        claims["expires"] = json!(grant.claims.not_after_ms);
-        claims["cpu_collateral_expires"] = json!(grant.claims.not_after_ms);
-        grant.ticket = signed(claims);
-        assert_eq!(
-            f.input()
-                .verify_grant(&grant, &f.issued, &proof, DIGEST, f.now)
-                .is_ok(),
-            accepted
         );
     }
 }
@@ -420,56 +382,16 @@ fn signed_results_bind_all_default_policy_combinations() {
             assert!(verify(&changed).is_err());
             let mut changed = g.clone();
             let mut projection = g.ticket["claims"].clone();
-            projection["gpu_collateral_expires"] = json!(g.claims.not_after_ms);
+            projection["gpu_collateral_expires"] = json!(g.claims.issued_at_ms + 10_000);
             changed.ticket = signed(projection.clone());
             assert!(verify(&changed).is_err());
             projection["gpu_expiry_exception"] = json!(false);
-            changed.ticket = signed(projection);
+            changed.ticket = signed(projection.clone());
             verify(&changed).unwrap();
+            // Expired non-null GPU collateral is rejected.
+            projection["gpu_collateral_expires"] = json!(g.claims.issued_at_ms);
+            changed.ticket = signed(projection);
+            assert!(verify(&changed).is_err());
         }
     }
-}
-
-#[test]
-fn startup_once_grant_accepts_no_expiry_and_checks_startup_collateral() {
-    let f = Fixture::new();
-    let proof = f.proof();
-    let mut grant = f.grant();
-    grant.claims.not_after_ms = NO_EXPIRY_MS;
-    grant.current.deadline_ms = NO_EXPIRY_MS;
-    grant.signature = hex::encode(
-        key(2)
-            .sign(&grant.claims.signing_input(&f.ctx).unwrap())
-            .to_bytes(),
-    );
-    let mut claims = grant.ticket["claims"].clone();
-    claims["expires"] = json!(NO_EXPIRY_MS);
-    claims["cpu_collateral_expires"] = json!(f.now + 10_000);
-    grant.ticket = signed(claims.clone());
-    f.input()
-        .verify_grant(&grant, &f.issued, &proof, DIGEST, f.now)
-        .unwrap();
-
-    // Expired CPU collateral at startup is still rejected.
-    let mut stale_cpu = grant.clone();
-    let mut bad = claims.clone();
-    bad["cpu_collateral_expires"] = json!(f.now);
-    stale_cpu.ticket = signed(bad);
-    assert!(
-        f.input()
-            .verify_grant(&stale_cpu, &f.issued, &proof, DIGEST, f.now)
-            .is_err()
-    );
-
-    // Non-null GPU collateral must also be valid at startup.
-    let mut bad_gpu = grant.clone();
-    let mut bad = claims;
-    bad["gpu_expiry_exception"] = json!(false);
-    bad["gpu_collateral_expires"] = json!(f.now);
-    bad_gpu.ticket = signed(bad);
-    assert!(
-        f.input()
-            .verify_grant(&bad_gpu, &f.issued, &proof, DIGEST, f.now)
-            .is_err()
-    );
 }
