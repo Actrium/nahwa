@@ -6,7 +6,7 @@ Nahwa runs signed Actrium OCI services inside a confidential VM. Its Rust launch
 
 **Current scope** · Linux x86-64, Intel TDX and one confidential NVIDIA H20. The policy covers approved public data. Private models, confidential prompts and key release are outside this scope. Actrium OS `0.1.0-alpha.34` ships with a signed Runtime, Hyper, ASP Agent and launcher. Native CVM qualification and binary distribution review remain open.
 
-**Realm placement** · Approve each protected Service independently. The signed Realm AppProfile can include several Services, each with its own placement and resource budget. A protected target explicitly requires `measured_rpc: true` and an independently trusted Realm Verifier. The VM can become ready with no caller online. Browser calls require a signed direct dependency, an authenticated Viewer and current authorization for the encrypted channel. See [Service approval and RPC authorization](docs/serving-sessions.md).
+**Realm placement** · Approve each protected Service independently. The signed Realm AppProfile can include several Services, each with its own placement and resource budget. A protected target explicitly requires `measured_rpc: true` and an independently trusted Realm Verifier for startup-once hardware admission and Discovery assurance. The VM can become ready with no caller online. After startup admission succeeds, live calls and streams rely on authenticated identities, Noise-encrypted channels, Realm ACLs, and Tab topology without per-RPC Verifier gating. See [Service approval and RPC authorization](docs/serving-sessions.md).
 
 ## How a request reaches the Guest
 

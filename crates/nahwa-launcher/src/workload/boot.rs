@@ -14,6 +14,7 @@ use std::{
 };
 
 const AUTHORITY_TIMEOUT: Duration = Duration::from_secs(5);
+const ONLINE_APPROVAL_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Record startup online authorization and guard runtime local checks. Any
 /// failed local or remote check permanently fences this launch instance.
@@ -44,8 +45,18 @@ impl CurrentAuthority {
         Ok(())
     }
 
+    #[cfg(test)]
     fn check_online(
         &self,
+        check_local: impl FnMut() -> Result<()>,
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.check_online_within(AUTHORITY_TIMEOUT, check_local, verify)
+    }
+
+    fn check_online_within(
+        &self,
+        timeout: Duration,
         mut check_local: impl FnMut() -> Result<()>,
         verify: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
@@ -65,10 +76,7 @@ impl CurrentAuthority {
         verify()?;
         // The assignment can change while the online check is in flight.
         check_local()?;
-        ensure!(
-            start.elapsed() < AUTHORITY_TIMEOUT,
-            "authority check timed out"
-        );
+        ensure!(start.elapsed() < timeout, "authority check timed out");
         *state = AuthorityState::Verified;
         Ok(())
     }
@@ -275,17 +283,37 @@ impl Approval {
 }
 
 fn direct_approval(service: Uuid, operation: Uuid, revision: u64) -> Result<DirectDeploymentApproval> {
-    let output = Command::new("/usr/bin/timeout")
-        .args(["-k", "1", "4", "/usr/local/libexec/nahwa-provision", "verify-direct-deployment",
-               &service.to_string(), &operation.to_string(), &revision.to_string()])
-        .env_clear().stdin(Stdio::null()).stderr(Stdio::null()).output()?;
-    if matches!(output.status.code(), Some(75) | Some(124)) {
-        return Err(anyhow::Error::new(
-            crate::authority::TransientVerifierError(
-                "direct deployment approval temporarily unavailable",
-            ),
-        ));
-    }
+    let mut attempt = 0u32;
+    let output = loop {
+        let output = Command::new("/usr/bin/timeout")
+            .args([
+                "-k",
+                "1",
+                "5",
+                "/usr/local/libexec/nahwa-provision",
+                "verify-direct-deployment",
+                &service.to_string(),
+                &operation.to_string(),
+                &revision.to_string(),
+            ])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()?;
+        if matches!(output.status.code(), Some(75) | Some(124)) {
+            if attempt < 3 {
+                attempt += 1;
+                thread::sleep(Duration::from_secs(u64::from(attempt)));
+                continue;
+            }
+            return Err(anyhow::Error::new(
+                crate::authority::TransientVerifierError(
+                    "direct deployment approval temporarily unavailable",
+                ),
+            ));
+        }
+        break output;
+    };
     ensure!(output.status.success() && (1..=144 * 1024).contains(&output.stdout.len()),
         "direct deployment approval unavailable");
     Ok(serde_json::from_value(signed_json::parse(&output.stdout)?)?)
@@ -419,7 +447,11 @@ impl Boot {
             profile,
         } = authorize(root, service, operation, revision, &asp)?;
         let authority = CurrentAuthority::default();
-        authority.check_online(|| approval.check_local(root, service), || approval.check_online(service, operation, revision))?;
+        authority.check_online_within(
+            ONLINE_APPROVAL_TIMEOUT,
+            || approval.check_local(root, service),
+            || approval.check_online(service, operation, revision),
+        )?;
         let control = root.join("control");
         let key = SigningKey::from_bytes(
             read(&control.join("launcher.key"), 32, true)?
@@ -490,7 +522,8 @@ impl Boot {
     }
 
     pub(super) fn check_fresh(&self) -> Result<()> {
-        self.authority.check_online(
+        self.authority.check_online_within(
+            ONLINE_APPROVAL_TIMEOUT,
             || self.check_local_state(),
             || self.approval.check_online(self.deployment.service, self.operation, self.revision),
         )

@@ -301,7 +301,19 @@ pub(crate) async fn request(
     );
     guest.check_live()?;
     relay.live()?;
-    let issued = input.issue().await?;
+    let mut attempt = 0u32;
+    let issued = loop {
+        match input.issue().await {
+            Ok(issued) => break issued,
+            Err(err) if crate::authority::is_transient_verifier_error(&err) && attempt < 4 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_secs(u64::from(attempt))).await;
+                guest.check_live()?;
+                relay.live()?;
+            }
+            Err(err) => return Err(err),
+        }
+    };
     let challenge = &issued.challenge;
     let ctx = input.transcript(&issued)?;
     let verifier = VerifyingKey::from_bytes(&d.verifier)?;
@@ -322,26 +334,57 @@ pub(crate) async fn request(
         })).await;
     let response = match response {
         Ok(response) => response,
-        Err(error) => client
-            .call(
-                "receipt",
-                json!({"instance":l.instance, "challenge":challenge, "id":challenge.id}),
-            )
-            .await
-            .with_context(|| format!("evidence response unavailable ({error})"))?,
+        Err(error) => {
+            let mut attempt = 0u32;
+            loop {
+                match client
+                    .call(
+                        "receipt",
+                        json!({"instance":l.instance, "challenge":challenge, "id":challenge.id}),
+                    )
+                    .await
+                {
+                    Ok(reply) => break reply,
+                    Err(err)
+                        if crate::authority::is_transient_verifier_error(&err) && attempt < 3 =>
+                    {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_secs(u64::from(attempt))).await;
+                        guest.check_live()?;
+                        relay.live()?;
+                    }
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("evidence response unavailable ({error})"));
+                    }
+                }
+            }
+        }
     };
     let mut grant: Grant =
         serde_json::from_value(response).map_err(|_| anyhow!("invalid evidence response"))?;
     input.verify_grant(&grant, &issued, &proof, digest, now_ms())?;
-    let current: CurrentResult = serde_json::from_value(
-        client
+    let mut attempt = 0u32;
+    let current_reply = loop {
+        match client
             .call(
                 "current",
                 json!({"instance":l.instance, "challenge":challenge, "id":grant.claims.id}),
             )
-            .await?,
-    )
-    .map_err(|_| anyhow!("invalid current response"))?;
+            .await
+        {
+            Ok(reply) => break reply,
+            Err(err) if crate::authority::is_transient_verifier_error(&err) && attempt < 4 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_secs(u64::from(attempt))).await;
+                guest.check_live()?;
+                relay.live()?;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    let current: CurrentResult =
+        serde_json::from_value(current_reply).map_err(|_| anyhow!("invalid current response"))?;
     guest.check_live()?;
     relay.live()?;
     let now = now_ms();

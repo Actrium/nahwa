@@ -29,7 +29,7 @@ use tokio::{
 };
 
 const BOOT_TIMEOUT: Duration = Duration::from_secs(35);
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct Process {
     credentials: UCred,

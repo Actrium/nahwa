@@ -33,7 +33,7 @@ async fn control_request(relay: &Relay, request: &Value) -> Result<Value> {
 fn check_capabilities(reply: &Value) -> Result<()> {
     ensure!(
         reply == &json!({"measured_rpc":true}),
-        "Hyper does not require measured RPC authorization"
+        "Hyper runtime does not report supported confidential capabilities"
     );
     Ok(())
 }
@@ -77,7 +77,24 @@ impl<'a> Auth<'a> {
             guest_log_capture: Some(guest_log_capture),
         };
         launch.digest(d).map_err(anyhow::Error::msg)?;
-        check_capabilities(&control_request(&relay, &json!({"op":"capabilities"})).await?)?;
+        // Wait for the managed relay control loop to come online after its
+        // Guest IPC handshake completes before checking capabilities.
+        let capabilities = timeout(Duration::from_secs(30), async {
+            loop {
+                match control_request(&relay, &json!({"op":"capabilities"})).await {
+                    Ok(reply) => break Ok::<_, anyhow::Error>(reply),
+                    Err(_) => {
+                        boot.check()?;
+                        slot.check()?;
+                        relay.live()?;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+            }
+        })
+        .await
+        .context("Hyper control capabilities timed out")??;
+        check_capabilities(&capabilities)?;
         // Registration must not fall back to an identity without fresh
         // verifier state. Runtime admission is still independently required.
         let service = timeout(Duration::from_secs(120), async {
@@ -95,7 +112,21 @@ impl<'a> Auth<'a> {
         .context("fresh Hyper verification timed out")??;
         ensure!(service["id"] == launch.actor, "different managed identity");
         let payload = json!({"launch":launch,"credential":service["credential"]});
-        let registry = serde_json::from_value(boot.client.call("registration", payload).await?)?;
+        let mut attempt = 0u32;
+        let reply = loop {
+            match boot.client.call("registration", payload.clone()).await {
+                Ok(reply) => break reply,
+                Err(err) if crate::authority::is_transient_verifier_error(&err) && attempt < 4 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_secs(u64::from(attempt))).await;
+                    boot.check()?;
+                    slot.check()?;
+                    relay.live()?;
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        let registry = serde_json::from_value(reply)?;
         Ok(Self {
             boot,
             relay,
@@ -134,8 +165,20 @@ impl<'a> Auth<'a> {
             .map_err(anyhow::Error::msg)
     }
     pub(super) async fn current(&self, g: &Grant) -> Result<()> {
-        let live: CurrentResult =
-            serde_json::from_value(self.boot.client.call("current", subject(g)).await?)?;
+        let mut attempt = 0u32;
+        let reply = loop {
+            match self.boot.client.call("current", subject(g)).await {
+                Ok(reply) => break reply,
+                Err(err) if crate::authority::is_transient_verifier_error(&err) && attempt < 4 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_secs(u64::from(attempt))).await;
+                    self.boot.check()?;
+                    self.relay.live()?;
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        let live: CurrentResult = serde_json::from_value(reply)?;
         let sig = g.signature_bytes().map_err(anyhow::Error::msg)?;
         g.receipt(&sig)
             .verify_default(

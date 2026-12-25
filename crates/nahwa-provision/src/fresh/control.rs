@@ -101,7 +101,10 @@ fn request_with_options(
             .map_err(|_| anyhow::Error::new(TransientAspError("ASP control plane unavailable")))?;
         if matches!(
             response.status(),
-            reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            reqwest::StatusCode::REQUEST_TIMEOUT
+                | reqwest::StatusCode::BAD_GATEWAY
+                | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                | reqwest::StatusCode::GATEWAY_TIMEOUT
         ) {
             return Err(anyhow::Error::new(TransientAspError(
                 "ASP control plane temporarily unavailable",

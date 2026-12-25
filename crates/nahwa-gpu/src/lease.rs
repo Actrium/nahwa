@@ -334,8 +334,7 @@ impl DeviceLease {
             record.phase == Phase::Clean
                 && record.generation != 0
                 && record.generation == grant.generation
-                && record.scope == grant.scope()
-                && record.observed_ms <= wall_ms()?,
+                && record.scope == grant.scope(),
             "device not released for this assignment"
         );
         Ok(Maintenance { _slot: slot })
@@ -358,7 +357,7 @@ impl DeviceLease {
         let prior = slot.check()?;
         ensure!(prior.phase == Phase::Clean, "device quarantined");
         ensure!(
-            baseline >= prior.observed_ms && grant.generation > prior.generation,
+            grant.generation > prior.generation,
             "rollback or reused generation"
         );
         let mut guard = Self {
@@ -367,7 +366,7 @@ impl DeviceLease {
             active: false,
             started,
             baseline,
-            last_ms: baseline,
+            last_ms: baseline.max(prior.observed_ms),
         };
         idle_probe()?;
         let now = guard.now()?;
@@ -386,16 +385,16 @@ impl DeviceLease {
 
     fn now(&mut self) -> Result<u64> {
         let wall = wall_ms()?;
-        ensure!(wall >= self.last_ms, "clock moved backwards");
         let elapsed: u64 = self.started.elapsed().as_millis().try_into()?;
-        let current = wall.max(
-            self.baseline
-                .checked_add(elapsed)
-                .context("clock overflow")?,
-        );
-        // Compare subsequent wall samples to wall samples only. The
-        // monotonic elapsed-time floor also bounds use on a stalled clock.
-        self.last_ms = wall;
+        let monotonic = self
+            .baseline
+            .checked_add(elapsed)
+            .context("clock overflow")?;
+        // Startup-once leases carry no runtime TTL, so a backward wall-clock
+        // adjustment (e.g. NTP/timesyncd step) must never fence a healthy
+        // service. Keep a strictly monotonic floor using `Instant`.
+        let current = wall.max(monotonic).max(self.last_ms);
+        self.last_ms = current;
         Ok(current)
     }
 
@@ -480,17 +479,16 @@ impl DeviceLease {
         );
         let started = Instant::now();
         let before = wall_ms()?;
-        ensure!(
-            record.observed_ms <= before,
-            "clock rollback during cleanup"
-        );
-        revoked.validate(before, true)?;
+        let before_floor = before.max(record.observed_ms);
+        revoked.validate(before_floor, true)?;
         cleanup_probe()?;
         let after = wall_ms()?;
-        ensure!(after >= before, "clock rollback during cleanup");
         let elapsed = u64::try_from(started.elapsed().as_millis())?;
-        revoked.validate(after.max(before.saturating_add(elapsed)), true)?;
-        record.observed_ms = after;
+        let final_ms = after
+            .max(before_floor.saturating_add(elapsed))
+            .max(record.observed_ms);
+        revoked.validate(final_ms, true)?;
+        record.observed_ms = final_ms;
         record.phase = Phase::Clean;
         slot.persist(record)
     }
@@ -666,21 +664,28 @@ mod tests {
     }
 
     #[test]
-    fn clock_rollback_or_revocation_ends_current_use() {
-        for rollback in [false, true] {
-            let f = Fixture::new();
-            let g = f.grant(1);
-            let mut lease = f.acquire(g).unwrap();
-            if rollback {
-                lease.last_ms += 10_000;
-                assert!(lease.check(&g).is_err());
-            } else {
-                assert!(lease.check(&revoked(g)).is_err());
-            }
-            assert!(lease.check(&g).is_err());
-            drop(lease);
-            assert!(f.acquire(f.grant(2)).is_err());
-        }
+    fn revocation_ends_current_use() {
+        let f = Fixture::new();
+        let g = f.grant(1);
+        let mut lease = f.acquire(g).unwrap();
+        assert!(lease.check(&revoked(g)).is_err());
+        assert!(lease.check(&g).is_err());
+        drop(lease);
+        assert!(f.acquire(f.grant(2)).is_err());
+    }
+
+    #[test]
+    fn ntp_clock_step_backwards_preserves_running_lease_and_allows_clean_release() {
+        let f = Fixture::new();
+        let g = f.grant(1);
+        let mut lease = f.acquire(g).unwrap();
+        // Simulate wall clock stepping behind the previously observed floor.
+        lease.last_ms += 10_000;
+        lease.check(&g).unwrap();
+        lease.release(&revoked(g), || Ok(())).unwrap();
+        // Subsequent higher-generation acquire still succeeds cleanly even if
+        // `observed_ms` on disk is ahead of the adjusted wall clock.
+        assert!(f.acquire(f.grant(2)).is_ok());
     }
 
     #[test]

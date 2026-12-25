@@ -1046,14 +1046,17 @@ mod tests {
 
     #[test]
     fn only_unique_declared_routes_survive() -> Result<()> {
-        let proto=br#"syntax="proto3";package fixture.v1;message Request{} service Example {rpc One(Request) returns (Request);rpc Two(Request) returns (Request);}"#;
+        let proto = br#"syntax="proto3";package fixture.v1;message Request{} service Example {rpc One(Request) returns (Request);rpc Two(Request) returns (Request);}"#;
         let approved = approved_routes(&json!(["fixture.v1.Example.Two"]), proto)?;
         assert!(approved.contains("fixture.v1.Example.Two"));
         assert!(!approved.contains("fixture.v1.Example.One"));
+        assert!(approved_routes(&json!([]), proto)?.is_empty());
+        assert!(approved_routes(&json!(["fixture.v1.Example.Two"]), &[0xff]).is_err());
+        let too_many: Vec<String> = (0..129).map(|i| format!("route.{i}")).collect();
         for bad in [
-            json!([]),
-            json!(["Two"]),
-            json!(["fixture.v1.Example.Missing"]),
+            json!([""]),
+            json!(["x".repeat(513)]),
+            json!(too_many),
             json!(["fixture.v1.Example.One", "fixture.v1.Example.One"]),
             json!([null]),
             json!(null),

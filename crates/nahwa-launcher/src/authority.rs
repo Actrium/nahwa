@@ -244,7 +244,10 @@ impl Client {
                 .map_err(|_| anyhow::Error::new(TransientVerifierError("verifier unavailable")))?;
             if matches!(
                 response.status(),
-                StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+                StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
             ) {
                 return Err(anyhow::Error::new(TransientVerifierError(
                     "verifier temporarily unavailable",
@@ -783,7 +786,12 @@ mod tests {
 
     #[tokio::test]
     async fn transient_vs_permanent_verifier_error_classification() {
-        for status in [StatusCode::BAD_GATEWAY, StatusCode::SERVICE_UNAVAILABLE] {
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::GATEWAY_TIMEOUT,
+        ] {
             let (c, server) = mock_status(status).await;
             let err = c.call("current", json!({})).await.unwrap_err();
             assert!(

@@ -104,15 +104,32 @@ pub struct Slot {
     plan: DevicePlan,
 }
 
+async fn accelerator_with_retry(
+    client: &Client,
+    assignment: &Assignment,
+    action: AcceleratorAction,
+) -> Result<(nahwa_gpu::VerifiedSlot, Lease)> {
+    let mut attempt = 0u32;
+    loop {
+        match client.accelerator(assignment, action).await {
+            Ok(reply) => return Ok(reply),
+            Err(err) if crate::authority::is_transient_verifier_error(&err) && attempt < 3 => {
+                attempt += 1;
+                sleep(Duration::from_secs(u64::from(attempt))).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 impl Slot {
     pub async fn acquire(client: Client, assignment: Assignment, plan: DevicePlan) -> Result<Self> {
         ensure!(
             assignment.device_digest == plan.uuid_sha256(),
             "wrong GPU assignment"
         );
-        let (observation, lease) = client
-            .accelerator(&assignment, AcceleratorAction::Reserve)
-            .await?;
+        let (observation, lease) =
+            accelerator_with_retry(&client, &assignment, AcceleratorAction::Reserve).await?;
         let selected = plan.clone();
         let acquired = spawn_blocking(move || observation.acquire(selected, idle))
             .await
@@ -121,8 +138,7 @@ impl Slot {
         let active = match acquired {
             Ok(active) => active,
             Err(error) => {
-                client
-                    .accelerator(&assignment, AcceleratorAction::Quarantine(lease))
+                accelerator_with_retry(&client, &assignment, AcceleratorAction::Quarantine(lease))
                     .await
                     .context("accelerator lock failed and quarantine was not confirmed")?;
                 return Err(error);
@@ -202,9 +218,12 @@ impl Slot {
         let assignment = &self.assignment;
         let result: Result<()> = async {
             // Fence the same owner and generation in ASP before local release.
-            let (revoked, fenced_lease) = client
-                .accelerator(assignment, AcceleratorAction::FenceGeneration(lease))
-                .await?;
+            let (revoked, fenced_lease) = accelerator_with_retry(
+                client,
+                assignment,
+                AcceleratorAction::FenceGeneration(lease),
+            )
+            .await?;
             lease = fenced_lease;
             fenced?;
             finish_release(
@@ -216,7 +235,8 @@ impl Slot {
                         .context("accelerator cleanup worker failed")?
                 },
                 || {
-                    client.accelerator(
+                    accelerator_with_retry(
+                        client,
                         assignment,
                         AcceleratorAction::Release(
                             lease,
@@ -235,8 +255,7 @@ impl Slot {
         }
         .await;
         if let Err(error) = result {
-            client
-                .accelerator(assignment, AcceleratorAction::Quarantine(lease))
+            accelerator_with_retry(client, assignment, AcceleratorAction::Quarantine(lease))
                 .await
                 .context("accelerator cleanup and quarantine both unconfirmed")?;
             return Err(error);

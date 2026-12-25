@@ -130,34 +130,20 @@ Noise X25519 private key; the WebRTC endpoint holds its DTLS private key.
 The Issuer certifies the corresponding Actr and Noise public keys. Relay and
 signaling services do not possess these endpoint private keys.
 
-The caller and Service independently query the trusted Realm Verifier over
-HTTPS before sending and dispatching. Each request binds the caller and
-Service identities and public keys, their Noise public keys, runtime IDs,
-transport, channel ID and generation, handshake hash, transcript and
-transport binding, plus the route and invocation. The signed grant binds
-that request to the current Profile and, for measured RPC, the admitted
-Service instance, deployment, Guest, lease generation and runtime admission.
-Each grant lasts at most five seconds and can be shorter than that limit.
-Each endpoint verifies the signature against the trusted Profile and pins
-the grant to the actual channel through delivery and reply.
+After startup hardware admission establishes local `SessionGate` admission,
+live RPCs, reconnections, DataStreams, and MediaStreams rely on the
+authenticated identities, Noise-encrypted channels, Realm ACLs, approved
+routes, and Tab topology without per-RPC Verifier gating. A Verifier outage,
+report expiry, or Discovery verdict change does not interrupt in-flight calls,
+subsequent calls on the same Guest socket, or streams. Explicit fencing or
+actual transport failure closes the Guest session.
 
-The Verifier rechecks current identity, policy and assignment before issuing
-a grant. Renewal, revocation, stale evidence, expiration, channel loss,
-reconnection or instance replacement cannot reuse the old authorization.
-Failed or unavailable verification fences the affected calls; there is no
-downgrade to an unverified or plaintext path. A send interrupted after
-delivery may have an uncertain outcome and must not be retried as a new
-operation without reconciliation. When the Verifier-backed gate is configured,
-the current implementation denies DataChunk sends and adding or sending media
-tracks, including to ordinary peers. Do not assume general streaming support
-from the RPC grant.
-
-An ordinary Realm Verifier configuration can authorize ordinary RPC without
-measured claims. In a Realm configured for measured runtime assurance, the
-target must explicitly require measured RPC in the signed Profile and match
-the configured measured Service; otherwise authorization is denied. Current
-controlled authorization requires a non-Debug signed release. Debug remains
-explicitly marked and cannot receive that controlled authorization.
+The Realm Verifier continues collecting `actr-state` reports and projecting
+Discovery assurance for both ordinary and confidential Actrs. In a Realm
+configured for measured runtime assurance, controlled Discovery status
+requires a non-Debug signed release with matching closed OCI network and
+baseline status; Debug remains explicitly marked and is not projected as
+controlled.
 
 ## Closed OCI and Discovery assurance
 
