@@ -23,19 +23,19 @@ edition = "2024"
 rust-version = "1.95"
 
 [workspace.dependencies]
-actr-cli = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357", default-features = false, features = ["host"] }
-actr-config = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357" }
-actr-hyper = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357" }
-actr-framework = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357" }
-actr-service-compat = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357" }
-actr-protocol = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357" }
-actr-pack = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357" }
-asp-protocol = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357" }
-asp-agent = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357" }
-loran-asp = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357" }
-loran-server = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357", default-features = false, features = ["compute-verifier"] }
-loran-issuer = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357" }
-loran-signer = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "0f01203b16610f4a0f1ac679a7db202d10c06357" }
+actr-cli = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686", default-features = false, features = ["host"] }
+actr-config = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686" }
+actr-hyper = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686" }
+actr-framework = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686" }
+actr-service-compat = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686" }
+actr-protocol = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686" }
+actr-pack = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686" }
+asp-protocol = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686" }
+asp-agent = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686" }
+loran-asp = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686" }
+loran-server = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686", default-features = false, features = ["compute-verifier"] }
+loran-issuer = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686" }
+loran-signer = { version = "=0.15.0", git = "https://github.com/Actrium/actrium.git", rev = "b89a0b71fd2dcaae81b12e5fc7997302ac782686" }
 sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite"] }
 axum = "0.8"
 base64 = "0.22"

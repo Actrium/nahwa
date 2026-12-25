@@ -53,9 +53,8 @@ struct Grants {
     // Keep consumed IDs until challenge expiry, including failed authorization attempts.
     pending: BTreeMap<[u8; 16], (Claim, bool)>,
     admitted: bool,
-    report_deadline: Option<u64>,
+    report_ready: bool,
     closed: bool,
-    fenced: bool,
 }
 
 impl Grants {
@@ -64,7 +63,7 @@ impl Grants {
         ensure!(
             !self.closed
                 && !self.admitted
-                && self.report_deadline.is_some_and(|until| until > now)
+                && self.report_ready
                 && ctx.purpose == Purpose::RuntimeAdmission
                 && ctx.expires_at_ms > now
                 && self.pending.len() < 128
@@ -77,8 +76,8 @@ impl Grants {
 
     fn consume(&mut self, id: [u8; 16], now: u64) -> Result<Claim> {
         ensure!(
-            !self.closed && self.report_deadline.is_some_and(|until| until > now),
-            "missing live runtime report"
+            !self.closed && self.report_ready,
+            "missing initial runtime report"
         );
         let (ctx, used) = self.pending.get_mut(&id).context("unrecognized grant")?;
         ensure!(ctx.expires_at_ms > now && !*used, "expired or reused grant");
@@ -88,41 +87,29 @@ impl Grants {
 }
 
 impl Authority {
-    fn set_report(&self, state: &mut Grants, deadline: Option<u64>) -> Result<bool> {
+    fn record_initial_report(&self, state: &mut Grants, deadline: Option<u64>) -> Result<bool> {
         ensure!(!state.closed, "runtime authorization closed");
-        let Some(deadline) = deadline else {
-            // Temporarily missing (e.g., control-plane outage or lock contention):
-            // keep SessionGate alive (it fails closed once its current deadline
-            // expires) so the relay recovers automatically on the next fresh report.
-            return Ok(false);
-        };
-        if deadline <= now_ms() || state.report_deadline.is_some_and(|old| deadline < old) {
-            return Ok(false);
+        if state.report_ready {
+            return Ok(true);
         }
-        if state.report_deadline != Some(deadline) {
-            if let Err(err) = self.gate.set_report_deadline(deadline) {
-                if deadline <= now_ms() {
-                    return Ok(false);
-                }
-                return Err(err.into());
-            }
-            state.report_deadline = Some(deadline);
+        if deadline.is_some_and(|until| until > now_ms()) {
+            state.report_ready = true;
+            return Ok(true);
         }
-        Ok(true)
+        Ok(false)
     }
 
-    async fn refresh_report(&self, live: &ActrRef) -> Result<bool> {
-        // This deadline comes only from Hyper's verified live state, never the
-        // launcher control frame or an unverified Verifier response. Read it
-        // under this lock so concurrent refreshes cannot reorder reports.
+    async fn ensure_initial_report(&self, live: &ActrRef) -> Result<bool> {
+        // Confirm at least one verified startup `actr-state` report from Hyper's
+        // live state, never the launcher control frame or an unverified Verifier
+        // response. Once observed, runtime report hiccups never regress it.
         let mut state = self.grants.lock().await;
-        self.set_report(&mut state, live.verifier_state_deadline_ms())
+        self.record_initial_report(&mut state, live.verifier_state_deadline_ms())
     }
 
     async fn fence(&self) -> Result<()> {
         let mut state = self.grants.lock().await;
         state.closed = true;
-        state.fenced = true;
         state.pending.clear();
         self.gate.close()?;
         Ok(())
@@ -132,8 +119,8 @@ impl Authority {
     // separately reconstruct the assignment, lease, measurements and channel.
     async fn prove(&self, live: &ActrRef, req: &Value) -> Result<Value> {
         ensure!(
-            self.refresh_report(live).await?,
-            "missing live runtime report"
+            self.ensure_initial_report(live).await?,
+            "missing initial runtime report"
         );
         let x: [String; 24] = serde_json::from_value(req["context"].clone())?;
         let now = now_ms();
@@ -186,10 +173,6 @@ impl Authority {
         )
         .map_err(anyhow::Error::msg)?;
         let proof = live.compute_possession(&challenge).await?;
-        ensure!(
-            self.refresh_report(live).await?,
-            "missing live runtime report"
-        );
         self.grants.lock().await.remember(expected, now_ms())?;
         Ok(
             json!({"signature":hex::encode(proof.signature),"credential":hex::encode(proof.credential)}),
@@ -273,7 +256,7 @@ async fn client(socket: UnixStream, actor: ActrRef, authority: Arc<Authority>) -
         let reply = match op {
             "capabilities" => json!({"measured_rpc":true}),
             "identity" => {
-                if authority.refresh_report(&actor).await? {
+                if authority.ensure_initial_report(&actor).await? {
                     let credential = actor
                         .session_state()
                         .context("no active identity")?
@@ -287,8 +270,8 @@ async fn client(socket: UnixStream, actor: ActrRef, authority: Arc<Authority>) -
             "prove" => authority.prove(&actor, &value).await?,
             "authorize" => {
                 ensure!(
-                    authority.refresh_report(&actor).await?,
-                    "missing live runtime report"
+                    authority.ensure_initial_report(&actor).await?,
+                    "missing initial runtime report"
                 );
                 authority.authorize(&value).await?;
                 json!({"ok":true})
@@ -445,29 +428,11 @@ pub(super) async fn managed_service(
     .context(Stage("Guest initialization"))?;
     *shared.lock().await = Some(relay);
     // IPC startup permits identity proofs. Application RPCs require the
-    // live Runtime admission and the physical channel's Verifier ticket.
+    // startup Runtime admission and authenticated transport channel.
     tokio::select! {
-        result=serve_clients(control,actor,authority.clone())=>result,
-        result=monitor_report(actor,authority)=>result,
+        result=serve_clients(control,actor,authority)=>result,
         _=actor.wait_for_shutdown()=>bail!("managed Service stopped"),
         _=actor.clone().wait_for_ctrl_c_and_shutdown()=>Ok(()),
-    }
-}
-
-async fn monitor_report(actor: &ActrRef, authority: Arc<Authority>) -> Result<()> {
-    let mut interval = tokio::time::interval(Duration::from_millis(250));
-    loop {
-        interval.tick().await;
-        if let Err(error) = authority.refresh_report(actor).await {
-            let fenced = authority.grants.lock().await.fenced;
-            if fenced {
-                // The control task sends the fence acknowledgement before it
-                // shuts down the actor. Do not abort that task mid-reply.
-                actor.wait_for_shutdown().await;
-                return Ok(());
-            }
-            return Err(error);
-        }
     }
 }
 
@@ -524,9 +489,9 @@ mod tests {
         }
     }
 
-    async fn set_report(authority: &Authority, deadline: Option<u64>) -> Result<bool> {
+    async fn record_initial_report(authority: &Authority, deadline: Option<u64>) -> Result<bool> {
         let mut state = authority.grants.lock().await;
-        authority.set_report(&mut state, deadline)
+        authority.record_initial_report(&mut state, deadline)
     }
 
     fn request(
@@ -633,8 +598,9 @@ mod tests {
         let (bad_ctx, mut bad_signature) = request(&authority, &key, now, 3, ([17; 32], 9));
         bad_signature["signature"] = json!("00".repeat(64));
 
-        // Missing report fails closed.
-        assert!(!set_report(&authority, None).await?);
+        // Missing or expired initial report fails closed.
+        assert!(!record_initial_report(&authority, None).await?);
+        assert!(!record_initial_report(&authority, Some(now)).await?);
         assert!(
             authority
                 .grants
@@ -645,7 +611,7 @@ mod tests {
         );
         assert!(authority.authorize(&first_request).await.is_err());
 
-        assert!(set_report(&authority, Some(now + 90_000)).await?);
+        assert!(record_initial_report(&authority, Some(now + 90_000)).await?);
         {
             let mut grants = authority.grants.lock().await;
             grants.remember(bad_ctx, now)?;
@@ -663,7 +629,11 @@ mod tests {
 
         authority.fence().await?;
         authority.fence().await?;
-        assert!(set_report(&authority, Some(now + 120_000)).await.is_err());
+        assert!(
+            record_initial_report(&authority, Some(now + 120_000))
+                .await
+                .is_err()
+        );
         let (after_close, req) = request(&authority, &key, now, 5, ([17; 32], 9));
         assert!(
             authority
@@ -678,23 +648,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn report_outage_or_regression_keeps_authority_alive_until_explicit_fence() -> Result<()>
-    {
+    async fn initial_report_readiness_survives_subsequent_outage_or_regression_until_fence()
+    -> Result<()> {
         let key = SigningKey::from_bytes(&[34; 32]);
         let now = now_ms();
         let auth = authority(&key);
-        assert!(set_report(&auth, Some(now + 60_000)).await?);
-        assert!(set_report(&auth, Some(now + 60_000)).await?);
-        assert!(set_report(&auth, Some(now + 90_000)).await?);
-        // Temporary missing, expired, or regressed reports do not permanently close.
-        assert!(!set_report(&auth, None).await?);
-        assert!(!set_report(&auth, Some(now)).await?);
-        assert!(!set_report(&auth, Some(now + 30_000)).await?);
-        // Fresh report recovers seamlessly.
-        assert!(set_report(&auth, Some(now + 120_000)).await?);
-        // Explicit fence permanently closes.
+        // Before the first valid report, missing or expired deadlines stay unready.
+        assert!(!record_initial_report(&auth, None).await?);
+        assert!(!record_initial_report(&auth, Some(now)).await?);
+        assert!(!record_initial_report(&auth, Some(now.saturating_sub(1))).await?);
+
+        // Once the initial actr-state report succeeds, readiness is latched.
+        assert!(record_initial_report(&auth, Some(now + 60_000)).await?);
+
+        // Subsequent missing, expired, or regressed report deadlines never affect readiness.
+        assert!(record_initial_report(&auth, None).await?);
+        assert!(record_initial_report(&auth, Some(now)).await?);
+        assert!(record_initial_report(&auth, Some(now.saturating_sub(1_000))).await?);
+        assert!(record_initial_report(&auth, Some(now + 30_000)).await?);
+        assert!(record_initial_report(&auth, Some(now + 120_000)).await?);
+
+        // Explicit fence permanently closes authority readiness.
         auth.fence().await?;
-        assert!(set_report(&auth, Some(now + 180_000)).await.is_err());
+        assert!(record_initial_report(&auth, None).await.is_err());
+        assert!(
+            record_initial_report(&auth, Some(now + 180_000))
+                .await
+                .is_err()
+        );
         Ok(())
     }
 }

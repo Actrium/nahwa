@@ -222,7 +222,7 @@ impl MessageDispatcher for Dispatch {
         // Only a short IPC request/reply occupies this lock. The Guest
         // owns concurrent generation and the engine's batching strategy.
         let mut lock = service.relay.lock().await;
-        let mut guest = lock
+        let guest = lock
             .take()
             .ok_or_else(|| ActrError::Unavailable("Guest unavailable".into()))?;
         let reply = guest.dispatch_authenticated(env, ctx).await;
