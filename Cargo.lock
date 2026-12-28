@@ -3702,24 +3702,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nahwa-asp-agent"
-version = "0.1.0"
-dependencies = [
- "actr-protocol",
- "anyhow",
- "asp-agent",
- "asp-protocol",
- "clap",
- "nahwa-launcher",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
- "uuid",
-]
-
-[[package]]
 name = "nahwa-evidence"
 version = "0.1.0"
 dependencies = [
