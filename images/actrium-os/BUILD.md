@@ -155,9 +155,11 @@ role separation, device prerequisites and offline defaults.
 `actrium-h20.service` is conditional on the TDX device.
 `actrium-provision.service` requires the local check and runs after the
 hardware probe. A guest without bootstrap data stays offline. The
-[Fresh ASP profile](PROVISIONING.md) binds the network policy, trust
-anchors, resource limits and installed tool digests across instances.
-The instance supplies its ASP endpoint and invitation through metadata.
+[Fresh ASP profile](PROVISIONING.md) binds the network policy, resource
+limits and installed tool digests. The default builder generates this
+profile without provider credentials. Trusted instance User Data supplies
+the ASP HTTPS endpoint, public server CA and invitation. Enrollment and
+renewal return the Agent certificate and public issuer.
 
 The Agent registers under `/run/actrium/registration` with no storage
 or workload profiles. Separate ASP authorization and explicit activation

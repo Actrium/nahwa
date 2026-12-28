@@ -103,7 +103,8 @@ CASES = {
     "empty": (b"", "unenrolled", None),
     "legacy": (b'{"format":"actrium.bootstrap/1","payload":"AA=="}',
                "denied", "fresh-registration"),
-    "invalid-fresh": (b'{"format":"actrium.fresh-asp-bootstrap/1","invitation":"invalid","provider":"asp.example"}',
+    "invalid-fresh": (b'{"format":"actrium.fresh-asp-bootstrap/2","invitation":"invalid",'
+                      b'"asp_url":"https://asp.example","ca_pem":"invalid"}',
                       "denied", "fresh-registration"),
     "no-token": (b"", "denied", "metadata"),
 }

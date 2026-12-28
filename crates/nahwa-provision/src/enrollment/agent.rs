@@ -1,5 +1,5 @@
 //! The Agent owns its private key and uses the SDK enrollment protocol.
-//! Persist only the pool pin after validating the returned client identity.
+//! Pin the pool, Agent key and confirmed issuer independently of Agent-owned state.
 use super::*;
 use install::{directory, exact, exists, identity, read};
 use std::{
@@ -17,6 +17,7 @@ const SSL: &str = "/usr/bin/openssl";
 struct Issued {
     pool_id: Uuid,
     certificate: String,
+    agent_ca_pem: String,
 }
 
 // OpenSSL 3.0 cannot load the PKCS#8 v2 keys emitted by the pinned Agent.
@@ -74,7 +75,10 @@ fn credential_snapshot(
         return Ok(None);
     }
     let issued: Issued = serde_json::from_slice(&read(&record, owner, 0o600, 32768)?)?;
-    ensure!(!issued.pool_id.is_nil(), "invalid pool identity");
+    ensure!(
+        !issued.pool_id.is_nil() && !issued.pool_id.is_max(),
+        "invalid pool identity"
+    );
     single_certificate(&issued.certificate)?;
     if !has_invitation || exists(&pinned)? {
         exact(
@@ -85,16 +89,32 @@ fn credential_snapshot(
             false,
         )?;
     }
-    let ca = root.join("control/agent-ca.pem");
+    // The Agent owns its state. Verify a candidate issuer in a private file
+    // before confirming it independently over the pinned ASP connection.
+    check_ca(&issued.agent_ca_pem)?;
+    let control = root.join("control");
+    let mut candidate = tempfile::NamedTempFile::new_in(&control)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        candidate
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    candidate.write_all(issued.agent_ca_pem.as_bytes())?;
     let cert = issued.certificate.as_bytes();
     let args = [
         "verify",
         "-no-CApath",
         "-no-CAstore",
+        "-partial_chain",
         "-purpose",
         "sslclient",
         "-CAfile",
-        ca.to_str().context("invalid credential path")?,
+        candidate
+            .path()
+            .to_str()
+            .context("invalid credential path")?,
     ];
     checked(SSL, &args, cert)?;
     let subject = checked(
@@ -110,11 +130,44 @@ fn credential_snapshot(
         subject == format!("subject=CN={}\n", issued.pool_id).as_bytes() && public == actual,
         "mismatched Agent credentials"
     );
+    let ca = control.join("agent-ca.pem");
+    let pin = control.join("agent-spki.sha256");
+    let digest = Sha256::digest(&actual);
+    let pinned_key = exists(&pin)?;
+    if pinned_key {
+        exact(&pin, &digest, 0o600, 0, false)?;
+    }
+    let same_issuer =
+        exists(&ca)? && read(&ca, (0, 0), 0o600, 16384)? == issued.agent_ca_pem.as_bytes();
+    if !same_issuer || !pinned_key {
+        // The issuer in Agent-owned state cannot authenticate itself. Keep
+        // the previous root-owned pins until ASP accepts this exact leaf.
+        #[cfg(target_os = "linux")]
+        {
+            crate::fresh::confirm_agent(root, issued.pool_id, &client_identity(&key, cert)?)?;
+            exact(&pin, &digest, 0o600, 0, true)?;
+            candidate.as_file().sync_all()?;
+            candidate.persist(&ca)?;
+            File::open(&control)?.sync_all()?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("Agent issuer confirmation requires Linux");
+    }
     Ok(Some(CredentialSnapshot {
         issued,
         key,
         spki: actual,
     }))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn pool_identity(root: &Path, owner: (u32, u32)) -> Result<(Uuid, [u8; 32])> {
+    let snapshot =
+        credential_snapshot(root, owner, false)?.context("missing current pool identity")?;
+    Ok((
+        snapshot.issued.pool_id,
+        Sha256::digest(snapshot.spki).into(),
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -124,18 +177,24 @@ pub(super) fn tls_identity(
 ) -> Result<(Uuid, [u8; 32], reqwest::Identity)> {
     let snapshot =
         credential_snapshot(root, owner, false)?.context("missing current pool identity")?;
-    let mut bundle = snapshot.key;
-    if !bundle.ends_with(b"\n") {
-        bundle.push(b'\n');
-    }
-    bundle.extend_from_slice(snapshot.issued.certificate.as_bytes());
-    let identity = reqwest::Identity::from_pem(&bundle)?;
-    bundle.fill(0);
+    let identity = client_identity(&snapshot.key, snapshot.issued.certificate.as_bytes())?;
     Ok((
         snapshot.issued.pool_id,
         Sha256::digest(&snapshot.spki).into(),
         identity,
     ))
+}
+
+#[cfg(target_os = "linux")]
+fn client_identity(key: &[u8], certificate: &[u8]) -> Result<reqwest::Identity> {
+    let mut bundle = key.to_vec();
+    if !bundle.ends_with(b"\n") {
+        bundle.push(b'\n');
+    }
+    bundle.extend_from_slice(certificate);
+    let identity = reqwest::Identity::from_pem(&bundle);
+    bundle.fill(0);
+    Ok(identity?)
 }
 
 #[cfg(target_os = "linux")]
@@ -157,7 +216,7 @@ fn migrate_between(
     owner: (u32, u32),
     expected_pool: Uuid,
     expected_agent: &[u8; 32],
-    expected_ca: &[u8],
+    server_ca: &[u8],
 ) -> Result<()> {
     ensure!(
         source != target && !expected_pool.is_nil() && *expected_agent != [0; 32],
@@ -167,8 +226,8 @@ fn migrate_between(
     identity_directories(target, owner)?;
     for root in [source, target] {
         ensure!(
-            read(&root.join("control/agent-ca.pem"), (0, 0), 0o600, 16384)? == expected_ca,
-            "agent CA differs from the approved enrollment"
+            read(&root.join("agent/asp-ca.pem"), (0, owner.1), 0o640, 16384)? == server_ca,
+            "ASP server CA differs from the approved enrollment"
         );
     }
     ensure!(
@@ -197,7 +256,10 @@ fn migrate_between(
         source_pool == expected_pool.to_string().as_bytes(),
         "source pool pin changed"
     );
-    let files: [(&str, &[u8], (u32, u32)); 3] = [
+    let issuer = read(&source.join("control/agent-ca.pem"), (0, 0), 0o600, 16384)?;
+    let files: [(&str, &[u8], (u32, u32)); 5] = [
+        ("control/agent-ca.pem", &issuer, (0, 0)),
+        ("control/agent-spki.sha256", expected_agent, (0, 0)),
         ("agent/state/agent-key.pem", &source_key, owner),
         ("agent/state/agent-enrollment.json", &source_record, owner),
         ("control/pool.id", &source_pool, (0, 0)),
@@ -267,7 +329,7 @@ pub(super) fn migrate_credentials(
         owner,
         expected_pool,
         expected_agent,
-        e.agent_ca_pem.as_bytes(),
+        e.ca_pem.as_bytes(),
     )?;
     // A partially copied identity remains unsealed and can only be resumed
     // after the same ASP binding and destination files are rechecked.
@@ -524,6 +586,70 @@ pub(super) fn start(e: &Enrollment, root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, target_os = "linux"))]
+fn test_credentials(id: Uuid) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let dir = tempfile::tempdir()?;
+    let key_path = dir.path().join("signer");
+    let issuer_path = dir.path().join("issuer");
+    let ext_path = dir.path().join("extensions");
+    let key = checked(SSL, &["genpkey", "-algorithm", "ED25519"], &[])?;
+    let signer = checked(SSL, &["genpkey", "-algorithm", "ED25519"], &[])?;
+    let issuer = checked(
+        SSL,
+        &[
+            "req",
+            "-new",
+            "-x509",
+            "-days",
+            "1",
+            "-key",
+            "/dev/stdin",
+            "-subj",
+            "/CN=Fixture Issuer",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+        ],
+        &signer,
+    )?;
+    fs::write(&key_path, signer)?;
+    fs::write(&issuer_path, &issuer)?;
+    fs::write(
+        &ext_path,
+        "basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n",
+    )?;
+    let csr = checked(
+        SSL,
+        &[
+            "req",
+            "-new",
+            "-key",
+            "/dev/stdin",
+            "-subj",
+            &format!("/CN={id}"),
+        ],
+        &key,
+    )?;
+    let leaf = checked(
+        SSL,
+        &[
+            "x509",
+            "-req",
+            "-days",
+            "1",
+            "-set_serial",
+            "1",
+            "-CA",
+            issuer_path.to_str().unwrap(),
+            "-CAkey",
+            key_path.to_str().unwrap(),
+            "-extfile",
+            ext_path.to_str().unwrap(),
+        ],
+        &csr,
+    )?;
+    Ok((key, leaf, issuer))
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn migration_copies_only_the_authorized_pool_identity_without_replacement() -> Result<()> {
@@ -540,24 +666,7 @@ fn migration_copies_only_the_authorized_pool_identity_without_replacement() -> R
     let resumed = base.join("resumed");
     let owner = (0, 0);
     let id = Uuid::new_v4();
-    let key = checked(SSL, &["genpkey", "-algorithm", "ED25519"], &[])?;
-    let cert = checked(
-        SSL,
-        &[
-            "req",
-            "-new",
-            "-x509",
-            "-days",
-            "1",
-            "-key",
-            "/dev/stdin",
-            "-subj",
-            &format!("/CN={id}"),
-            "-addext",
-            "extendedKeyUsage=clientAuth",
-        ],
-        &key,
-    )?;
+    let (key, cert, issuer) = test_credentials(id)?;
     for root in [&source, &target, &alternate, &resumed] {
         fs::create_dir(root)?;
         fs::set_permissions(root, fs::Permissions::from_mode(0o711))?;
@@ -565,14 +674,25 @@ fn migration_copies_only_the_authorized_pool_identity_without_replacement() -> R
             fs::create_dir(root.join(name))?;
             fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode))?;
         }
-        fs::write(root.join("control/agent-ca.pem"), &cert)?;
+        exact(&root.join("agent/asp-ca.pem"), &cert, 0o640, 0, true)?;
+        if root != &source {
+            continue;
+        }
+        exact(
+            &root.join("control/agent-spki.sha256"),
+            &Sha256::digest(agent_public_key(&key)?),
+            0o600,
+            0,
+            true,
+        )?;
+        fs::write(root.join("control/agent-ca.pem"), &issuer)?;
         fs::set_permissions(
             root.join("control/agent-ca.pem"),
             fs::Permissions::from_mode(0o600),
         )?;
     }
     let record = serde_json::to_vec(&serde_json::json!({
-        "pool_id": id, "certificate": std::str::from_utf8(&cert)?
+        "pool_id": id, "certificate": std::str::from_utf8(&cert)?, "agent_ca_pem": std::str::from_utf8(&issuer)?
     }))?;
     let pinned_pool = id.to_string();
     for (name, data) in [
@@ -591,7 +711,7 @@ fn migration_copies_only_the_authorized_pool_identity_without_replacement() -> R
     fs::write(&target_ca, b"wrong CA")?;
     assert!(migrate_between(&source, &target, owner, id, &digest, &cert).is_err());
     assert!(!target.join("agent/state/agent-key.pem").exists());
-    fs::write(&target_ca, &cert)?;
+    fs::remove_file(&target_ca)?;
 
     let conflict = target.join("agent/state/agent-enrollment.json");
     fs::write(&conflict, b"preserve")?;
@@ -609,6 +729,8 @@ fn migration_copies_only_the_authorized_pool_identity_without_replacement() -> R
         record
     );
     assert_eq!(credentials(&target, owner, false)?, Some(id));
+    assert_eq!(fs::read(&target_ca)?, issuer);
+    assert_eq!(fs::read(target.join("control/agent-spki.sha256"))?, digest);
 
     let partial_key = resumed.join("agent/state/agent-key.pem");
     fs::write(&partial_key, &key)?;
@@ -637,24 +759,7 @@ fn certificate_must_match_the_trusted_issuer_pool_and_agent_key() -> Result<()> 
     assert!(credentials(&root, owner, false).is_err());
     assert_eq!(credentials(&root, owner, true)?, None);
     let id = Uuid::new_v4();
-    let key = checked(SSL, &["genpkey", "-algorithm", "ED25519"], &[])?;
-    let cert = checked(
-        SSL,
-        &[
-            "req",
-            "-new",
-            "-x509",
-            "-days",
-            "1",
-            "-key",
-            "/dev/stdin",
-            "-subj",
-            &format!("/CN={id}"),
-            "-addext",
-            "extendedKeyUsage=clientAuth",
-        ],
-        &key,
-    )?;
+    let (key, cert, issuer) = test_credentials(id)?;
     let raw = checked(SSL, &["x509", "-outform", "DER"], &cert)?;
     let appended = STANDARD.encode(raw.repeat(2));
     let mut joined = String::from("-----BEGIN CERTIFICATE-----\n");
@@ -672,23 +777,40 @@ fn certificate_must_match_the_trusted_issuer_pool_and_agent_key() -> Result<()> 
         Ok(())
     };
     let enrollment = |id: Uuid| -> Result<()> {
-        let body = serde_json::json!({"pool_id":id,"certificate":std::str::from_utf8(&cert)?});
+        let body = serde_json::json!({"pool_id":id,"certificate":std::str::from_utf8(&cert)?,
+            "agent_ca_pem":std::str::from_utf8(&issuer)?});
         save("agent-enrollment.json", &serde_json::to_vec(&body)?)
     };
     save("agent-key.pem", &key)?;
     enrollment(id)?;
     assert!(credentials(&root, owner, true).is_err());
-    fs::write(root.join("control/agent-ca.pem"), &cert)?;
+    if owner != (0, 0) {
+        return Ok(());
+    }
+    exact(&root.join("control/agent-ca.pem"), &issuer, 0o600, 0, true)?;
+    exact(
+        &root.join("control/agent-spki.sha256"),
+        &Sha256::digest(agent_public_key(&key)?),
+        0o600,
+        0,
+        true,
+    )?;
     assert_eq!(credentials(&root, owner, true)?, Some(id));
     assert!(credentials(&root, owner, false).is_err());
-    if owner == (0, 0) {
-        let pin = root.join("control/pool.id");
-        exact(&pin, id.to_string().as_bytes(), 0o600, 0, true)?;
-        assert_eq!(credentials(&root, owner, false)?, Some(id));
-        fs::write(&pin, Uuid::new_v4().to_string())?;
-        assert!(credentials(&root, owner, false).is_err());
-        fs::remove_file(&pin)?;
-    }
+    let pin = root.join("control/pool.id");
+    exact(&pin, id.to_string().as_bytes(), 0o600, 0, true)?;
+    assert_eq!(credentials(&root, owner, false)?, Some(id));
+    fs::write(&pin, Uuid::new_v4().to_string())?;
+    assert!(credentials(&root, owner, false).is_err());
+    fs::remove_file(&pin)?;
+    // An issuer change from writable state without ASP confirmation cannot replace the pin.
+    let mut alternate = String::from_utf8(issuer.clone())?;
+    alternate = alternate.replace('\n', "\r\n");
+    let body = serde_json::json!({"pool_id":id,"certificate":std::str::from_utf8(&cert)?,
+        "agent_ca_pem":alternate});
+    save("agent-enrollment.json", &serde_json::to_vec(&body)?)?;
+    assert!(credentials(&root, owner, true).is_err());
+    assert_eq!(fs::read(root.join("control/agent-ca.pem"))?, issuer);
     enrollment(Uuid::new_v4())?;
     assert!(credentials(&root, owner, true).is_err());
     enrollment(id)?;

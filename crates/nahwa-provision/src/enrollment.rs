@@ -50,7 +50,6 @@ pub(super) struct Enrollment {
     pub provider: String,
     pub port: u16,
     pub ca_pem: String,
-    pub agent_ca_pem: String,
     pub cpu_millis: u64,
     pub memory_bytes: u64,
     pub storage_bytes: u64,
@@ -125,7 +124,8 @@ fn single_certificate(pem: &str) -> Result<()> {
 impl Enrollment {
     pub(super) fn binding(&self) -> Result<[u8; 32]> {
         let bytes = serde_json::to_vec(&(
-            "nahwa.pool-enrollment/1",
+            "nahwa.pool-enrollment/2",
+            hex::encode(Sha256::digest(self.ca_pem.as_bytes())),
             hex::encode(self.registration_profile),
             &self.provider,
             self.port,
@@ -140,10 +140,7 @@ impl Enrollment {
             !self.service.is_max() && self.storage_bytes > 0 && self.invitation.is_none()
         };
         ensure!(
-            valid_phase
-                && self.registration_profile != [0; 32]
-                && certificate(&self.ca_pem)
-                && certificate(&self.agent_ca_pem),
+            valid_phase && self.registration_profile != [0; 32] && certificate(&self.ca_pem),
             "invalid enrollment material"
         );
         ensure!(
@@ -256,20 +253,32 @@ fn checked(program: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+fn check_ca(ca: &str) -> Result<()> {
+    single_certificate(ca)?;
+    checked(
+        "/usr/bin/openssl",
+        &["x509", "-noout", "-checkend", "0"],
+        ca.as_bytes(),
+    )?;
+    let extensions = checked(
+        "/usr/bin/openssl",
+        &["x509", "-noout", "-ext", "basicConstraints"],
+        ca.as_bytes(),
+    )?;
+    ensure!(
+        std::str::from_utf8(&extensions)?.contains("CA:TRUE"),
+        "expected a public CA certificate"
+    );
+    Ok(())
+}
+
 fn authority(e: &Enrollment) -> Result<()> {
     e.validate()?;
     ensure!(
         rustix::process::geteuid().is_root() && rustix::process::getegid().is_root(),
         "provisioning requires root"
     );
-    for ca in [&e.ca_pem, &e.agent_ca_pem] {
-        single_certificate(ca)?;
-        checked(
-            "/usr/bin/openssl",
-            &["x509", "-noout", "-checkend", "0"],
-            ca.as_bytes(),
-        )?;
-    }
+    check_ca(&e.ca_pem)?;
     Ok(())
 }
 
@@ -349,16 +358,7 @@ pub(super) fn registered_pool() -> Result<(Uuid, [u8; 32])> {
         &["is-active", "--quiet", "actr-asp-agent.service"],
         &[],
     )?;
-    pool_identity(root)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn pool_identity(root: &Path) -> Result<(Uuid, [u8; 32])> {
-    let owner = install::identity("asp-agent")?;
-    let pool = agent::credentials(root, owner, false)?.context("missing current pool identity")?;
-    let key = install::read(&root.join("agent/state/agent-key.pem"), owner, 0o600, 8192)?;
-    let public = agent::agent_public_key(&key)?;
-    Ok((pool, Sha256::digest(public).into()))
+    agent::pool_identity(root, install::identity("asp-agent")?)
 }
 
 #[cfg(target_os = "linux")]
@@ -372,7 +372,7 @@ pub(super) fn read_fresh_volume_binding(root: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn read_fresh_endpoint(root: &Path) -> Result<(String, u16)> {
+pub(super) fn read_fresh_endpoint(root: &Path) -> Result<(String, u16, String)> {
     let agent = install::identity("asp-agent")?;
     let raw = install::read(&root.join("agent/provider"), (0, agent.1), 0o640, 255)?;
     let provider = String::from_utf8(raw)?.trim().to_owned();
@@ -385,7 +385,22 @@ pub(super) fn read_fresh_endpoint(root: &Path) -> Result<(String, u16)> {
         .context("missing enrolled ASP URL")?;
     let port = crate::asp_endpoint::validate_asp_url_for_domain(asp_url, &provider)
         .map_err(anyhow::Error::msg)?;
-    Ok((provider, port))
+    let ca_pem = String::from_utf8(install::read(
+        &root.join("agent/asp-ca.pem"),
+        (0, agent.1),
+        0o640,
+        16384,
+    )?)?;
+    check_ca(&ca_pem)?;
+    if root != Path::new(LIMITED) {
+        let original = read_fresh_endpoint(Path::new(LIMITED))?;
+        ensure!(
+            (provider, port, ca_pem) == original,
+            "ASP endpoint or server CA changed during migration"
+        );
+        return Ok(original);
+    }
+    Ok((provider, port, ca_pem))
 }
 
 #[cfg(target_os = "linux")]

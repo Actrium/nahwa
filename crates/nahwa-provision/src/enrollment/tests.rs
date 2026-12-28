@@ -15,8 +15,7 @@ pub(super) fn enrollment() -> Enrollment {
         service: Uuid::nil(),
         provider: "pool.example".into(),
         port: 8443,
-        ca_pem: certificate.clone(),
-        agent_ca_pem: certificate,
+        ca_pem: certificate,
         invitation: Some("cd".repeat(32)),
         cpu_millis: 1000,
         memory_bytes: 1 << 30,
@@ -115,6 +114,9 @@ fn registration_and_volume_activation_are_distinct() -> Result<()> {
     let mut e = enrollment();
     e.validate()?;
     let binding = e.binding()?;
+    let mut changed = enrollment();
+    changed.ca_pem = changed.ca_pem.replace("YQ==", "Yg==");
+    assert_ne!(binding, changed.binding()?);
     e.port = 18453;
     assert_ne!(binding, e.binding()?);
     e.port = 8443;

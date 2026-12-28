@@ -1,54 +1,80 @@
 # Fresh ASP enrollment on Actrium OS
 
-Use the same measured OS and Runtime for CVMs that share a trust profile.
-The image carries the public trust anchors and tool pins. Each new CVM
-registers its own Agent with ASP. ASP approves a volume separately and
-checks the current operation before a workload can start.
+A single measured image can register CVMs with different ASPs. The
+instance owner must authenticate and protect the User Data delivery
+channel. Anyone who can replace that data could choose a different ASP
+and HTTPS trust root. A metadata access token alone cannot establish the
+owner's intent.
 
 ## Build the reusable image
 
-Follow the [builder procedure](dev/PRERELEASE.md). For enrollment, compile
-`nahwa-provision` with the approved metadata protocol constants and supply
-`fresh-asp-profile.json` in the build key directory. Review its SHA-256 in
-the inspection output. Use canonical, sorted ASCII JSON with one trailing
-LF, up to 16 KiB. The [staging code](dev/stage.py) checks these fields.
+The [builder](dev/PRERELEASE.md) compiles the metadata protocol constants
+into `nahwa-provision`. During assembly it generates
+`/etc/actrium/fresh-asp-profile.json` from installed components.
+The default `actrium.fresh-asp-profile/2` uses one automatically selected
+NIC, DHCPv4 DNS and NTP, guest CPU parallelism and Linux `MemTotal`.
+Registration requires a synchronized clock. If the network does not
+supply DNS or NTP, specify reviewed unicast IPv4 addresses in the
+measured network policy.
 
-| Field | Purpose |
-| --- | --- |
-| `format` | `actrium.fresh-asp-profile/1` |
-| `port` | Default ASP port for a bare provider domain |
-| `ca_pem`, `agent_ca_pem` | Single public certificates for the ASP server and issued Agent identities |
-| `cpu_millis`, `memory_bytes` | Positive resource limits for the pool |
-| `network` | `mac`, `dns` and `ntp`. Use `auto` for the MAC on a reusable single-NIC image and IPv4 addresses for DNS and NTP. |
-| `tools` | SHA-256 pins for all eleven `PROVISION_TOOLS` entries across the installed root and Runtime |
+An optional `fresh-asp-profile.json` in the build key directory overrides
+these shared settings. Use canonical sorted ASCII JSON with a trailing LF
+and at most 16 KiB. The [staging code](dev/stage.py) requires exactly
+`format`, `cpu_millis`, `memory_bytes`, `network` and `tools`. A null
+resource limit selects guest discovery. Positive integers set explicit
+budgets. The `network` object has `mac`, `dns` and `ntp`. Use `auto`
+for a single NIC and null for each DHCP-provided address. All eleven
+`PROVISION_TOOLS` digests must match the installed OS and Runtime.
 
-The verified root contains the profile and `/etc/actrium/provision-trust.json`.
-The latter binds the profile digest and installed tools. The signed release
-commits to the trust manifest. Cross-check the [independent verifier baseline](../../docs/measured-boot.md#provisioning-capable-release-baselines).
-An image without this pair supports offline, unenrolled boots only. Never
-embed an invitation, ASP URL, pool, deployment, private key or disk identity.
+The signed release commits to `/etc/actrium/provision-trust.json`, which
+binds the shared profile digest and tool pins. Check both files against
+the verified readback and the [independent verifier baseline](../../docs/measured-boot.md#provisioning-capable-release-baselines).
+Neither CA, the provider, invitations, pool credentials, deployment
+approvals nor disk identities belong in the image.
 
 ## Supply instance metadata
 
-Supply the exact user-data bytes through the configured metadata service.
-The guest obtains a short-lived token before requesting user data. A 404
-for user data, an empty response or blank content leaves the guest
-`unenrolled`. Token, transport and validation failures deny provisioning.
-The obsolete `actrium-config` partition and legacy envelopes are rejected.
-
-Use compact JSON, at most 32 KiB, in the field order below with no trailing
-newline. Replace the placeholder privately with a nonzero, 64-character
-lowercase hexadecimal invitation issued by ASP for this registration.
+Deliver a JSON object of at most 32 KiB through the trusted metadata
+service. Replace the placeholders privately. The invitation must be
+64 lowercase hexadecimal characters and nonzero. Supply exactly one
+public ASP HTTPS CA certificate as a PEM string with escaped line breaks.
 
 ```json
-{"asp_url":"https://asp.example:8443/","format":"actrium.fresh-asp-bootstrap/1","invitation":"<invitation>"}
+{
+  "format": "actrium.fresh-asp-bootstrap/2",
+  "asp_url": "https://asp.example:18453/",
+  "invitation": "<one-time invitation>",
+  "ca_pem": "-----BEGIN CERTIFICATE-----\n<base64 public certificate>\n-----END CERTIFICATE-----\n"
+}
 ```
 
-Alternatively use `format`, `invitation` and `provider` in that order.
-A bare provider domain uses the measured port. An HTTPS URL defaults to
-443 and must have only a domain, optional port and optional trailing slash.
-Exactly one of `asp_url` and `provider` is required. Keep the invitation
-out of images, command lines, logs and release exports.
+`asp_url` must use HTTPS and a DNS domain with an optional port and
+trailing slash. The default port is 443. Version 1, `provider`, an
+injected `agent_ca_pem`, duplicate or unknown fields and legacy
+configuration disks are rejected. Keep invitations out of logs, command
+lines, images and release exports. Never transmit either CA private key.
+
+A missing NIC, a user-data 404, empty response or blank content leaves
+the guest `unenrolled`. Token, transport or validation errors deny
+provisioning. The Agent validates the HTTPS server chain and domain
+against only `ca_pem` before sending the invitation and its CSR.
+The same server CA and endpoint remain pinned for mTLS after activation.
+
+## Agent identity and rotation
+
+The Agent creates its private key inside the CVM. ASP returns `pool_id`,
+`certificate` and `agent_ca_pem` together on enrollment and renewal.
+The Agent validates and atomically saves the record. The provisioner
+checks the client chain, validity, pool common name and local key.
+Before accepting an initial or changed issuer from Agent-owned state,
+it confirms the matching client certificate over mTLS with
+`GET /v1/agent/{id}/identity`. The issuer and public key digest are
+pinned under the root-owned control directory.
+
+For rotation the ASP listener must trust the old and new Agent CAs during
+the transition. Renewal must preserve the pool and Agent key. Failed
+confirmation leaves the previous issuer pin intact. Replacing the ASP
+HTTPS root requires trusted new User Data and a fresh enrollment.
 
 ## Service units
 

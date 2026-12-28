@@ -254,12 +254,9 @@ def authenticate(work, tag, hashes):
                 "invalid signed input inventory")
         trust_field = "provision_trust_sha256"
         trust_path = "etc/actrium/provision-trust.json"
-        release_has_trust = trust_field in release
-        require(release_has_trust == (trust_path in inputs["os"]), "incomplete provision trust commitment")
-        if release_has_trust:
-            trust = release[trust_field]
-            require(valid_hash(trust, 256) and inputs["os"][trust_path] == trust,
-                    "invalid provision trust commitment")
+        trust = release.get(trust_field)
+        require(valid_hash(trust, 256) and inputs["os"].get(trust_path) == trust,
+                "invalid provision trust commitment")
         for field, name in (("uki_sha256", "boot/BOOTX64.EFI"),
                             ("cmdline_sha256", "boot/cmdline.txt"),
                             ("initrd_sha256", "boot/initramfs.cpio.gz"),
@@ -282,13 +279,9 @@ def authenticate(work, tag, hashes):
             "boot_reference": boot,
         }
         fresh_profile_path = "etc/actrium/fresh-asp-profile.json"
-        has_fresh_profile = fresh_profile_path in inputs["os"]
-        require(has_fresh_profile == release_has_trust, "incomplete Fresh ASP trust commitment")
-        if has_fresh_profile:
-            require(valid_hash(inputs["os"][fresh_profile_path], 256),
-                    "invalid fresh ASP profile commitment")
-        if release_has_trust:
-            data[trust_field] = trust
+        require(valid_hash(inputs["os"].get(fresh_profile_path), 256),
+                "invalid fresh ASP profile commitment")
+        data[trust_field] = trust
         require(all(valid_hash(data[n], 256) for n in (
             "os_release_sha256", "image_sha256", "rootfs_verity_sha256", "runtime_manifest_sha256",
             "runtime_binary_sha256", "runtime_squashfs_sha256", "runtime_verity_tree_sha256",

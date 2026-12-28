@@ -1,5 +1,5 @@
 //! Privileged fresh-boot requests to the measured ASP mTLS authority.
-use super::{Profile, load};
+use super::load;
 use crate::enrollment::{self, Enrollment};
 use anyhow::{Context, Result, ensure};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -99,8 +99,39 @@ fn nonce() -> Result<[u8; 32]> {
     Ok(value)
 }
 
+fn client(ca_pem: &str, identity: &reqwest::Identity) -> Result<reqwest::Client> {
+    let certificates = reqwest::Certificate::from_pem_bundle(ca_pem.as_bytes())?;
+    ensure!(certificates.len() == 1, "invalid ASP server CA");
+    Ok(reqwest::Client::builder()
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(certificates[0].clone())
+        .identity(identity.clone())
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?)
+}
+
+pub(crate) fn confirm_agent(root: &Path, pool: Uuid, tls: &reqwest::Identity) -> Result<()> {
+    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(root)?;
+    let url = format!("https://{provider}:{port}/v1/agent/{pool}/identity");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let response = client(&ca_pem, tls)?.get(url).send().await?;
+            ensure!(
+                response.status() == reqwest::StatusCode::NO_CONTENT,
+                "ASP did not confirm the Agent identity"
+            );
+            Ok(())
+        })
+}
+
 fn request_with_options(
-    profile: &Profile,
+    ca_pem: &str,
     provider: &str,
     port: u16,
     identity: &BootIdentity,
@@ -108,8 +139,6 @@ fn request_with_options(
     query: &Value,
     check_query: bool,
 ) -> Result<Value> {
-    let certificates = reqwest::Certificate::from_pem_bundle(profile.ca_pem.as_bytes())?;
-    ensure!(certificates.len() == 1, "invalid measured ASP trust anchor");
     let url = format!(
         "https://{provider}:{port}/v1/agent/{}/{path}",
         identity.pool
@@ -118,16 +147,7 @@ fn request_with_options(
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let client = reqwest::Client::builder()
-            .use_rustls_tls()
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(certificates[0].clone())
-            .identity(identity.tls.clone())
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()?;
+        let client = client(ca_pem, &identity.tls)?;
         let response = client
             .post(url)
             .header("Content-Type", "application/json")
@@ -171,23 +191,23 @@ fn request_with_options(
 }
 
 fn request(
-    profile: &Profile,
+    ca_pem: &str,
     provider: &str,
     port: u16,
     identity: &BootIdentity,
     path: &str,
     query: &Value,
 ) -> Result<Value> {
-    request_with_options(profile, provider, port, identity, path, query, true)
+    request_with_options(ca_pem, provider, port, identity, path, query, true)
 }
 
 pub(crate) fn activate_volume() -> Result<()> {
     let profile = load()?.context("missing measured fresh ASP profile")?;
     let registration = Path::new(REGISTRATION);
-    let (provider, port) = enrollment::read_fresh_endpoint(registration)?;
+    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(registration)?;
     let identity = local_identity(registration)?;
     let query = json!({"rootfs_sha256":identity.rootfs,"host_identity_sha256":identity.host,"nonce":nonce()?});
-    let approval = request(&profile, &provider, port, &identity, "fresh-volume", &query)?;
+    let approval = request(&ca_pem, &provider, port, &identity, "fresh-volume", &query)?;
     let binding: Binding = serde_json::from_value(approval["binding"].clone())?;
     ensure!(
         binding.pool_id == identity.pool
@@ -205,16 +225,16 @@ pub(crate) fn activate_volume() -> Result<()> {
         binding.bytes,
         free_bytes,
     )?;
+    let (cpu_millis, memory_bytes) = profile.capacity()?;
     let enrollment = Enrollment {
         service: binding.service_id,
         registration_profile: Sha256::digest(&record).into(),
         invitation: None,
         provider,
         port,
-        ca_pem: profile.ca_pem,
-        agent_ca_pem: profile.agent_ca_pem,
-        cpu_millis: profile.cpu_millis,
-        memory_bytes: profile.memory_bytes,
+        ca_pem,
+        cpu_millis,
+        memory_bytes,
         storage_bytes: free_bytes,
         tools: profile.tools,
     };
@@ -228,9 +248,9 @@ pub(crate) fn activate_volume() -> Result<()> {
 }
 
 pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64) -> Result<Value> {
-    let profile = load()?.context("missing measured fresh ASP profile")?;
+    load()?.context("missing measured fresh ASP profile")?;
     let root = PathBuf::from(format!("/data/nahwa-{}", service.simple()));
-    let (provider, port) = enrollment::read_fresh_endpoint(&root)?;
+    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(&root)?;
     let identity = local_identity(&root)?;
     let raw = enrollment::read_fresh_volume_binding(&root)?;
     let local: Binding = serde_json::from_slice(&raw)?;
@@ -245,7 +265,7 @@ pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64)
     let query =
         json!({"service_id":service,"operation_id":operation,"revision":revision,"nonce":nonce()?});
     let result = request(
-        &profile,
+        &ca_pem,
         &provider,
         port,
         &identity,
@@ -269,9 +289,9 @@ pub(crate) fn accelerator_slot(op: &str, service: Uuid, request_raw: &[u8]) -> R
         ) && (1..=4096).contains(&request_raw.len()),
         "invalid accelerator transition"
     );
-    let profile = load()?.context("missing measured fresh ASP profile")?;
+    load()?.context("missing measured fresh ASP profile")?;
     let root = PathBuf::from(format!("/data/nahwa-{}", service.simple()));
-    let (provider, port) = enrollment::read_fresh_endpoint(&root)?;
+    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(&root)?;
     let identity = local_identity(&root)?;
     let raw = enrollment::read_fresh_volume_binding(&root)?;
     let local: Binding = serde_json::from_slice(&raw)?;
@@ -290,7 +310,7 @@ pub(crate) fn accelerator_slot(op: &str, service: Uuid, request_raw: &[u8]) -> R
         "unrelated accelerator owner"
     );
     let path = format!("accelerator/{op}");
-    let reply = request_with_options(&profile, &provider, port, &identity, &path, &payload, false)?;
+    let reply = request_with_options(&ca_pem, &provider, port, &identity, &path, &payload, false)?;
     ensure!(
         reply["observation"]["lease"]["owner"] == payload["owner"]
             && reply["observation"]["challenge"] == payload["challenge"]

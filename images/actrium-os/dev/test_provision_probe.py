@@ -58,10 +58,17 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no longer supported"):
             check(readback, release, keys, None)
         public.unlink()
-        with self.assertRaisesRegex(ValueError, "unexpected provision trust"):
+        from stage import default_fresh_profile
+        generic = readback / "root/etc/actrium/fresh-asp-profile.json"
+        document(generic, default_fresh_profile({}))
+        with self.assertRaisesRegex(ValueError, "differs"):
             check(readback, release, keys, None)
+        document(trust, {"format": "nahwa.provision-trust/1", "tools": {},
+                         "asp_profile_sha256": digest(generic)})
+        document(release / "release.json", {"provision_trust_sha256": digest(trust)})
+        check(readback, release, keys, None)
         fresh = keys / "fresh-asp-profile.json"
-        fresh.write_bytes(b'{"format":"actrium.fresh-asp-profile/1"}\n')
+        fresh.write_bytes(b'{"format":"actrium.fresh-asp-profile/2"}\n')
         fresh.chmod(0o644)
         approved_fresh = cli["fresh_asp_profile"](keys)
         rb_fresh = readback / "root/etc/actrium/fresh-asp-profile.json"

@@ -452,7 +452,6 @@ fn agent_files(
     for (name, bytes) in [
         ("agent/provider", e.provider.as_bytes().to_vec()),
         ("agent/asp-ca.pem", e.ca_pem.as_bytes().to_vec()),
-        ("control/agent-ca.pem", e.agent_ca_pem.as_bytes().to_vec()),
         ("agent/config.toml", e.config(root).into_bytes()),
     ] {
         let (mode, gid) = if name.starts_with("agent/") {

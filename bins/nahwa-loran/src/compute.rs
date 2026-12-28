@@ -44,6 +44,7 @@ pub(super) async fn authority(
     let profiles = AppProfiles::new(
         ProviderEndpoints {
             provider_id: audience.clone(),
+            observability_defaults: Default::default(),
             issuer_url: format!("https://{audience}/issuer"),
             signaling: vec![],
             ice: vec![],

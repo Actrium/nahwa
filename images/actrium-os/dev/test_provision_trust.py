@@ -68,13 +68,10 @@ class ProvisionTrustTests(unittest.TestCase):
 
     def write_fresh_profile(self, *, tools=None):
         profile = {
-            "agent_ca_pem": "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n",
-            "ca_pem": "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n",
             "cpu_millis": 2000,
             "format": FRESH_ASP_PROFILE_FORMAT,
             "memory_bytes": 4 * 1024 * 1024 * 1024,
             "network": {"mac": "auto", "dns": "192.0.2.1", "ntp": "192.0.2.2"},
-            "port": 8443,
             "tools": installed_provision_tools(self.root, self.runtime) if tools is None else tools,
         }
         raw = (json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
@@ -83,16 +80,23 @@ class ProvisionTrustTests(unittest.TestCase):
         path.chmod(0o644)
         return path, raw
 
-    def test_missing_optional_profile_has_no_manifest_or_commitment(self):
-        self.assertIsNone(self.stage())
-        verify_provision_trust(self.root, self.runtime, {}, {"os": {}})
-        self.assertFalse((self.root / PROVISION_TRUST).exists())
+    def test_default_image_contains_only_generic_policy_and_installed_tool_pins(self):
+        with self.assertRaisesRegex(ValueError, "missing provisioning trust"):
+            check_provision_trust(self.root, self.runtime)
+        digest = self.stage()
+        raw = (self.root / FRESH_ASP_PROFILE).read_bytes()
+        expected = hashlib.sha256(raw).hexdigest()
+        profile = json.loads(raw)
+        self.assertEqual(set(profile), {"format", "network", "cpu_millis", "memory_bytes", "tools"})
+        self.assertEqual(profile["format"], "actrium.fresh-asp-profile/2")
+        self.assertEqual(profile["tools"], installed_provision_tools(self.root, self.runtime))
+        self.assertEqual(profile["network"], {"mac": "auto", "dns": None, "ntp": None})
+        self.assertIsNone(profile["memory_bytes"])
+        self.assertIsNone(profile["cpu_millis"])
+        inputs = {"os": {PROVISION_TRUST: digest, FRESH_ASP_PROFILE: expected}}
+        verify_provision_trust(self.root, self.runtime, {"provision_trust_sha256": digest}, inputs)
         with self.assertRaisesRegex(ValueError, "signed release"):
-            verify_provision_trust(
-                self.root, self.runtime, {"provision_trust_sha256": "a" * 64}, {"os": {}}
-            )
-        with self.assertRaisesRegex(ValueError, "signed release"):
-            verify_provision_trust(self.root, self.runtime, {"provision_trust_sha256": None}, {"os": {}})
+            verify_provision_trust(self.root, self.runtime, {}, inputs)
 
     def test_fresh_asp_profile_stages_trust_v1_without_operator(self):
         _, raw_profile = self.write_fresh_profile()
@@ -213,7 +217,8 @@ class ProvisionTrustTests(unittest.TestCase):
             ("provider", "pool.example"), ("asp_url", "https://asp.example"),
             ("invitation", "1" * 64), ("operator", "2" * 64), ("deployment", {}),
             ("service_id", "test"), ("network", None), ("port", False), ("cpu_millis", 0),
-            ("ca_pem", "invalid"),
+            ("ca_pem", "invalid"), ("agent_ca_pem", "invalid"), ("port", 8443),
+            ("format", "actrium.fresh-asp-profile/1"),
         ]:
             with self.subTest(field=name), self.assertRaisesRegex(ValueError, "fresh ASP profile"):
                 document(path, {**json.loads(raw), name: value})

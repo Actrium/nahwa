@@ -48,13 +48,14 @@ alone does not establish redistribution rights.
 Keep the Ed25519 release key private and authenticate the public key independently.
 The [measured boot profile](../../../docs/measured-boot.md) uses unsigned UKIs.
 Never put an SSH key or legacy provisioning key in this directory.
-For an enrollment-capable image, include the reviewed
-[Fresh ASP profile](../PROVISIONING.md#build-the-reusable-image) as
-`$KEYS/fresh-asp-profile.json`. Pin `fresh_asp_profile` in the inspection
-output. Set `build.metadata_profile` to the TOML file with `address`,
-`ttl_header` and `token_header` matching the constants compiled into
-the provisioner. The builder uses it for the isolated metadata probes.
-Without the measured Fresh ASP profile this image is offline only.
+By default the builder generates the [Fresh ASP profile](../PROVISIONING.md#build-the-reusable-image)
+from the installed tools. The optional `$KEYS/fresh-asp-profile.json`
+can supply a reviewed resource and network policy with matching tool pins.
+When overriding, pin `fresh_asp_profile` in the inspection output.
+Do not place CA certificates or instance credentials in the profile.
+Set `build.metadata_profile` to the TOML file with `address`,
+`ttl_header` and `token_header` matching the compiled metadata protocol.
+The builder uses it for the isolated metadata probes.
 
 For a fresh, private test signing set use new paths with existing parents.
 

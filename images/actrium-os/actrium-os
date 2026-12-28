@@ -140,25 +140,25 @@ def check_release_profile(readback, release, keys, approved_fresh):
     fresh_raw = read_fresh_asp_profile(keys)
     trust = readback / "root/etc/actrium/provision-trust.json"
     fresh = readback / "root/etc/actrium/fresh-asp-profile.json"
-    if approved_fresh is not None:
-        require(fresh_raw is not None
-                and hashlib.sha256(fresh_raw).hexdigest() == approved_fresh,
+    for path in (trust, fresh):
+        md = path.lstat()
+        require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1 and 0 < md.st_size <= 16384
+                and not md.st_mode & 0o022 and path.resolve(strict=True) == path.absolute(),
+                "invalid fresh ASP trust readback")
+    manifest = canonical(trust)
+    desc = canonical(release / "release.json")
+    require(isinstance(manifest, dict) and manifest.get("format") == "nahwa.provision-trust/1"
+            and manifest.get("asp_profile_sha256") == digest(fresh)
+            and desc.get("provision_trust_sha256") == digest(trust),
+            "provision trust differs from approved fresh ASP profile")
+    if approved_fresh is None:
+        from stage import default_fresh_profile
+        require(fresh_raw is None and canonical(fresh) == default_fresh_profile(manifest["tools"]),
+                "unexpected fresh ASP profile")
+    else:
+        require(fresh_raw is not None and hashlib.sha256(fresh_raw).hexdigest() == approved_fresh,
                 "fresh ASP profile input changed after approval")
-        for path in (trust, fresh):
-            md = path.lstat()
-            require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1 and 0 < md.st_size <= 65536
-                    and not md.st_mode & 0o022 and path.resolve(strict=True) == path.absolute(),
-                    "invalid fresh ASP trust readback")
-        manifest = canonical(trust)
-        desc = canonical(release / "release.json")
-        require(isinstance(manifest, dict) and manifest.get("format") == "nahwa.provision-trust/1"
-                and manifest.get("asp_profile_sha256") == approved_fresh
-                and digest(fresh) == approved_fresh
-                and desc.get("provision_trust_sha256") == digest(trust),
-                "provision trust differs from approved fresh ASP profile")
-        return
-    require(fresh_raw is None and not os.path.lexists(trust) and not os.path.lexists(fresh),
-            "unexpected provision trust")
+        require(digest(fresh) == approved_fresh, "fresh ASP profile differs from approved input")
 
 
 def inventory(config):

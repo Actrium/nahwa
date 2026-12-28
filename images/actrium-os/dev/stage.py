@@ -240,7 +240,7 @@ PROBE = "usr/local/libexec/actrium-profiles"
 PROVISION_TRUST = "etc/actrium/provision-trust.json"
 FRESH_ASP_PROFILE = "etc/actrium/fresh-asp-profile.json"
 FRESH_ASP_PROFILE_INPUT = "fresh-asp-profile.json"
-FRESH_ASP_PROFILE_FORMAT = "actrium.fresh-asp-profile/1"
+FRESH_ASP_PROFILE_FORMAT = "actrium.fresh-asp-profile/2"
 PROVISION_TOOLS = {
     "actr": ("runtime", "bin/actr"),
     "agent/actr": ("root", "opt/actr/agent/actr"),
@@ -369,6 +369,16 @@ def _check_provision_tool_map(tools, description):
             f"invalid {description}")
 
 
+def default_fresh_profile(tools):
+    """Use the guest CPU and memory budget and the single uplink's DHCP settings."""
+    return {
+        "format": FRESH_ASP_PROFILE_FORMAT,
+        "cpu_millis": None, "memory_bytes": None,
+        "network": {"mac": "auto", "dns": None, "ntp": None},
+        "tools": tools,
+    }
+
+
 def read_fresh_asp_profile(path, *, allowed_uids=None, required_mode=None):
     """Parse a canonical fresh ASP profile without modifying it."""
     if not os.path.lexists(path):
@@ -381,15 +391,10 @@ def read_fresh_asp_profile(path, *, allowed_uids=None, required_mode=None):
         allowed_uids=uids,
         required_mode=required_mode,
     )
-    require(set(value) == {"format", "port", "network", "tools", "ca_pem",
-                           "agent_ca_pem", "cpu_millis", "memory_bytes"}
+    require(set(value) == {"format", "network", "tools", "cpu_millis", "memory_bytes"}
             and value["format"] == FRESH_ASP_PROFILE_FORMAT
-            and type(value["port"]) is int and 1 <= value["port"] <= 65535
-            and all(type(value[k]) is int and 0 < value[k] < 2**63
-                    for k in ("cpu_millis", "memory_bytes"))
-            and all(isinstance(value[k], str) and re.fullmatch(
-                r"-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/=]{1,128}\n)+-----END CERTIFICATE-----\n?",
-                value[k]) for k in ("ca_pem", "agent_ca_pem")), "invalid fresh ASP profile")
+            and all(value[k] is None or (type(value[k]) is int and 0 < value[k] < 2**63)
+                    for k in ("cpu_millis", "memory_bytes")), "invalid fresh ASP profile")
     network = value["network"]
     require(isinstance(network, dict) and set(network) == {"mac", "dns", "ntp"},
             "invalid fresh ASP profile network")
@@ -398,6 +403,8 @@ def read_fresh_asp_profile(path, *, allowed_uids=None, required_mode=None):
             and mac != "00:00:00:00:00:00" and not int(mac[:2], 16) & 1), "invalid fresh ASP profile NIC")
     for field in ("dns", "ntp"):
         address = network[field]
+        if address is None:
+            continue
         require(isinstance(address, str), "invalid fresh ASP profile address")
         ip = ipaddress.IPv4Address(address)
         require(1 <= ip.packed[0] < 224 and not ip.is_loopback and not ip.is_link_local,
@@ -464,35 +471,32 @@ def stage_provision_trust(tree, runtime, keys):
     fresh_input = keys / FRESH_ASP_PROFILE_INPUT
     require(not os.path.lexists(target) and not os.path.lexists(fresh_target),
             "unexpected provisioning trust manifest")
-    if os.path.lexists(fresh_input):
-        raw_profile, profile = read_fresh_asp_profile(
-            fresh_input, allowed_uids=(0, os.geteuid())
-        )
-        parent = target.parent.lstat()
-        require(target.parent.resolve(strict=True) == target.parent.absolute()
-                and stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.geteuid()
-                and not parent.st_mode & 0o022,
-                "unsafe provisioning trust directory")
-        tools = installed_provision_tools(tree, runtime)
+    parent = target.parent.lstat()
+    require(target.parent.resolve(strict=True) == target.parent.absolute()
+            and stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.geteuid()
+            and not parent.st_mode & 0o022, "unsafe provisioning trust directory")
+    tools = installed_provision_tools(tree, runtime)
+    reviewed = read_fresh_asp_profile(fresh_input, allowed_uids=(0, os.geteuid()))
+    if reviewed is None:
+        document(fresh_target, default_fresh_profile(tools))
+    else:
+        raw_profile, profile = reviewed
         require(profile["tools"] == tools,
                 "fresh ASP profile does not match installed tools")
         save(fresh_target, raw_profile.decode("ascii"), 0o644)
-        document(target, {
-            "asp_profile_sha256": hashlib.sha256(raw_profile).hexdigest(),
-            "format": PROVISION_TRUST_FORMAT,
-            "tools": tools,
-        })
-        return check_provision_trust(tree, runtime)
-    return None
+    document(target, {
+        "asp_profile_sha256": digest(fresh_target),
+        "format": PROVISION_TRUST_FORMAT,
+        "tools": tools,
+    })
+    return check_provision_trust(tree, runtime)
 
 
 def check_provision_trust(tree, runtime):
     """Recompute all installed digests from independently read filesystem trees."""
     manifest = read_provision_trust(tree)
     fresh_path = tree / FRESH_ASP_PROFILE
-    if manifest is None:
-        require(not os.path.lexists(fresh_path), "unexpected fresh ASP profile")
-        return None
+    require(manifest is not None, "missing provisioning trust manifest")
     fresh = read_fresh_asp_profile(fresh_path, required_mode=0o644)
     require(fresh is not None, "missing fresh ASP profile")
     raw_profile, profile = fresh

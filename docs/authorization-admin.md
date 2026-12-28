@@ -3,7 +3,8 @@
 ## Establish authority
 
 1. Use the [measured Fresh ASP profile](../images/actrium-os/PROVISIONING.md)
-   for the fleet. Keep the endpoint and invitation in per-instance metadata.
+   for the fleet. Supply the endpoint, invitation and public ASP server CA
+   through trusted per-instance User Data. ASP returns the Agent issuer.
 2. Register the Agent. Authenticate the pool, boot identity and proposed
    service volume before approving it through ASP. Activate the fresh
    volume explicitly. The Agent's mTLS identity must survive the migration.

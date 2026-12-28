@@ -521,8 +521,7 @@ def build(args):
             "partitions": partitions,
             "rootfs": root,
             "runtime": runtime,
-            **({"provision_trust_sha256": inputs["os"][PROVISION_TRUST]}
-               if PROVISION_TRUST in inputs["os"] else {}),
+            "provision_trust_sha256": inputs["os"][PROVISION_TRUST],
         },
     )
     if args.prerelease:

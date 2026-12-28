@@ -39,9 +39,11 @@ Actrium OS Alpha.34 内置的 Runtime 为 `0.1.0-alpha.34`。Runtime 保留单�
 
 ## 首启和资源池注册
 
-同一份镜像可供使用相同信任配置的多台 CVM 复用。构建时按 [Fresh ASP 说明](../images/actrium-os/PROVISIONING.md)提供 `fresh-asp-profile.json`，固定服务端与 Agent 的 CA、网络、资源上限和工具摘要。镜像不预置实例的 ASP 地址、邀请、数据卷或部署批准。没有这份受度量的配置时，镜像只能离线启动。
+同一份镜像可以加入不同的 ASP。构建器默认生成 `actrium.fresh-asp-profile/2`，固定工具摘要和网络、资源策略。默认使用单网卡 DHCP 提供的 DNS 和 NTP，资源上限取自来宾系统的可用 CPU 和内存。时钟必须同步。可通过经审核的镜像配置指定 DNS、NTP 和资源上限。镜像不预置任何实例的 ASP 地址、CA、邀请或部署批准。
 
-每台实例通过启动元数据提供 ASP 地址和一次性邀请。没有输入时状态为 `unenrolled`，旧配置盘和无效输入会被拒绝。注册成功后，Agent 在 `/run/actrium/registration` 中使用临时身份，上报 `storage_bytes=0` 和 `profiles=[]`。此时 Broker 尚未启动。
+实例所有者必须信任并保护 User Data 的交付渠道。[启动配置](../images/actrium-os/PROVISIONING.md#supply-instance-metadata)仅包含 `format`、`asp_url`、`invitation` 和 `ca_pem`，版本为 `actrium.fresh-asp-bootstrap/2`。Agent 先使用 `ca_pem` 验证 ASP 服务端证书链和域名，再提交邀请和证书签名请求。后续控制请求仍沿用该信任根。注册和续签响应返回 `agent_ca_pem`，客户端私钥始终保存在 CVM 内。初次接受或更换 Agent CA 时，系统还会通过 mTLS 向 ASP 确认该证书属于当前资源池。
+
+没有输入时状态为 `unenrolled`，无效输入被拒绝。注册成功后，Agent 在 `/run/actrium/registration` 中使用临时身份，上报 `storage_bytes=0`、`profiles=[]`，此时 Broker 尚未启动。
 
 先通过 `nahwa-provision pool-identity` 核对本次启动身份，再由 ASP 批准专用 GPT 数据盘上的全新 ext4 分区。显式执行 `nahwa-provision activate-fresh-volume` 后，系统检查分区与文件系统 UUID、容量和硬件状态，迁移身份并启动 Broker。部署仍要由 ASP 在线批准，服务包、启动器密钥和工作负载配置需单独提供。冷启动需要重新注册。
 

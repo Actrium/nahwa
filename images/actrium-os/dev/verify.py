@@ -126,14 +126,10 @@ def verify_provision_trust(rootfs, runtime, desc, inputs):
     trust_digest = check_provision_trust(rootfs, runtime)
     manifest = read_provision_trust(rootfs)
     require(
-        (trust_digest is None and "provision_trust_sha256" not in desc
-         and PROVISION_TRUST not in inputs["os"]
-         and FRESH_ASP_PROFILE not in inputs["os"])
-        or (trust_digest is not None
-            and desc.get("provision_trust_sha256") == trust_digest
-            and inputs["os"].get(PROVISION_TRUST) == trust_digest
-            and manifest["format"] == PROVISION_TRUST_FORMAT
-            and inputs["os"].get(FRESH_ASP_PROFILE) == manifest["asp_profile_sha256"]),
+        desc.get("provision_trust_sha256") == trust_digest
+        and inputs["os"].get(PROVISION_TRUST) == trust_digest
+        and manifest["format"] == PROVISION_TRUST_FORMAT
+        and inputs["os"].get(FRESH_ASP_PROFILE) == manifest["asp_profile_sha256"],
         "provisioning trust differs from the signed release",
     )
 

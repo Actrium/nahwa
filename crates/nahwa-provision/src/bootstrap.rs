@@ -56,7 +56,7 @@ mod tests {
         for input in [None, Some(&b""[..]), Some(&b" \t\n"[..])] {
             assert!(select(None, input).unwrap().is_none());
         }
-        assert!(select(None, Some(br#"{"format":"actrium.fresh-asp-bootstrap/1"}"#)).is_err());
+        assert!(select(None, Some(br#"{"format":"actrium.fresh-asp-bootstrap/2"}"#)).is_err());
         assert!(reject_legacy_partition("DEVTYPE=partition\nPARTNAME=actrium-config\n").is_err());
         assert!(reject_legacy_partition("PARTNAME=data\n").is_ok());
     }

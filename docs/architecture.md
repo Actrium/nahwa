@@ -147,7 +147,7 @@ the following conditions can be enforced.
 
 ## Bootstrap and steady state
 
-[Fresh ASP](../images/actrium-os/PROVISIONING.md) uses one measured image and per-instance metadata. Missing input leaves the machine unenrolled. A valid invitation starts the Agent under `/run/actrium/registration` with `storage_bytes=0` and `profiles=[]`. The Broker remains stopped until ASP approves a fresh volume for this pool, boot and Service and activation migrates the Agent's mTLS identity.
+[Fresh ASP](../images/actrium-os/PROVISIONING.md) uses one measured image across ASPs. Trusted User Data selects the ASP HTTPS URL, public server CA and invitation. ASP enrollment supplies the client certificate and its issuer. Missing input leaves the machine unenrolled. A valid invitation starts the Agent under `/run/actrium/registration` with `storage_bytes=0` and `profiles=[]`. The Broker remains stopped until ASP approves a fresh volume for this pool, boot and Service and activation migrates the Agent's mTLS identity.
 
 The ASP direct approval binds the archive, policy, references and workload specification. The Broker and Launcher check the current operation and revision. The Launcher measures the live execution before claiming readiness. Neither registration nor a package check authorizes RPC.
 

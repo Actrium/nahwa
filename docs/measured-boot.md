@@ -38,8 +38,11 @@ Do not promote the debug image or enroll its measurements as production pins.
 The signed release and lightweight attestation bind the SHA-256 of
 `/etc/actrium/provision-trust.json`. The manifest pins the measured
 `fresh-asp-profile.json` and eleven installed tools. Import it from an
-independently verified readback. Compare the profile digest against
-the trusted build input and the tools against the launch inventory.
+independently verified readback. Compare the profile digest with the
+signed input inventory and the tools with the launch inventory. The
+digest covers the shared network and resource policy and installed tools.
+The instance owner separately authenticates the ASP server CA in User
+Data. The Agent issuer is returned over that authenticated connection.
 The fresh quote and CCEL must match the approved boot reference.
 
 The compute verifier requires both the ASP direct deployment and a live

@@ -152,7 +152,7 @@ class ReleaseTests(unittest.TestCase):
             statement = json.loads(body.read_bytes())
             self.assertEqual(statement["os_version"], self.tag[1:])
             self.assertNotIn("release.pub", statement)
-            self.assertNotIn("provision_trust_sha256", statement)
+            self.assertEqual(statement["provision_trust_sha256"], "a1" * 32)
             for name in ("attestation.json", "attestation.sig"):
                 target = work / "delivery" / name
                 original = target.read_bytes()
@@ -202,7 +202,7 @@ class ReleaseTests(unittest.TestCase):
         bad_values = (None, False, {}, [], "", "0" * 64, "A1" * 32,
                       "g1" * 32, "1" * 63, "1" * 65)
         cases = [(value, value) for value in bad_values]
-        cases += [(good, ABSENT), (ABSENT, good), (good, "b2" * 32)]
+        cases += [(ABSENT, ABSENT), (good, ABSENT), (ABSENT, good), (good, "b2" * 32)]
         with tempfile.TemporaryDirectory() as tmp:
             for index, (release_trust, input_trust) in enumerate(cases):
                 with self.subTest(release_trust=release_trust, input_trust=input_trust):
@@ -259,7 +259,7 @@ class ReleaseTests(unittest.TestCase):
                 ci["verify_attestation"](work, self.tag, hashes)
 
 
-def make_fixture(work, *, release_trust=ABSENT, input_trust=ABSENT, raw_inputs=ABSENT, debug_enabled=ABSENT):
+def make_fixture(work, *, release_trust="a1" * 32, input_trust="a1" * 32, raw_inputs=ABSENT, debug_enabled=ABSENT):
     """Generate a disposable release using synthetic inputs and a temporary key."""
     work.mkdir(parents=True, exist_ok=True)
     folder = work / "delivery"

@@ -31,9 +31,10 @@ If the secret previously held a Base64 encoding of the entire PEM file,
 replace it with the body of the **same key** before pushing a new tag.
 This preserves the verification anchor. The old format is rejected.
 The release key authenticates the release and Runtime manifests. It does
-not sign instance invitations or approve deployments. The CI signing
-step supplies no Fresh ASP profile, so its default image is unenrolled
-and offline only. No UKI signing secret is required.
+not sign instance invitations or approve deployments. The builder
+generates a generic [Fresh ASP profile](../images/actrium-os/PROVISIONING.md)
+and binds it to the installed tool hashes. No ASP CA, Agent CA or instance
+credential enters the build. No UKI signing secret is required.
 
 Work in a private directory outside the checkout on a trusted workstation.
 Only generate a key for a **new** signing identity. Keep an offline backup.

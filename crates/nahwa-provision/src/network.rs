@@ -7,11 +7,25 @@ use std::net::Ipv4Addr;
 #[serde(deny_unknown_fields)]
 pub struct Network {
     mac: String,
-    dns: Ipv4Addr,
-    ntp: Ipv4Addr,
+    dns: Option<Ipv4Addr>,
+    ntp: Option<Ipv4Addr>,
 }
 
 impl Network {
+    fn units(&self) -> (String, String) {
+        let dns = self.dns.map(|ip| format!("DNS={ip}\n")).unwrap_or_default();
+        let use_dns = if self.dns.is_some() { "no" } else { "yes" };
+        let use_ntp = if self.ntp.is_some() { "no" } else { "yes" };
+        let ntp = self.ntp.map(|ip| format!("NTP={ip}\n")).unwrap_or_default();
+        (
+            format!(
+                "[Match]\nMACAddress={}\n[Network]\nDHCP=ipv4\nIPv6AcceptRA=no\nLinkLocalAddressing=no\n{dns}[DHCPv4]\nUseDNS={use_dns}\nUseNTP={use_ntp}\nUseHostname=no\nClientIdentifier=mac\n",
+                self.mac
+            ),
+            format!("[Time]\nNTP=\n{ntp}FallbackNTP=\n"),
+        )
+    }
+
     pub fn validate(&self) -> Result<()> {
         let mac = if self.mac == "auto" {
             Vec::new()
@@ -40,8 +54,8 @@ impl Network {
                             .map(|b| format!("{b:02x}"))
                             .collect::<Vec<_>>()
                             .join(":")))
-                && permitted(self.dns)
-                && permitted(self.ntp),
+                && self.dns.is_none_or(permitted)
+                && self.ntp.is_none_or(permitted),
             "invalid uplink policy"
         );
         Ok(())
@@ -218,17 +232,9 @@ mod linux {
                 .connect();
             }
             let (_, index) = card(&self.mac)?;
-            write(
-                CONFIG,
-                &format!(
-                    "[Match]\nMACAddress={}\n[Network]\nDHCP=ipv4\nIPv6AcceptRA=no\nLinkLocalAddressing=no\nDNS={}\n[DHCPv4]\nUseDNS=no\nUseNTP=no\nUseHostname=no\nClientIdentifier=mac\n",
-                    self.mac, self.dns
-                ),
-            )?;
-            write(
-                CLOCK,
-                &format!("[Time]\nNTP=\nNTP={}\nFallbackNTP=\n", self.ntp),
-            )?;
+            let (network, clock) = self.units();
+            write(CONFIG, &network)?;
+            write(CLOCK, &clock)?;
             write(GATE, &format!("{} {index}\n", self.mac))?;
             command(
                 "/usr/bin/systemctl",
@@ -281,10 +287,14 @@ mod tests {
     fn only_explicit_unicast_addresses_are_allowed() {
         let mut n = Network {
             mac: "02:00:00:00:00:01".into(),
-            dns: Ipv4Addr::new(192, 0, 2, 1),
-            ntp: Ipv4Addr::new(192, 0, 2, 2),
+            dns: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            ntp: Some(Ipv4Addr::new(192, 0, 2, 2)),
         };
         n.validate().unwrap();
+        assert!(n.units().0.contains("UseDNS=no\nUseNTP=no"));
+        n.dns = None;
+        n.ntp = None;
+        assert!(n.units().0.contains("UseDNS=yes\nUseNTP=yes"));
         for bad in [
             "FF:FF:FF:FF:FF:FF",
             "03:00:00:00:00:01",
@@ -303,7 +313,7 @@ mod tests {
             Ipv4Addr::new(169, 254, 1, 1),
             Ipv4Addr::new(224, 0, 0, 1),
         ] {
-            n.ntp = bad;
+            n.ntp = Some(bad);
             assert!(n.validate().is_err());
         }
     }
