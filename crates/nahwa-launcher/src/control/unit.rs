@@ -62,14 +62,14 @@ fn same_binary(proc: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn agent(root: &Path) -> Result<Agent> {
+pub(super) async fn agent() -> Result<Agent> {
     let mut cmd = Command::new(SYSTEMCTL);
     cmd.args(["--system", "show", AGENT, "--value", "--property=MainPID"]);
     let (status, raw) = run(cmd, 4).await?;
     let pid = raw.trim().parse::<u32>()?;
     ensure!(status.success() && pid > 1, "inactive Agent");
     let proc = Path::new("/proc").join(pid.to_string());
-    same_binary(&proc, &root.join("tools/agent/actr"))?;
+    same_binary(&proc, Path::new("/opt/actr/agent/actr"))?;
     let md = proc.metadata()?;
     ensure!(
         md.uid() > 0

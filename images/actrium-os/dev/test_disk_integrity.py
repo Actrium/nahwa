@@ -21,7 +21,7 @@ class DiskIntegrityTests(unittest.TestCase):
         last = self.size // 512 - 1
         entries = bytearray(16384)
         self.parts = []
-        for index in range(4):
+        for index in range(5):
             start = 2048 + 16 * index
             label = f"part{index}"
             struct.pack_into("<16s16sQQQ72s", entries, index * 128, LINUX if index else ESP,

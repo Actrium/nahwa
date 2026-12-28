@@ -129,8 +129,8 @@ impl Incoming {
             );
             Ok(dir)
         };
-        let state = private(&agent, "state")?;
-        let packages = private(&state, "packages")?;
+        let work = private(&agent, "work")?;
+        let packages = private(&work, "packages")?;
         // O_PATH lets us reject devices and pipes by metadata before attempting
         // any read. The procfs link refers only to our pinned descriptor.
         let pin = child(&packages, &format!("{operation}.actr"), OFlags::PATH)?;
@@ -143,7 +143,7 @@ impl Incoming {
             "Agent download changed"
         );
         Ok(Self {
-            dirs: [agent, state, packages],
+            dirs: [agent, work, packages],
             file,
             stamp,
         })
@@ -338,7 +338,7 @@ mod tests {
         let root = File::open(dir.path())?;
         let uid = root.metadata()?.uid();
         let op = Uuid::new_v4();
-        let state = dir.path().join("agent/state");
+        let state = dir.path().join("agent/work");
         let pkgs = state.join("packages");
         fs::DirBuilder::new()
             .recursive(true)

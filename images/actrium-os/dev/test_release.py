@@ -247,7 +247,7 @@ class SignedFileSetTests(unittest.TestCase):
         )
         parts = []
         start = MIB
-        for name, length in zip(LABELS, (ESP_BYTES, 8192, 4096, 12288), strict=True):
+        for name, length in zip(LABELS, (ESP_BYTES, 8192, 4096, 12288, GIB), strict=True):
             parts.append({
                 "label": name, "start": start, "length": length, "end": start + length,
                 "sha256": "ab" * 32,
@@ -376,9 +376,11 @@ class SignedFileSetTests(unittest.TestCase):
         self.issue()
         with self.assertRaisesRegex(ValueError, "QCOW2"):
             self.verify()
-        root = self.release["partitions"][-1]
-        root["length"] = MIN_CAPACITY
+        root, state = self.release["partitions"][-2:]
+        root["length"] = MIN_CAPACITY - GIB
         root["end"] = root["start"] + root["length"]
+        state["start"] = root["end"]
+        state["end"] = state["start"] + GIB
         self.release["capacity"] = MIN_CAPACITY + GIB
         self.issue()
         self.verify()

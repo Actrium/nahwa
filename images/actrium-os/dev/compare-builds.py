@@ -33,7 +33,9 @@ def identify(build, key):
     }
     hashes["unsigned.efi"] = digest(release / "boot/BOOTX64.EFI")
     hashes["root.img"] = digest(build / "work/root.img")
+    hashes["state.img"] = digest(build / "work/state.img")
     partitions = {item["label"]: item["sha256"] for item in desc["partitions"]}
+    require(partitions.get("actrium-state") == hashes["state.img"], "state differs from signed partition")
     require(
         partitions.get("actrium-rootfs") == hashes["root.img"],
         "root differs from signed partition",

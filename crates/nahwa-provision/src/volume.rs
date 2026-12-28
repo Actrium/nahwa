@@ -1,4 +1,4 @@
-//! Activate only the fresh ext4 partition approved by ASP for this boot.
+//! Mount a fresh or previously sealed ext4 partition after current ASP approval.
 //! UUIDs and this local marker prevent accidental reuse. They cannot authenticate
 //! restored storage or replace a fresh registration and external authorization.
 use anyhow::{Context, Result, ensure};
@@ -116,7 +116,7 @@ impl Volume {
         Ok(true)
     }
 
-    // A fresh deployment cannot recover a journal or adopt existing state.
+    // Never replay a workload journal during volume admission.
     fn needs_recovery(&self, sb: &[u8; 256]) -> Result<bool> {
         let flags = u32::from_le_bytes(sb[96..100].try_into()?);
         let state = u16::from_le_bytes(sb[58..60].try_into()?);
@@ -247,8 +247,19 @@ fn bound(path: &Path, marker: &[u8; 32], owner: (u32, u32)) -> Result<bool> {
     Ok(sealed)
 }
 
+// A previously approved volume may contain packages and workload state.
+// Its root and immutable placement marker must match before enabling writes.
+fn check_existing(path: &Path, marker: &[u8; 32], owner: (u32, u32)) -> Result<()> {
+    let md = path.symlink_metadata()?;
+    ensure!(
+        md.is_dir() && (md.uid(), md.gid()) == owner && md.mode() & 0o7777 == 0o711,
+        "invalid mounted root"
+    );
+    pin(&path.join(MARKER), owner, md.dev(), marker)
+}
+
 #[cfg(target_os = "linux")]
-pub(super) use linux::mount_fresh;
+pub(super) use linux::mount_approved;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -406,7 +417,13 @@ mod linux {
             Ok(())
         }
 
-        fn inspect(&self, volume: &Volume, marker: &[u8; 32], expected: Mount) -> Result<bool> {
+        fn inspect(
+            &self,
+            volume: &Volume,
+            marker: &[u8; 32],
+            expected: Mount,
+            resume: bool,
+        ) -> Result<bool> {
             ensure!(self.state()? == expected, "unexpected data mount state");
             let root = File::open(DATA)?;
             ensure!(
@@ -415,6 +432,10 @@ mod linux {
             );
             let space = fstatvfs(&root)?;
             volume.capacity(space.f_blocks, space.f_bavail, space.f_frsize)?;
+            if resume {
+                check_existing(Path::new(DATA), marker, (0, 0))?;
+                return Ok(true);
+            }
             bound(Path::new(DATA), marker, (0, 0))
         }
 
@@ -445,7 +466,12 @@ mod linux {
         Ok(())
     }
 
-    pub(crate) fn mount_fresh(volume: &Volume, service: &str, binding: &[u8; 32]) -> Result<()> {
+    pub(crate) fn mount_approved(
+        volume: &Volume,
+        service: &str,
+        binding: &[u8; 32],
+        resume: bool,
+    ) -> Result<()> {
         let marker = volume.marker(service, binding)?;
         let target = Path::new(DATA).symlink_metadata()?;
         ensure!(
@@ -469,21 +495,23 @@ mod linux {
             "fresh volume needs offline recovery"
         );
         dev.attach(volume, true)?;
-        let checked = dev.inspect(volume, &marker, Mount::Probe);
+        let checked = dev.inspect(volume, &marker, Mount::Probe, resume);
         dev.detach()?;
         ensure!(
-            !checked? && !dev.metadata(volume)?,
+            checked? == resume && !dev.metadata(volume)?,
             "fresh volume already enrolled or changed"
         );
         dev.attach(volume, false)?;
         let result = (|| {
             ensure!(
-                !dev.inspect(volume, &marker, Mount::Active)?,
+                dev.inspect(volume, &marker, Mount::Active, resume)? == resume,
                 "volume changed during mount"
             );
-            bind_new(&marker)?;
+            if !resume {
+                bind_new(&marker)?;
+            }
             ensure!(
-                dev.inspect(volume, &marker, Mount::Active)?,
+                dev.inspect(volume, &marker, Mount::Active, resume)?,
                 "unbound writable data volume"
             );
             Ok(())
@@ -601,6 +629,26 @@ mod tests {
         ] {
             assert!(check(&format!("{active}{next}")).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn existing_data_requires_the_same_placement_and_private_marker() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let md = dir.metadata()?;
+        let owner = (md.uid(), md.gid());
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o711))?;
+        fs::create_dir(dir.join(directory()))?;
+        let seal = dir.join(MARKER);
+        assert!(check_existing(dir, &[1; 32], owner).is_err());
+        fs::write(&seal, [1; 32])?;
+        fs::set_permissions(&seal, fs::Permissions::from_mode(0o600))?;
+        check_existing(dir, &[1; 32], owner)?;
+        assert!(bound(dir, &[1; 32], owner).is_err());
+        assert!(check_existing(dir, &[2; 32], owner).is_err());
+        fs::hard_link(&seal, dir.join("alias"))?;
+        assert!(check_existing(dir, &[1; 32], owner).is_err());
         Ok(())
     }
 

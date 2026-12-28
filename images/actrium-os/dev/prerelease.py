@@ -52,7 +52,7 @@ NETWORK_GATE = "[Unit]\nConditionPathExists=/run/actrium/network-authorized\n"
 GATE_FILE = "90-actrium-authorization.conf"
 PROVISION = "usr/local/libexec/nahwa-provision"
 PROVISION_UNIT = "actrium-provision.service"
-TEMPLATES = ("actr-enroll.service.in", "actr-asp-agent.service.in", "actr-confidential-broker.service.in")
+TEMPLATES = ("actr-asp-agent.service.in", "actr-confidential-broker.service.in")
 OMIT = (
     "etc/ssh",
     "etc/shadow-",

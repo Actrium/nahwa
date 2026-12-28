@@ -59,7 +59,7 @@ FILES = {
     "runtime/runtime.squashfs",
     "runtime/runtime.verity",
 }
-LABELS = ("ACTRIUM-ESP", "actrium-runtime", "actrium-rt-hash", "actrium-rootfs")
+LABELS = ("ACTRIUM-ESP", "actrium-runtime", "actrium-rt-hash", "actrium-rootfs", "actrium-state")
 
 
 def signature(key, path):
@@ -289,6 +289,33 @@ def partitions(image, desc, work):
             require(digest(work / name) == item["sha256"], f"damaged partition {name}")
 
 
+def check_empty_state(path):
+    """Only a factory image must have an empty, clean state filesystem."""
+    require(path.stat().st_size == GIB, "wrong state partition size")
+    with path.open("rb") as src:
+        src.seek(1024)
+        sb = src.read(256)
+    require(sb[56:60] == b"\x53\xef\x01\x00" and sb[120:136].rstrip(b"\0") == b"actrium-state",
+            "invalid state filesystem")
+    run("e2fsck", "-fn", path, stdout=subprocess.DEVNULL)
+
+    def entries(directory):
+        names = []
+        for line in output("debugfs", "-R", "ls -p " + directory, path).splitlines():
+            if not line:
+                continue
+            fields = line.split("/")
+            require(len(fields) >= 7 and fields[0] == "" and fields[1].isdigit(),
+                    "invalid state directory entry")
+            if fields[1] != "0":
+                names.append(fields[5])
+        require(names[:2] == [".", ".."], "unreadable state directory")
+        return names[2:]
+
+    require(entries("/") == ["lost+found"] and not entries("/lost+found"),
+            "pre-populated state filesystem")
+
+
 def check_initrd(path, out, desc, *, needles=None):
     limit = 64 * 1024 * 1024
     with gzip.open(path, "rb") as stream:
@@ -432,7 +459,8 @@ def _readback(out, key, work, desc, qcow_only, prerelease, needles):
         run("qemu-img", "compare", "-q", "-f", "raw", "-F", "qcow2", image, out / desc["qcow2"])
     partitions(image, desc, work)
     check_boot(out, work, desc, needles=needles if prerelease else None)
-    rt, tree, root = [work / label for label in LABELS[1:]]
+    rt, tree, root, state = [work / label for label in LABELS[1:]]
+    check_empty_state(state)
     check_verity(root, root, desc["rootfs"])
     check_verity(rt, tree, desc["runtime"])
     require(

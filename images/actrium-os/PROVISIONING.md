@@ -48,6 +48,12 @@ public ASP HTTPS CA certificate as a PEM string with escaped line breaks.
 }
 ```
 
+The invitation is required on first enrollment. A returning CVM may omit
+it only when the state partition contains the complete identity and the
+trusted endpoint, CA and measured profile still match. A valid existing
+identity never resends an invitation. Missing User Data still leaves the
+machine offline.
+
 `asp_url` must use HTTPS and a DNS domain with an optional port and
 trailing slash. The default port is 443. Version 1, `provider`, an
 injected `agent_ca_pem`, duplicate or unknown fields and legacy
@@ -76,6 +82,28 @@ the transition. Renewal must preserve the pool and Agent key. Failed
 confirmation leaves the previous issuer pin intact. Replacing the ASP
 HTTPS root requires trusted new User Data and a fresh enrollment.
 
+## Persistent system state
+
+The builder formats a 1 GiB ext4 partition named `actrium-state` at GPT
+index 5. The measured initramfs checks the device, size and placement
+on the root disk. With valid User Data, the provisioner mounts it at
+`/var/lib/actrium` with `nodev,nosuid,noexec`. It never formats an
+attached device. Deploy only the signed empty factory image.
+
+| Location | Lifetime and purpose |
+| --- | --- |
+| `/var/lib/actrium/pool/agent/state` | Persistent Agent identity, service membership, operation journal and deployment metadata. The Agent sees it at `/var/lib/asp-agent`. |
+| `/var/lib/actrium/pool/control` | Root-owned pool, public key, issuer and placement pins. |
+| `/run/actrium/agent` | Short-lived invitation and boot-local activation record and OCI configuration. |
+| `/data/nahwa-<service>/agent/work/packages` | Large download staging on the approved business volume. |
+| `/data/nahwa-<service>/spool` | Independent root-owned package cache on the business volume. |
+
+The state partition is **unencrypted**. It can contain Agent and Service
+private keys. Protect access to disks, snapshots and backups accordingly.
+File permissions and `noexec` do not protect those keys from someone
+who can read the underlying storage. Do not clone an enrolled disk.
+Replacing the entire system disk requires separate identity handling.
+
 ## Service units
 
 `actrium-provision.service` runs `nahwa-provision boot` after the local OS
@@ -85,13 +113,14 @@ check. The result is recorded in `/run/actrium/provision.state`.
 | --- | --- |
 | `unenrolled` | No input. The guest stays offline with no Agent or Broker. |
 | `denied` | The guest rejected the input or could not establish trust. Inspect the rejection phase and confirm network shutdown. |
-| `registered-storage-offline` | The Agent runs from `/run/actrium/registration` with zero storage, no workload profiles and no Broker. |
-| `registered` | ASP approved the volume, the identity migrated and the full Agent and Broker started. Deployment still needs separate approval. |
+| `registered-storage-offline` | One Agent runs with zero workload capacity and no Broker. |
+| `registered` | The same Agent now reports storage and an OCI profile. Deployment still needs direct approval. |
 
-The registration template and full Agent template both run `actr asp-agent run`.
-The guest checks the issued certificate, pool ID and Agent key. It uses the
-Agent's mTLS identity and fresh nonces for ASP queries. A new boot requires
-new enrollment. Existing disk contents cannot reinstate a pool.
+The system starts `/opt/actr/agent/actr asp-agent run` once per boot.
+An existing pool is verified over the pinned mTLS connection. The
+provisioner starts only the Broker on activation. The Agent polls for
+the approved limit and actual free space on `/data`. Its state partition
+never contributes to advertised capacity.
 
 ## Activate a volume
 
@@ -103,12 +132,30 @@ and dedicated GPT ext4 partition for that identity. Bind the filesystem
 and partition UUIDs, capacity and free-space budget independently.
 
 Explicitly run `/usr/local/libexec/nahwa-provision activate-fresh-volume`
-after approval. No timer performs this step. The provisioner checks the
-ASP response, boot identity, local hardware checks and disk. It accepts a
-clean, empty partition with at most an empty `lost+found`. It does not
-format disks, replay a journal or resume a previous installation. It stops
-the temporary Agent, verifies and migrates its credentials, then installs
-the workload units under `/run/systemd/system`.
+after approval. No timer performs this step. The first mount requires a
+clean, empty partition with at most an empty `lost+found`. The provisioner
+records the stable placement on both disks. The current boot approval
+remains separate and is checked again before launch.
+
+### Reboot with the same pool
+
+1. Stop the old Service and confirm GPU release. Preserve the two disks.
+2. Supply matching trusted User Data. The Agent confirms the existing
+   certificate and pool. Obtain the new boot identity with `pool-identity`.
+3. Independently appraise the new boot. The ASP administrator calls
+   `Store::rebind_fresh_test_pool(previous_boot, &binding)` with the
+   current boot digest and the newly approved binding. The key, OS root,
+   Service, partition IDs and size must match. Recheck the free-space
+   budget against the occupied volume. ASP retires the previous boot
+   and revokes its deployment approval.
+4. Explicitly activate the volume. The provisioner checks the local pins,
+   service layout, tools and current ASP approval before starting the
+   Broker. Require a higher deployment generation and a new operation.
+   Reboot does not automatically resume a running Service.
+
+An expired identity, changed enrollment, occupied unrelated disk, unclean
+workload filesystem, missing seal or unconfirmed GPU drain requires
+operator attention. Never discard the original state to force activation.
 
 ## Deploy a signed Service
 

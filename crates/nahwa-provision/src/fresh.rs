@@ -1,7 +1,7 @@
-//! Fresh ASP registration is limited to tmpfs and carries no storage authority.
+//! A persisted pool identity carries no workload storage authority.
 use crate::{enrollment::Enrollment, network::Network, release_trust::read_optional_protected};
 use anyhow::{Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs::File};
 use uuid::Uuid;
@@ -38,8 +38,46 @@ pub(super) struct Profile {
 struct Input {
     format: String,
     asp_url: String,
-    invitation: String,
+    #[serde(default, deserialize_with = "present_invitation")]
+    invitation: Option<String>,
     ca_pem: String,
+}
+
+// A returning instance can omit the invitation. An explicit null or an
+// invalid token is always a malformed request, even on a previously used OS.
+fn present_invitation<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    pool_id: Uuid,
+    service_id: Uuid,
+    agent_spki_sha256: [u8; 32],
+    host_identity_sha256: [u8; 32],
+    rootfs_sha256: [u8; 32],
+    filesystem_uuid: Uuid,
+    partition_uuid: Uuid,
+    bytes: u64,
+    free_bytes: u64,
+}
+
+// Retain only the placement across boots. Every live request separately
+// checks the current boot nonce, measured host and ASP capacity approval.
+pub(super) fn placement_digest(raw: &[u8]) -> Result<[u8; 32]> {
+    let b: Binding = serde_json::from_slice(raw)?;
+    Ok(Sha256::digest(serde_json::to_vec(&(
+        "nahwa.placement/1",
+        b.pool_id,
+        b.service_id,
+        b.agent_spki_sha256,
+        b.rootfs_sha256,
+        b.filesystem_uuid,
+        b.partition_uuid,
+        b.bytes,
+    ))?)
+    .into())
 }
 
 pub(super) struct Registration {
@@ -112,7 +150,7 @@ impl Profile {
         let enrollment = Enrollment {
             service: Uuid::nil(),
             registration_profile: self.digest,
-            invitation: Some(input.invitation),
+            invitation: input.invitation,
             provider,
             port,
             ca_pem: input.ca_pem,
@@ -158,6 +196,59 @@ mod tests {
     use crate::enrollment::TOOLS;
     use serde_json::{Value, json};
 
+    #[test]
+    fn placement_keeps_disk_and_principal_across_boot_and_free_space_changes() -> Result<()> {
+        let prior = Binding {
+            pool_id: Uuid::new_v4(),
+            service_id: Uuid::new_v4(),
+            agent_spki_sha256: [1; 32],
+            host_identity_sha256: [2; 32],
+            rootfs_sha256: [3; 32],
+            filesystem_uuid: Uuid::new_v4(),
+            partition_uuid: Uuid::new_v4(),
+            bytes: 2048,
+            free_bytes: 1024,
+        };
+        let digest = |b: &Binding| placement_digest(&serde_json::to_vec(b)?);
+        let mut next = prior.clone();
+        next.host_identity_sha256 = [4; 32];
+        next.free_bytes = 512;
+        assert_eq!(digest(&prior)?, digest(&next)?);
+        for invalid in [
+            Binding {
+                pool_id: Uuid::new_v4(),
+                ..next.clone()
+            },
+            Binding {
+                service_id: Uuid::new_v4(),
+                ..next.clone()
+            },
+            Binding {
+                agent_spki_sha256: [5; 32],
+                ..next.clone()
+            },
+            Binding {
+                rootfs_sha256: [6; 32],
+                ..next.clone()
+            },
+            Binding {
+                partition_uuid: Uuid::new_v4(),
+                ..next.clone()
+            },
+            Binding {
+                filesystem_uuid: Uuid::new_v4(),
+                ..next.clone()
+            },
+            Binding {
+                bytes: 4096,
+                ..next.clone()
+            },
+        ] {
+            assert_ne!(digest(&prior)?, digest(&invalid)?);
+        }
+        Ok(())
+    }
+
     fn test_profile() -> Profile {
         Profile {
             format: PROFILE_FORMAT.into(),
@@ -201,6 +292,20 @@ mod tests {
     }
 
     #[test]
+    fn resume_keeps_the_same_authenticated_endpoint_without_saving_an_invitation() -> Result<()> {
+        let mut data = input();
+        let original = test_profile().registration(&serde_json::to_vec(&data)?)?;
+        data.as_object_mut().unwrap().remove("invitation");
+        let restored = test_profile().registration(&serde_json::to_vec(&data)?)?;
+        assert!(restored.enrollment.invitation.is_none());
+        assert_eq!(
+            restored.enrollment.binding()?,
+            original.enrollment.binding()?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn reject_obsolete_inputs_and_malformed_invitations() {
         for (key, value) in [
             ("format", json!("actrium.fresh-asp-bootstrap/1")),
@@ -216,6 +321,7 @@ mod tests {
                 "ca_pem",
                 json!("-----BEGIN PRIVATE KEY-----\nYQ==\n-----END PRIVATE KEY-----\n"),
             ),
+            ("invitation", Value::Null),
             ("invitation", json!("0".repeat(64))),
             ("invitation", json!("A".repeat(64))),
             ("asp_url", json!("http://asp.example")),
@@ -235,7 +341,7 @@ mod tests {
                 "{key}"
             );
         }
-        for key in ["format", "asp_url", "invitation", "ca_pem"] {
+        for key in ["format", "asp_url", "ca_pem"] {
             let mut invalid = input();
             invalid.as_object_mut().unwrap().remove(key);
             assert!(

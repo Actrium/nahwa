@@ -58,7 +58,8 @@ tries=0
 while :; do
     if root=$(find_partition actrium-rootfs) &&
        runtime=$(find_partition actrium-runtime) &&
-       tree=$(find_partition actrium-rt-hash); then break; fi
+       tree=$(find_partition actrium-rt-hash) &&
+       state=$(find_partition actrium-state); then break; fi
     tries=$((tries+1))
     [ "$tries" -lt 30 ] || fail
     sleep 1
@@ -66,6 +67,9 @@ done
 parent() { dirname "$(readlink -f "/sys/class/block/${1##*/}")"; }
 [ "$(parent "$root")" = "$(parent "$runtime")" ] || fail
 [ "$(parent "$root")" = "$(parent "$tree")" ] || fail
+[ "$(parent "$root")" = "$(parent "$state")" ] || fail
+[ "$(cat "/sys/class/block/${state##*/}/partition")" = 5 ] || fail
+[ "$(cat "/sys/class/block/${state##*/}/size")" = 2097152 ] || fail
 check_size() {
     [ "$2" -gt 0 ] && [ $(( $2 % 4096 )) -eq 0 ] || fail
     sectors=$(cat "/sys/class/block/${1##*/}/size")
@@ -91,6 +95,7 @@ open_volume "$runtime" actrium-runtime "$tree" "$runtime_hash" "$runtime_size" 0
 mount -t squashfs -o ro,nosuid,nodev /dev/mapper/actrium-runtime /newroot/opt/actr/runtime
 phase="runtime-signature"
 mkdir /run/actrium
+printf '%s\n' "$state" > /run/actrium/state-device
 cp /manifest.json /manifest.sig /run/actrium/
 mount -o move /dev /newroot/dev
 mount -o move /sys /newroot/sys

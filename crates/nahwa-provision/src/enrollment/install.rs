@@ -209,14 +209,7 @@ pub(super) fn exact_owned(
 }
 
 pub(super) fn exact(path: &Path, data: &[u8], mode: u32, group: u32, create: bool) -> Result<()> {
-    if create && !exists(path)? {
-        publish(path, data, mode, group, None)?;
-    }
-    ensure!(
-        read(path, (0, group), mode, data.len() as u64)? == data,
-        "installed data differs from authorized enrollment"
-    );
-    Ok(())
+    exact_owned(path, data, mode, (0, group), create)
 }
 
 fn check_digest(file: &mut File, expected: &str) -> Result<()> {
@@ -364,11 +357,11 @@ fn unbound(root: &Path, owner: Owner) -> Result<bool> {
 }
 
 // The caller verified this boot's ASP approval and mounted the dedicated partition.
-pub(super) fn prepare_promotion(e: &Enrollment) -> Result<()> {
+pub(super) fn prepare_workload(e: &Enrollment, resume: bool) -> Result<()> {
     e.validate()?;
     ensure!(
         !e.service.is_nil() && e.storage_bytes > 0 && e.invitation.is_none(),
-        "invalid promotion enrollment"
+        "invalid workload enrollment"
     );
     let root = e.root();
     let agent = identity("asp-agent")?;
@@ -394,6 +387,7 @@ pub(super) fn prepare_promotion(e: &Enrollment) -> Result<()> {
 
     let leases = Path::new("/data/nahwa-device-leases");
     let fresh = unbound(&root, ROOT)?;
+    ensure!(fresh != resume, "unexpected existing service state");
     if fresh {
         ensure!(!exists(leases)?, "unexpected existing lease directory");
     }
@@ -401,7 +395,10 @@ pub(super) fn prepare_promotion(e: &Enrollment) -> Result<()> {
     let identity = e.binding()?;
     exact(&root.join(".enrollment"), &identity, 0o600, 0, fresh)?;
     let seal = root.join(".prepared");
-    let create = !exists(&seal)?;
+    if resume {
+        exact(&seal, &identity, 0o600, 0, false)?;
+    }
+    let create = !resume;
     directory(leases, ROOT, 0o700, create)?;
     for d in [
         "control",
@@ -429,30 +426,18 @@ pub(super) fn prepare_promotion(e: &Enrollment) -> Result<()> {
         create,
     )?;
     directory(&root.join("agent"), ROOT, 0o711, create)?;
-    exact(
-        &root.join("agent/oci.toml"),
-        e.oci().as_bytes(),
-        0o640,
-        agent.1,
-        create,
-    )?;
+    // Only large package downloads and OCI scratch use the service volume.
+    directory(&root.join("agent/work"), agent, 0o700, create)?;
     tools(e, agent, unpack, create)?;
-    // Credential migration writes the seal only after verifying the issued identity.
-    agent_files(e, &root, agent, create, !create)
+    exact(&seal, &identity, 0o600, 0, create)
 }
 
-fn agent_files(
-    e: &Enrollment,
-    root: &Path,
-    agent: Owner,
-    create: bool,
-    verify_credentials: bool,
-) -> Result<()> {
+fn agent_files(e: &Enrollment, root: &Path, agent: Owner, create: bool) -> Result<()> {
     directory(&root.join("agent/state"), agent, 0o700, create)?;
     for (name, bytes) in [
         ("agent/provider", e.provider.as_bytes().to_vec()),
         ("agent/asp-ca.pem", e.ca_pem.as_bytes().to_vec()),
-        ("agent/config.toml", e.config(root).into_bytes()),
+        ("agent/config.toml", e.config().into_bytes()),
     ] {
         let (mode, gid) = if name.starts_with("agent/") {
             (0o640, agent.1)
@@ -464,16 +449,30 @@ fn agent_files(
     for name in ["agent/package-origin", "agent/package-ca.pem"] {
         ensure!(!exists(&root.join(name))?, "unapproved package source");
     }
-    if verify_credentials {
-        agent::credentials(root, agent, e.invitation.is_some())?;
+    Ok(())
+}
+
+fn require_saved_identity(root: &Path) -> Result<()> {
+    for name in [
+        ".prepared",
+        "control/pool.id",
+        "control/agent-ca.pem",
+        "control/agent-spki.sha256",
+        "agent/state/agent-key.pem",
+        "agent/state/agent-enrollment.json",
+    ] {
+        ensure!(
+            exists(&root.join(name))?,
+            "missing identity for pool reauthentication"
+        );
     }
     Ok(())
 }
 
 // This path never probes the service volume. The only host component it
 // launches comes directly from the verified operating system.
-pub(super) fn limited(e: &Enrollment, initialize: bool) -> Result<File> {
-    let root = Path::new(LIMITED);
+pub(super) fn pool(e: &Enrollment, initialize: bool) -> Result<File> {
+    let root = Path::new(POOL);
     let agent = identity("asp-agent")?;
     let mut binary = regular(Path::new(AGENT_BIN), 512 << 20)?;
     let md = binary.metadata()?;
@@ -485,7 +484,7 @@ pub(super) fn limited(e: &Enrollment, initialize: bool) -> Result<File> {
     let fresh = unbound(root, ROOT)?;
     ensure!(
         !fresh || (initialize && e.invitation.is_some()),
-        "missing temporary enrollment"
+        "missing persistent enrollment"
     );
     directory(root, ROOT, 0o711, fresh)?;
     let lock = File::open(root)?;
@@ -494,6 +493,9 @@ pub(super) fn limited(e: &Enrollment, initialize: bool) -> Result<File> {
     exact(&root.join(".enrollment"), &identity, 0o600, 0, fresh)?;
     let seal = root.join(".prepared");
     let create = initialize && e.invitation.is_some() && !exists(&seal)?;
+    if e.invitation.is_none() {
+        require_saved_identity(root)?;
+    }
     directory(&root.join("control"), ROOT, 0o700, create)?;
     directory(&root.join("agent"), ROOT, 0o711, create)?;
     for forbidden in [
@@ -507,7 +509,7 @@ pub(super) fn limited(e: &Enrollment, initialize: bool) -> Result<File> {
             "unexpected deployment state"
         );
     }
-    agent_files(e, root, agent, create, true)?;
+    agent_files(e, root, agent, create)?;
     exact(&seal, &identity, 0o600, 0, create)?;
     Ok(lock)
 }
@@ -517,12 +519,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resume_needs_the_complete_saved_identity() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(require_saved_identity(dir.path()).is_err());
+        for name in [
+            ".prepared",
+            "control/pool.id",
+            "control/agent-ca.pem",
+            "control/agent-spki.sha256",
+            "agent/state/agent-key.pem",
+            "agent/state/agent-enrollment.json",
+        ] {
+            let path = dir.path().join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            assert!(require_saved_identity(dir.path()).is_err());
+            fs::write(path, b"fixture")?;
+        }
+        require_saved_identity(dir.path())
+    }
+
+    #[test]
     fn promotion_rejects_registration_invitations_and_zero_storage_before_io() -> Result<()> {
         let mut e = super::super::tests::enrollment();
-        assert!(prepare_promotion(&e).is_err());
+        assert!(prepare_workload(&e, false).is_err());
         e.invitation = None;
         e.service = Uuid::from_u128(1);
-        assert!(prepare_promotion(&e).is_err());
+        assert!(prepare_workload(&e, false).is_err());
         Ok(())
     }
 

@@ -1,6 +1,9 @@
 """Exercise capacity arithmetic without writing large disk images."""
 
 import json
+import shutil
+import subprocess
+import uuid
 import stat
 import tempfile
 import unittest
@@ -9,13 +12,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from build import ESP_BYTES, GIB, MAX_CAPACITY, MIB, MIN_CAPACITY, disk, disk_capacity
-from verify import LABELS, signed_capacity, standalone_header
+from build import state_image
+from verify import LABELS, check_empty_state, signed_capacity, standalone_header
 
 
 def layout(root_bytes):
     parts = []
     offset = MIB
-    sizes = (ESP_BYTES, 8192, 4096, root_bytes)
+    sizes = (ESP_BYTES, 8192, 4096, root_bytes, GIB)
     for label, length in zip(LABELS, sizes, strict=True):
         parts.append({
             "label": label, "length": length, "start": offset, "end": offset + length,
@@ -26,8 +30,21 @@ def layout(root_bytes):
 
 
 class CapacityTests(unittest.TestCase):
+    @unittest.skipUnless(all(shutil.which(name) for name in ("mkfs.ext4", "e2fsck", "debugfs")),
+                         "requires e2fsprogs")
+    def test_factory_state_is_clean_and_cannot_be_reinitialized(self):
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / "state.img"
+            state_image(image, uuid.uuid4())
+            check_empty_state(image)
+            with self.assertRaises(FileExistsError):
+                state_image(image, uuid.uuid4())
+            subprocess.run(["debugfs", "-w", "-R", "mkdir pool", image], check=True)
+            with self.assertRaisesRegex(ValueError, "pre-populated"):
+                check_empty_state(image)
+
     def test_round_only_after_adding_the_esp_and_both_gpt_reservations(self):
-        overhead = 2 * MIB + ESP_BYTES + 8192 + 4096
+        overhead = 2 * MIB + ESP_BYTES + 8192 + 4096 + GIB
         for logical in (MIN_CAPACITY, MIN_CAPACITY + GIB, MAX_CAPACITY):
             exact = logical - overhead
             with self.subTest(logical=logical):
@@ -43,8 +60,8 @@ class CapacityTests(unittest.TestCase):
     def test_reject_bad_size_fields_and_invalid_layouts(self):
         for value in (0, -4096, True, 8192.0, "8192", None, 4097, 1 << 128):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                disk_capacity([ESP_BYTES, 8192, value, 4096])
-        for sizes in ([4096] * 4, [ESP_BYTES, 4096], [ESP_BYTES] * 5):
+                disk_capacity([ESP_BYTES, 8192, value, 4096, GIB])
+        for sizes in ([4096] * 4, [ESP_BYTES, 4096], [ESP_BYTES] * 5, [ESP_BYTES, 8192, 4096, 12288]):
             with self.subTest(sizes=sizes), self.assertRaises(ValueError):
                 disk_capacity(sizes)
         for field, value in (
@@ -87,7 +104,7 @@ class CapacityTests(unittest.TestCase):
         table = {"label": "gpt", "sectorsize": 512, "partitions": parts}
         sizes = {
             "root.img": MIN_CAPACITY, "runtime.squashfs": 8192,
-            "runtime.verity": 4096, "fixture.raw": MIN_CAPACITY + GIB,
+            "runtime.verity": 4096, "state.img": GIB, "fixture.raw": MIN_CAPACITY + 2 * GIB,
         }
 
         real_stat = Path.stat
@@ -109,15 +126,16 @@ class CapacityTests(unittest.TestCase):
                 patch.object(Path, "is_symlink", return_value=False),
                 patch.object(Path, "open") as stream,
                 patch("build.in_tools") as repart,
+                patch("build.state_image"),
                 patch("build.output", return_value=json.dumps({"partitiontable": table})),
                 patch("build.digest", return_value="ab" * 32),
                 patch("build.run"),
             ):
                 stream.return_value.__enter__.return_value.read.return_value = bytes(MIB)
                 items = disk(work, work, work, "fixture.raw", "fixture.qcow2")
-                self.assertIn(f"--size={MIN_CAPACITY + GIB}", repart.call_args.args)
+                self.assertIn(f"--size={MIN_CAPACITY + 2 * GIB}", repart.call_args.args)
                 self.assertIn("--discard=yes", repart.call_args.args)
-                self.assertEqual(signed_capacity({**desc, "partitions": items}), MIN_CAPACITY + GIB)
+                self.assertEqual(signed_capacity({**desc, "partitions": items}), MIN_CAPACITY + 2 * GIB)
                 sizes["fixture.raw"] = MIN_CAPACITY
                 with self.assertRaisesRegex(ValueError, "GPT disk"):
                     disk(work, work, work, "fixture.raw", "fixture.qcow2")

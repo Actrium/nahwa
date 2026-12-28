@@ -35,7 +35,7 @@ fn config_is_scoped_and_contains_no_invitation() -> Result<()> {
     binding.service = Uuid::from_u128(1);
     binding.storage_bytes = 2 << 30;
     binding.validate()?;
-    let config = binding.config(&binding.root());
+    let config = binding.config();
     let cfg: toml::Value = toml::from_str(&config)?;
     assert_eq!(cfg["state"].as_str(), Some("/var/lib/asp-agent"));
     assert_eq!(cfg["capacity"]["backend"].as_str(), Some("vm"));
@@ -48,6 +48,10 @@ fn config_is_scoped_and_contains_no_invitation() -> Result<()> {
     ));
     assert!(socket.as_os_str().len() < 108);
     let oci: toml::Value = toml::from_str(&binding.oci())?;
+    assert_eq!(
+        oci["state-dir"].as_str(),
+        binding.root().join("agent/work/oci").to_str()
+    );
     assert_eq!(
         oci["bubblewrap"].as_str(),
         Some(binding.root().join("tools/bwrap").to_str().unwrap())
@@ -128,7 +132,7 @@ fn registration_and_volume_activation_are_distinct() -> Result<()> {
     e.registration_profile = [2; 32];
     e.validate()?;
     assert_ne!(binding, e.binding()?);
-    assert!(prepare_limited(&e).is_err());
+    assert!(prepare_pool(&e).is_err());
     e.registration_profile = [0; 32];
     assert!(e.validate().is_err());
     Ok(())
@@ -186,30 +190,33 @@ fn registration_only_never_advertises_a_workload_or_data_volume() -> Result<()> 
     let e = enrollment();
     e.validate()?;
     {
-        let raw = e.config(Path::new(LIMITED));
+        let raw = e.config();
         let cfg: toml::Value = toml::from_str(&raw)?;
         assert!(!raw.contains("/data"));
         assert!(!raw.contains("tools"));
         assert!(!raw.contains("packages.example"));
-        assert!(cfg.get("oci_template").is_none());
+        assert_eq!(
+            cfg["oci_template"].as_str(),
+            Some("/run/actrium/agent/oci.toml")
+        );
         assert_eq!(
             cfg["ca_certificate"].as_str(),
-            Some("/run/actrium/registration/agent/asp-ca.pem")
+            Some("/var/lib/actrium/pool/agent/asp-ca.pem")
         );
         assert_eq!(cfg["capacity"]["storage_bytes"].as_integer(), Some(0));
         assert!(cfg["capacity"]["profiles"].as_array().unwrap().is_empty());
     }
     let unit = format!(
-        "ExecStart={AGENT_BIN} asp-agent run --root {LIMITED} --config {LIMITED}/agent/config.toml\nBindPaths={LIMITED}/agent/state:/var/lib/asp-agent\n"
+        "ExecStart={AGENT_BIN} asp-agent run --root {POOL} --config {POOL}/agent/config.toml\nBindPaths={POOL}/agent/state:/var/lib/asp-agent\n"
     );
-    agent::registration_template(&unit)?;
+    agent::agent_template(&unit)?;
     for bad in [
-        unit.replace(LIMITED, "/data"),
+        unit.replace(POOL, "/data"),
         unit.replace(AGENT_BIN, "/opt/actr/launcher/actr"),
         format!("{unit}Requires=actr-confidential-broker.service\n"),
         format!("{unit}ExecStart=/bin/false\n"),
     ] {
-        assert!(agent::registration_template(&bad).is_err());
+        assert!(agent::agent_template(&bad).is_err());
     }
     Ok(())
 }

@@ -7,7 +7,9 @@
    through trusted per-instance User Data. ASP returns the Agent issuer.
 2. Register the Agent. Authenticate the pool, boot identity and proposed
    service volume before approving it through ASP. Activate the fresh
-   volume explicitly. The Agent's mTLS identity must survive the migration.
+   volume explicitly. The Agent PID and mTLS identity must remain stable.
+   Follow [boot reauthorization](../images/actrium-os/PROVISIONING.md#reboot-with-the-same-pool)
+   when reusing the same system and workload disks.
 3. Authorize the exact [Service assignment](serving-sessions.md#service-approval)
    through ASP. Each launch needs a matching current start or restart
    operation. Independently approve the [OS and Runtime baseline](measured-boot.md#provisioning-capable-release-baselines).

@@ -72,7 +72,7 @@ Use one-way Cargo dependencies. A fresh public checkout must resolve its lockfil
 | `nahwa-appraiser` | `crates/nahwa-appraiser` | Verify bounded DCAP, CCEL and accelerator inputs inside the verifier trust domain. Return typed observations. Expose diagnostics through the optional `actr confidential evidence` commands. |
 | `nahwa-gpu` and `nahwa-integrity` | Lease, inventory, CDI, private nodes, release and model checks | Run in the measured launcher. Produce an observed device plan, fenced local guard and authenticated read-only handles. Separate the local device lock from remote lease authority. |
 | `nahwa-launcher` | Protected workload lifecycle | Manage one launch state machine, process handles, readiness, teardown and crash recovery. Delegate execution and observation to the OS supervisor and public lifecycle. |
-| Guest provisioning | `crates/nahwa-provision` | Register a temporary Agent and activate a fresh service volume only after online ASP authorization. |
+| Guest provisioning | `crates/nahwa-provision` | Retain an Agent on the system state partition and activate a service volume only after online ASP authorization. |
 | Command profiles | `bins/actr` and public `actr-cli` | Build `agent`, `launcher` and `runtime` separately. The Launcher provides `actr confidential broker` and `actr confidential workload` to independent processes. Build `operator` only for workstations. |
 | Verifier entry | `bins/nahwa-loran` | Inject the hardware appraisal library into Loran. Keep signing and admission in the verifier trust domain. |
 
@@ -184,7 +184,7 @@ The signed manifest commits to the OCI payload, runtime image, model index and e
 
 ### From an ASP-approved package to a running Service
 
-[Fresh ASP registration](../images/actrium-os/PROVISIONING.md) uses volatile state. The Agent advertises zero storage and an empty profile list until ASP authorizes a dedicated volume. Explicit activation checks hardware and volume identity, migrates credentials and starts the Broker. Cold boot requires new enrollment.
+[Fresh ASP registration](../images/actrium-os/PROVISIONING.md) uses a dedicated, unencrypted system state partition. The same Agent process reports OCI storage after authorization and explicit activation of the business volume. Returning pools require new boot authorization and a higher deployment generation.
 
 1. Stream the OCI payload, RPC and privacy contracts, ordered model inventory, model files and runtime image into ZIP64. Sign names, lengths and hashes in the manifest. Verify the completed archive, OCI descriptor and every signed file before making the artifact available. Keep signing material off the worker.
 2. Approve the volume, release and deployment through ASP. Bind the exact pool, Service, package, signed Profile, measured inventory, device, resources and hardware policy. Require a current start or restart operation and revision. Keep workload delivery independent of enrollment.
@@ -242,7 +242,7 @@ Use [G0–G5](../images/actrium-os/BUILD.md#5-implementation-milestones-and-stop
 - [ ] Build the three measured profiles, provisioner, provider, Loran, diagnostics, collector workspace and OS against pinned public revisions. Check lockfiles, SBOM, tool hashes and the complete executed dependency chain without Python outside the workload.
 - [ ] Compare shared vectors, exact evidence bytes and signature domains. Reject a forged chain, stale collateral, replay after restart, changed reference, altered endpoint, substituted provider and malformed advisory lists. Preserve newly observed valid advisory IDs.
 - [ ] Confirm all four `default-v1` allowed combinations, exact warning order and denial for invalid or missing evidence. Demonstrate that private authorization and model-key operations are unreachable.
-- [ ] Verify storage-independent registration, rejection of workload placement at zero storage, unchanged unrelated volumes and fresh enrollment after cold restart.
+- [ ] Verify storage-independent registration, rejection of workload placement at zero storage, unchanged unrelated volumes and explicit ASP reauthorization after cold restart.
 - [ ] Deploy the signed public-model archive through the test ASP on authorized storage. Exercise a cache miss, a cache hit, altered bytes, and rejection of unapproved retrieval sources. Match pool, operation, revision, application, Actr key, live instance, generation, archive, OCI and model digests across Agent, supervisor and Loran. Observe ready only after fresh checks, with no Publisher upload.
 - [ ] Validate encrypted Responses creation, polling, cancellation, known public answers, a stream interrupted by revocation, renewal, supersession and denial of old leases and replayed ciphertext. Include a client in a separate process and verify the live registered route independently of a local loopback probe.
 - [ ] Inject service restarts, concurrent placements, storage pressure, lost supervision and failed cleanup. Prove device denial before grant and after release, empty process and mount state, preserved host permissions and quarantine when uncertain.

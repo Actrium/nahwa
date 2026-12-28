@@ -1,9 +1,8 @@
 //! Privileged fresh-boot requests to the measured ASP mTLS authority.
-use super::load;
+use super::{Binding, load, placement_digest};
 use crate::enrollment::{self, Enrollment};
 use anyhow::{Context, Result, ensure};
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,7 +12,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const REGISTRATION: &str = "/run/actrium/registration";
+use crate::state::POOL;
 const MAX_REPLY: usize = 144 * 1024;
 
 #[derive(Debug)]
@@ -29,20 +28,6 @@ impl std::error::Error for TransientAspError {}
 
 pub(crate) fn is_transient_asp_error(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| cause.is::<TransientAspError>())
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Binding {
-    pool_id: Uuid,
-    service_id: Uuid,
-    agent_spki_sha256: [u8; 32],
-    host_identity_sha256: [u8; 32],
-    rootfs_sha256: [u8; 32],
-    filesystem_uuid: Uuid,
-    partition_uuid: Uuid,
-    bytes: u64,
-    free_bytes: u64,
 }
 
 struct BootIdentity {
@@ -84,7 +69,7 @@ fn local_identity(root: &Path) -> Result<BootIdentity> {
 
 pub(crate) fn public_boot_identity() -> Result<Value> {
     load()?.context("missing measured fresh ASP profile")?;
-    let identity = local_identity(Path::new(REGISTRATION))?;
+    let identity = local_identity(Path::new(POOL))?;
     Ok(
         json!({ "pool":identity.pool, "agent_sha256":hex::encode(identity.agent),
         "rootfs_sha256":hex::encode(identity.rootfs), "boot_identity_sha256":hex::encode(identity.host) }),
@@ -203,7 +188,7 @@ fn request(
 
 pub(crate) fn activate_volume() -> Result<()> {
     let profile = load()?.context("missing measured fresh ASP profile")?;
-    let registration = Path::new(REGISTRATION);
+    let registration = Path::new(POOL);
     let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(registration)?;
     let identity = local_identity(registration)?;
     let query = json!({"rootfs_sha256":identity.rootfs,"host_identity_sha256":identity.host,"nonce":nonce()?});
@@ -228,7 +213,7 @@ pub(crate) fn activate_volume() -> Result<()> {
     let (cpu_millis, memory_bytes) = profile.capacity()?;
     let enrollment = Enrollment {
         service: binding.service_id,
-        registration_profile: Sha256::digest(&record).into(),
+        registration_profile: placement_digest(&record)?,
         invitation: None,
         provider,
         port,
@@ -250,8 +235,8 @@ pub(crate) fn activate_volume() -> Result<()> {
 pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64) -> Result<Value> {
     load()?.context("missing measured fresh ASP profile")?;
     let root = PathBuf::from(format!("/data/nahwa-{}", service.simple()));
-    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(&root)?;
-    let identity = local_identity(&root)?;
+    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(Path::new(POOL))?;
+    let identity = local_identity(Path::new(POOL))?;
     let raw = enrollment::read_fresh_volume_binding(&root)?;
     let local: Binding = serde_json::from_slice(&raw)?;
     ensure!(
@@ -291,8 +276,8 @@ pub(crate) fn accelerator_slot(op: &str, service: Uuid, request_raw: &[u8]) -> R
     );
     load()?.context("missing measured fresh ASP profile")?;
     let root = PathBuf::from(format!("/data/nahwa-{}", service.simple()));
-    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(&root)?;
-    let identity = local_identity(&root)?;
+    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(Path::new(POOL))?;
+    let identity = local_identity(Path::new(POOL))?;
     let raw = enrollment::read_fresh_volume_binding(&root)?;
     let local: Binding = serde_json::from_slice(&raw)?;
     ensure!(

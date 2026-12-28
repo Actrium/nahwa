@@ -69,11 +69,13 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
     };
     *phase = "fresh-root";
     root_hash()?;
-    enrollment::prepare_limited(&registration.enrollment)?;
+    *phase = "state";
+    crate::state::mount()?;
+    enrollment::prepare_pool(&registration.enrollment)?;
     *phase = "network";
     registration.network.connect()?;
     *phase = "fresh-enrollment";
-    enrollment::activate_limited(&registration.enrollment)?;
+    enrollment::start_pool(&registration.enrollment)?;
     Ok("registered-storage-offline")
 }
 

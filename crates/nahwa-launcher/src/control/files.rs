@@ -145,7 +145,9 @@ pub(super) fn service_id(root: &Path) -> Result<Uuid> {
 fn agent_service_dir(root: &Path, service: Uuid, uid: u32) -> Result<(File, OFlags)> {
     // The dynamic user's state may change under us. Pin each ancestor and
     // never follow a symlink or a device supplied as deployment.json.
-    let mut dir = File::open(root.join("agent"))?;
+    let parent = root.join("agent");
+    ensure!(parent.canonicalize()? == parent, "unexpected pool path");
+    let mut dir = File::open(parent)?;
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::NONBLOCK;
     for name in ["state", "services", &service.to_string()] {
         dir = File::from(openat(
@@ -171,11 +173,12 @@ pub(super) fn agent_deployment(root: &Path, service: Uuid, uid: u32) -> Result<V
 
 pub(super) fn snapshot_credential(
     root: &Path,
+    pool: &Path,
     ticket: &Ticket,
     raw: &[u8],
     uid: u32,
 ) -> Result<()> {
-    let (dir, flags) = agent_service_dir(root, ticket.service, uid)?;
+    let (dir, flags) = agent_service_dir(pool, ticket.service, uid)?;
     let target = snapshot_path(root, ticket).with_file_name(CREDENTIAL_NAME);
     let parent = target.parent().context("missing credential directory")?;
     trusted_dir(parent, true)?;
@@ -193,7 +196,7 @@ pub(super) fn snapshot_credential(
     }
     check_credential_scope(&credential, ticket, raw)?;
     ensure!(
-        agent_deployment(root, ticket.service, uid)? == raw,
+        agent_deployment(pool, ticket.service, uid)? == raw,
         "Agent deployment changed during credential staging"
     );
     if !target.try_exists()? {

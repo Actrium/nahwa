@@ -42,8 +42,8 @@ MAX_CAPACITY = 512 * GIB
 
 
 def disk_capacity(lengths):
-    """Reserve both GPT ends and round the four exact extents to a whole GiB."""
-    require(len(lengths) == 4 and lengths[0] == ESP_BYTES, "unexpected partition set")
+    """Reserve both GPT ends and round the five exact extents to a whole GiB."""
+    require(len(lengths) == 5 and lengths[0] == ESP_BYTES and lengths[-1] == GIB, "unexpected partition set")
     needed = 2 * MIB
     for size in lengths:
         require(
@@ -304,6 +304,15 @@ def firmware(tools, keys, work, out, root, runtime, public, *, needles=None):
     boot_reference(boot)
 
 
+def state_image(target, seed):
+    """Initialize only a new regular image on the builder, never a guest device."""
+    with target.open("xb") as stream:
+        stream.truncate(GIB)
+    run("mkfs.ext4", "-q", "-F", "-L", "actrium-state", "-U", str(seed), "-E",
+        f"root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0,hash_seed={seed}", target,
+        env={**os.environ, "E2FSPROGS_FAKE_TIME": str(EPOCH)})
+
+
 def disk(tools, work, out, image_name, qcow_name):
     """Create a regular-file disk in an isolated tools tree with no host devices."""
     image = out / image_name
@@ -313,6 +322,7 @@ def disk(tools, work, out, image_name, qcow_name):
         ("actrium-runtime", out / "runtime/runtime.squashfs"),
         ("actrium-rt-hash", out / "runtime/runtime.verity"),
         ("actrium-rootfs", work / "root.img"),
+        ("actrium-state", work / "state.img"),
     ]
     require(
         image_name == image.name and image_name.endswith(".raw")
@@ -320,9 +330,10 @@ def disk(tools, work, out, image_name, qcow_name):
         and not os.path.lexists(image) and not os.path.lexists(out / qcow_name),
         "expected two fresh image files",
     )
+    seed = uuid.uuid5(uuid.NAMESPACE_URL, image_name + "/" + digest(work / "root.img"))
+    state_image(work / "state.img", uuid.uuid5(seed, "actrium-state"))
     lengths = [ESP_BYTES if source is None else source.stat().st_size for _, source in sources]
     capacity = disk_capacity(lengths)
-    seed = uuid.uuid5(uuid.NAMESPACE_URL, image_name + "/" + digest(work / "root.img"))
     in_tools(
         tools,
         out,
@@ -339,7 +350,8 @@ def disk(tools, work, out, image_name, qcow_name):
         f"--seed={seed}",
         "--definitions=/tmp/repart.d",
         f"/tmp/image/{image_name}",
-        readonly=((definitions, "/tmp/repart.d"), (work / "root.img", "/tmp/root.img")),
+        readonly=((definitions, "/tmp/repart.d"), (work / "root.img", "/tmp/root.img"),
+                  (work / "state.img", "/tmp/state.img")),
     )
     # Authenticate the generated ESP, but retain the original, independent
     # source digests for the data partitions. verify.py rechecks them on disk.

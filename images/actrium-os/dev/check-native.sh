@@ -34,6 +34,17 @@ for unit in actrium-check.service actrium-h20.service actrium-provision.service;
     systemctl is-active --quiet "$unit" || fail "boot checks"
 done
 [[ -s /run/actrium/provision.state && ! -L /run/actrium/provision.state ]] || fail "provisioning status"
+[[ -b $(cat /run/actrium/state-device) ]] || fail "missing state partition"
+if grep -q '^registered' /run/actrium/provision.state; then
+    [[ $(findmnt -n -M /var/lib/actrium -o SOURCE) == "$(cat /run/actrium/state-device)" &&
+       $(findmnt -n -M /var/lib/actrium -o FSTYPE) == ext4 ]] || fail "state mount"
+    for flag in rw nosuid nodev noexec; do
+        findmnt -n -M /var/lib/actrium -o OPTIONS | tr ',' '\n' | grep -qx "$flag" || fail "state mount flags"
+    done
+    pid=$(systemctl show actr-asp-agent.service --value --property=MainPID)
+    [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef /opt/actr/agent/actr &&
+       /proc/$pid/root/var/lib/asp-agent -ef /var/lib/actrium/pool/agent/state ]] || fail "Agent state binding"
+fi
 [[ -x /usr/sbin/blkid && -x /usr/sbin/veritysetup ]] || fail "block device tools"
 for tool in systemctl systemd-run nsenter timeout udevadm ip mount umount unshare findmnt mktemp \
     bwrap umoci nvidia-smi timedatectl networkctl lsblk systemd-analyze openssl setpriv; do

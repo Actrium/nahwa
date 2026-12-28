@@ -83,7 +83,7 @@ def layout_digest(path, capacity, partitions):
         tail = (last - 32) * SECTOR
         require(zlib.crc32(entries) == crc and entries == read_at(fd, tail, TABLE_SIZE),
                 "damaged GPT entries")
-        require(len(partitions) == 4 and not any(entries[4 * ENTRY_SIZE:]), "extra GPT entries")
+        require(len(partitions) == 5 and not any(entries[5 * ENTRY_SIZE:]), "extra GPT entries")
         ids = {guid, bytes(16)}
         cursor = 2 * SECTOR + TABLE_SIZE
         for index, part in enumerate(partitions):

@@ -6,6 +6,11 @@ Agent, Launcher, Provisioner or another measured system component,
 build and qualify a complete OS image. Keep the running instance and
 its original disks intact during evaluation.
 
+The fifth partition stores the unencrypted pool identity. A whole-disk
+replacement also replaces this state. Treat an OS upgrade as a new
+enrollment. Rebinding an existing pool requires an unchanged OS root,
+Agent key and workload volume. Never distribute a used state partition.
+
 ## What is measured
 
 The UKI commits to the kernel, boot parameters, initramfs and integrity

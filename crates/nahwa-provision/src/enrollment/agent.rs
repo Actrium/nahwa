@@ -197,180 +197,58 @@ fn client_identity(key: &[u8], certificate: &[u8]) -> Result<reqwest::Identity> 
     Ok(identity?)
 }
 
+// A boot-local activation record admits only the authorized data mount. The
+// Agent keeps its original executable, state bind and process throughout.
 #[cfg(target_os = "linux")]
-fn identity_directories(root: &Path, owner: (u32, u32)) -> Result<()> {
-    ensure!(root.canonicalize()? == root, "untrusted identity root");
-    directory(root, (0, 0), 0o711, false)?;
-    directory(&root.join("control"), (0, 0), 0o700, false)?;
-    directory(&root.join("agent"), (0, 0), 0o711, false)?;
-    directory(&root.join("agent/state"), owner, 0o700, false)?;
-    Ok(())
-}
-
-// Both roots have already been selected by privileged code. The source Agent
-// must be stopped while its current identity is checked and copied.
-#[cfg(target_os = "linux")]
-fn migrate_between(
-    source: &Path,
-    target: &Path,
-    owner: (u32, u32),
-    expected_pool: Uuid,
-    expected_agent: &[u8; 32],
-    server_ca: &[u8],
-) -> Result<()> {
-    ensure!(
-        source != target && !expected_pool.is_nil() && *expected_agent != [0; 32],
-        "invalid migration identity"
-    );
-    identity_directories(source, owner)?;
-    identity_directories(target, owner)?;
-    for root in [source, target] {
-        ensure!(
-            read(&root.join("agent/asp-ca.pem"), (0, owner.1), 0o640, 16384)? == server_ca,
-            "ASP server CA differs from the approved enrollment"
-        );
-    }
-    ensure!(
-        credentials(source, owner, false)? == Some(expected_pool),
-        "unexpected source pool"
-    );
-    let source_key = read(
-        &source.join("agent/state/agent-key.pem"),
-        owner,
-        0o600,
-        8192,
-    )?;
-    let agent_digest: [u8; 32] = Sha256::digest(agent_public_key(&source_key)?).into();
-    ensure!(
-        &agent_digest == expected_agent,
-        "source Agent key differs from the authorization"
-    );
-    let source_record = read(
-        &source.join("agent/state/agent-enrollment.json"),
-        owner,
-        0o600,
-        32768,
-    )?;
-    let source_pool = read(&source.join("control/pool.id"), (0, 0), 0o600, 64)?;
-    ensure!(
-        source_pool == expected_pool.to_string().as_bytes(),
-        "source pool pin changed"
-    );
-    let issuer = read(&source.join("control/agent-ca.pem"), (0, 0), 0o600, 16384)?;
-    let files: [(&str, &[u8], (u32, u32)); 5] = [
-        ("control/agent-ca.pem", &issuer, (0, 0)),
-        ("control/agent-spki.sha256", expected_agent, (0, 0)),
-        ("agent/state/agent-key.pem", &source_key, owner),
-        ("agent/state/agent-enrollment.json", &source_record, owner),
-        ("control/pool.id", &source_pool, (0, 0)),
-    ];
-    // Check all existing destination files before writing any missing file.
-    for (name, data, file_owner) in &files {
-        let path = target.join(name);
-        if exists(&path)? {
-            install::exact_owned(&path, data, 0o600, *file_owner, false)?;
-        }
-    }
-    for (name, data, file_owner) in &files {
-        install::exact_owned(&target.join(name), data, 0o600, *file_owner, true)?;
-    }
-    ensure!(
-        credentials(target, owner, false)? == Some(expected_pool)
-            && credentials(source, owner, false)? == Some(expected_pool),
-        "Agent credentials changed during migration"
-    );
-    for (name, data, file_owner) in files {
-        ensure!(
-            read(&source.join(name), file_owner, 0o600, data.len() as u64)? == data,
-            "source credentials changed during migration"
-        );
-    }
-    Ok(())
-}
-
-// The caller holds the registration and data-volume locks and has verified
-// the ASP storage approval and the actual disk before preparing target.
-#[cfg(target_os = "linux")]
-pub(super) fn migrate_credentials(
-    e: &Enrollment,
-    expected_pool: Uuid,
-    expected_agent: &[u8; 32],
-) -> Result<()> {
-    authority(e)?;
-    volatile_root()?;
-    ensure!(
-        e.invitation.is_none() && !e.service.is_nil() && e.storage_bytes > 0,
-        "invalid promotion enrollment"
-    );
-    let state = checked(
-        SYSTEMCTL,
-        &["show", "--value", "--property=ActiveState", AGENT],
-        &[],
-    )?;
-    let pid = checked(
-        SYSTEMCTL,
-        &["show", "--value", "--property=MainPID", AGENT],
-        &[],
-    )?;
-    ensure!(
-        matches!(state.as_slice(), b"inactive\n" | b"failed\n") && pid == b"0\n",
-        "registration Agent must be stopped"
-    );
+pub(super) fn activate_broker(e: &Enrollment) -> Result<()> {
     let owner = identity("asp-agent")?;
     let root = e.root();
-    let seal = root.join(".prepared");
-    let binding = e.binding()?;
-    if exists(&seal)? {
-        exact(&seal, &binding, 0o600, 0, false)?;
-    }
-    migrate_between(
-        Path::new(LIMITED),
-        &root,
-        owner,
-        expected_pool,
-        expected_agent,
-        e.ca_pem.as_bytes(),
+    active(Path::new(POOL), AGENT, AGENT_BIN, owner)?;
+    let runtime = volatile_root()?.join("agent");
+    directory(&runtime, (0, owner.1), 0o710, true)?;
+    exact(
+        &runtime.join("oci.toml"),
+        e.oci().as_bytes(),
+        0o640,
+        owner.1,
+        true,
     )?;
-    // A partially copied identity remains unsealed and can only be resumed
-    // after the same ASP binding and destination files are rechecked.
-    exact(&seal, &binding, 0o600, 0, true)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn promote(e: &Enrollment, pool: Uuid, spki: &[u8; 32]) -> Result<()> {
-    let units = Path::new("/run/systemd/system");
-    let agent_unit = units.join(AGENT);
-    let broker_unit = units.join(BROKER);
-    let template = Path::new("/usr/lib/actrium/actr-enroll.service.in");
-    let limited = read(template, (0, 0), 0o644, 8192)?;
-    registration_template(std::str::from_utf8(&limited)?)?;
-    exact(&agent_unit, &limited, 0o644, 0, false)?;
-    ensure!(!exists(&broker_unit)?, "Broker already configured");
-    active(Path::new(LIMITED), AGENT, AGENT_BIN, identity("asp-agent")?)?;
-    checked(SYSTEMCTL, &["stop", AGENT], &[])?;
-
-    let promoted = (|| -> Result<()> {
-        migrate_credentials(e, pool, spki)?;
-        // start() installs and verifies the two immutable full-mode templates.
-        exact(&agent_unit, &limited, 0o644, 0, false)?;
-        fs::remove_file(&agent_unit)?;
-        start(e, &e.root())?;
+    let marker = runtime.join("active.json");
+    ensure!(!exists(&marker)?, "workload already activated");
+    units(e, false)?;
+    let result = (|| -> Result<()> {
+        checked(SYSTEMCTL, &["start", BROKER], &[])?;
+        let socket = root.join("agent/control.sock");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            use std::os::unix::fs::FileTypeExt;
+            active(&root, BROKER, "tools/launcher/actr", (0, 0))?;
+            if let Ok(md) = socket.symlink_metadata()
+                && md.file_type().is_socket()
+                && md.uid() == 0
+                && md.gid() == owner.1
+                && md.mode() & 0o777 == 0o660
+            {
+                break;
+            }
+            ensure!(Instant::now() < deadline, "Broker not ready");
+            thread::sleep(Duration::from_millis(100));
+        }
+        active(Path::new(POOL), AGENT, AGENT_BIN, owner)?;
+        let data = serde_json::to_vec(&serde_json::json!({
+            "service":e.service, "storage_bytes":e.storage_bytes,
+            "device":fs::metadata(DATA)?.dev()
+        }))?;
+        exact(&marker, &data, 0o640, owner.1, true)?;
         crate::boot::report("registered", "on")
     })();
-
-    if promoted.is_err() {
-        checked(SYSTEMCTL, &["stop", AGENT], &[])?;
-        if exists(&broker_unit)? {
-            checked(SYSTEMCTL, &["stop", BROKER], &[])?;
-            fs::remove_file(&broker_unit)?;
+    if result.is_err() {
+        if exists(&marker)? {
+            fs::remove_file(&marker)?;
         }
-        crate::boot::store(units, AGENT, &limited, 0o644)?;
-        checked(SYSTEMCTL, &["daemon-reload"], &[])?;
-        checked(SYSTEMCTL, &["start", AGENT], &[])?;
-        active(Path::new(LIMITED), AGENT, AGENT_BIN, identity("asp-agent")?)?;
-        return promoted;
+        checked(SYSTEMCTL, &["stop", BROKER], &[])?;
     }
-    Ok(())
+    result
 }
 
 pub(super) fn render(template: &str, e: &Enrollment) -> Result<String> {
@@ -384,11 +262,11 @@ pub(super) fn render(template: &str, e: &Enrollment) -> Result<String> {
     Ok(body)
 }
 
-pub(super) fn registration_template(source: &str) -> Result<()> {
+pub(super) fn agent_template(source: &str) -> Result<()> {
     let start = format!(
-        "ExecStart={AGENT_BIN} asp-agent run --root {LIMITED} --config {LIMITED}/agent/config.toml"
+        "ExecStart={AGENT_BIN} asp-agent run --root {POOL} --config {POOL}/agent/config.toml"
     );
-    let bind = format!("BindPaths={LIMITED}/agent/state:/var/lib/asp-agent");
+    let bind = format!("BindPaths={POOL}/agent/state:/var/lib/asp-agent");
     ensure!(
         !source.contains(BROKER)
             && !source.contains("/data")
@@ -403,7 +281,7 @@ pub(super) fn registration_template(source: &str) -> Result<()> {
     Ok(())
 }
 
-fn units(e: &Enrollment, limited: bool) -> Result<()> {
+fn units(e: &Enrollment, agent: bool) -> Result<()> {
     let base = Path::new("/run/systemd/system");
     ensure!(
         base.canonicalize()? == base
@@ -411,21 +289,17 @@ fn units(e: &Enrollment, limited: bool) -> Result<()> {
             && base.metadata()?.mode() & 0o022 == 0,
         "untrusted runtime unit directory"
     );
-    let names: &[&str] = if limited { &[AGENT] } else { &[BROKER, AGENT] };
-    if limited {
+    let names: &[&str] = if agent { &[AGENT] } else { &[BROKER] };
+    if agent {
         ensure!(!exists(&base.join(BROKER))?, "broker already installed");
     }
     for name in names {
-        let file = if limited {
-            "actr-enroll.service.in".to_string()
-        } else {
-            format!("{name}.in")
-        };
+        let file = format!("{name}.in");
         let template = Path::new("/usr/lib/actrium").join(file);
         let source = read(&template, (0, 0), 0o644, 8192)?;
         let source = std::str::from_utf8(&source)?;
-        let unit = if limited {
-            registration_template(source)?;
+        let unit = if agent {
+            agent_template(source)?;
             source.to_string()
         } else {
             render(source, e)?
@@ -503,30 +377,20 @@ fn invitation(token: &str, group: u32) -> Result<Invitation> {
     Ok(guard)
 }
 
-pub(super) fn start(e: &Enrollment, root: &Path) -> Result<()> {
-    let limited = root == Path::new(LIMITED);
-    ensure!(
-        limited || root == e.root(),
-        "unexpected registration directory"
-    );
+pub(super) fn start(e: &Enrollment) -> Result<()> {
+    let root = Path::new(POOL);
     let owner = identity("asp-agent")?;
     let prior = credentials(root, owner, e.invitation.is_some())?;
-    units(e, limited)?;
-    let verify = || -> Result<()> {
-        if !limited {
-            active(root, BROKER, "tools/launcher/actr", (0, 0))?;
-        }
-        active(
-            root,
-            AGENT,
-            if limited {
-                AGENT_BIN
-            } else {
-                "tools/agent/actr"
-            },
-            owner,
-        )
-    };
+    #[cfg(target_os = "linux")]
+    if let Some(id) = prior {
+        // A valid old disk snapshot is not a current registration. Confirm it
+        // over the ASP connection pinned by this boot's validated User Data.
+        let (pool, _, session) = tls_identity(root, owner)?;
+        ensure!(pool == id, "pool changed during startup");
+        crate::fresh::confirm_agent(root, id, &session)?;
+    }
+    units(e, true)?;
+    let verify = || active(root, AGENT, AGENT_BIN, owner);
     let running = |name| -> Result<bool> {
         let state = checked(
             SYSTEMCTL,
@@ -540,7 +404,7 @@ pub(super) fn start(e: &Enrollment, root: &Path) -> Result<()> {
         }
     };
     let pool = root.join("control/pool.id");
-    if running(AGENT)? || (!limited && running(BROKER)?) {
+    if running(AGENT)? {
         verify()?;
         let id = prior.context("incomplete registration")?;
         return exact(&pool, id.to_string().as_bytes(), 0o600, 0, false);
@@ -555,9 +419,6 @@ pub(super) fn start(e: &Enrollment, root: &Path) -> Result<()> {
         None
     };
     let start = || -> Result<()> {
-        if !limited {
-            checked(SYSTEMCTL, &["start", BROKER], &[])?;
-        }
         checked(SYSTEMCTL, &["start", AGENT], &[])?;
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -575,12 +436,7 @@ pub(super) fn start(e: &Enrollment, root: &Path) -> Result<()> {
         }
     };
     if start().is_err() {
-        let stop: &[&str] = if limited {
-            &["stop", AGENT]
-        } else {
-            &["stop", AGENT, BROKER]
-        };
-        checked(SYSTEMCTL, stop, &[])?;
+        checked(SYSTEMCTL, &["stop", AGENT], &[])?;
         anyhow::bail!("agent registration did not complete");
     }
     Ok(())
@@ -648,102 +504,6 @@ fn test_credentials(id: Uuid) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
         &csr,
     )?;
     Ok((key, leaf, issuer))
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn migration_copies_only_the_authorized_pool_identity_without_replacement() -> Result<()> {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
-    if !rustix::process::geteuid().is_root() {
-        return Ok(());
-    }
-    let temp = tempfile::tempdir()?;
-    let base = temp.path().canonicalize()?;
-    let source = base.join("source");
-    let target = base.join("target");
-    let alternate = base.join("alternate");
-    let resumed = base.join("resumed");
-    let owner = (0, 0);
-    let id = Uuid::new_v4();
-    let (key, cert, issuer) = test_credentials(id)?;
-    for root in [&source, &target, &alternate, &resumed] {
-        fs::create_dir(root)?;
-        fs::set_permissions(root, fs::Permissions::from_mode(0o711))?;
-        for (name, mode) in [("control", 0o700), ("agent", 0o711), ("agent/state", 0o700)] {
-            fs::create_dir(root.join(name))?;
-            fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode))?;
-        }
-        exact(&root.join("agent/asp-ca.pem"), &cert, 0o640, 0, true)?;
-        if root != &source {
-            continue;
-        }
-        exact(
-            &root.join("control/agent-spki.sha256"),
-            &Sha256::digest(agent_public_key(&key)?),
-            0o600,
-            0,
-            true,
-        )?;
-        fs::write(root.join("control/agent-ca.pem"), &issuer)?;
-        fs::set_permissions(
-            root.join("control/agent-ca.pem"),
-            fs::Permissions::from_mode(0o600),
-        )?;
-    }
-    let record = serde_json::to_vec(&serde_json::json!({
-        "pool_id": id, "certificate": std::str::from_utf8(&cert)?, "agent_ca_pem": std::str::from_utf8(&issuer)?
-    }))?;
-    let pinned_pool = id.to_string();
-    for (name, data) in [
-        ("agent/state/agent-key.pem", key.as_slice()),
-        ("agent/state/agent-enrollment.json", record.as_slice()),
-        ("control/pool.id", pinned_pool.as_bytes()),
-    ] {
-        fs::write(source.join(name), data)?;
-        fs::set_permissions(source.join(name), fs::Permissions::from_mode(0o600))?;
-    }
-    let digest: [u8; 32] = Sha256::digest(agent_public_key(&key)?).into();
-    assert!(migrate_between(&source, &target, owner, Uuid::new_v4(), &digest, &cert).is_err());
-    assert!(migrate_between(&source, &target, owner, id, &[1; 32], &cert).is_err());
-    assert!(!target.join("agent/state/agent-key.pem").exists());
-    let target_ca = target.join("control/agent-ca.pem");
-    fs::write(&target_ca, b"wrong CA")?;
-    assert!(migrate_between(&source, &target, owner, id, &digest, &cert).is_err());
-    assert!(!target.join("agent/state/agent-key.pem").exists());
-    fs::remove_file(&target_ca)?;
-
-    let conflict = target.join("agent/state/agent-enrollment.json");
-    fs::write(&conflict, b"preserve")?;
-    fs::set_permissions(&conflict, fs::Permissions::from_mode(0o600))?;
-    assert!(migrate_between(&source, &target, owner, id, &digest, &cert).is_err());
-    assert_eq!(fs::read(&conflict)?, b"preserve");
-    assert!(!target.join("agent/state/agent-key.pem").exists());
-    fs::remove_file(&conflict)?;
-
-    migrate_between(&source, &target, owner, id, &digest, &cert)?;
-    migrate_between(&source, &target, owner, id, &digest, &cert)?;
-    assert_eq!(fs::read(target.join("agent/state/agent-key.pem"))?, key);
-    assert_eq!(
-        fs::read(target.join("agent/state/agent-enrollment.json"))?,
-        record
-    );
-    assert_eq!(credentials(&target, owner, false)?, Some(id));
-    assert_eq!(fs::read(&target_ca)?, issuer);
-    assert_eq!(fs::read(target.join("control/agent-spki.sha256"))?, digest);
-
-    let partial_key = resumed.join("agent/state/agent-key.pem");
-    fs::write(&partial_key, &key)?;
-    fs::set_permissions(&partial_key, fs::Permissions::from_mode(0o600))?;
-    migrate_between(&source, &resumed, owner, id, &digest, &cert)?;
-    assert_eq!(credentials(&resumed, owner, false)?, Some(id));
-
-    let protected = base.join("protected");
-    fs::write(&protected, b"untouched")?;
-    symlink(&protected, alternate.join("agent/state/agent-key.pem"))?;
-    assert!(migrate_between(&source, &alternate, owner, id, &digest, &cert).is_err());
-    assert_eq!(fs::read(&protected)?, b"untouched");
-    Ok(())
 }
 
 #[test]

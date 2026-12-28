@@ -25,6 +25,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+const POOL: &str = "/var/lib/actrium/pool";
 const MAX_REQUEST: u64 = 2048;
 const START_WAIT: Duration = Duration::from_secs(2110);
 const STATUS_UNIT_WAIT: Duration = Duration::from_secs(2);
@@ -181,8 +182,8 @@ struct ApprovedTask {
 
 impl Broker {
     async fn approved_task(&self, request: &Request, uid: u32) -> Result<ApprovedTask> {
-        let raw = files::agent_deployment(&self.root, self.service, uid)?;
-        let ticket = files::ticket(&raw, self.service, &files::asp_origin(&self.root)?)?;
+        let raw = files::agent_deployment(Path::new(POOL), self.service, uid)?;
+        let ticket = files::ticket(&raw, self.service, &files::asp_origin(Path::new(POOL))?)?;
         ensure!(
             Some(ticket.operation_id) == request.operation_id
                 && Some(ticket.revision) == request.revision,
@@ -228,7 +229,7 @@ impl Broker {
             }
             let snapshot = files::snapshot(&self.root, &ticket, &raw)?;
             if start {
-                files::snapshot_credential(&self.root, &ticket, &raw, uid)?;
+                files::snapshot_credential(&self.root, Path::new(POOL), &ticket, &raw, uid)?;
                 // Persist the high-water mark before side effects. Never launch
                 // twice on ambiguous completion. A failed attempt needs a new op.
                 files::record(&self.root, &ticket, false)?;
@@ -396,7 +397,7 @@ impl Broker {
             let mut raw = Vec::new();
             socket.take(MAX_REQUEST + 1).read_to_end(&mut raw).await?;
             let req = Request::parse(&raw, self.service)?;
-            let agent = unit::agent(&self.root).await?;
+            let agent = unit::agent().await?;
             ensure!(
                 creds.pid().and_then(|p| u32::try_from(p).ok()) == Some(agent.pid)
                     && creds.uid() == agent.uid
@@ -499,7 +500,7 @@ pub async fn serve(root: &Path, service: Uuid) -> Result<()> {
     loop {
         tokio::select! {
             _ = refresh.tick() => {
-                let next = unit::agent(root).await.ok().map(|agent| agent.gid);
+                let next = unit::agent().await.ok().map(|agent| agent.gid);
                 if group != next {
                     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
                     std::os::unix::fs::chown(&path, Some(0), Some(next.unwrap_or(0)))?;
@@ -525,8 +526,8 @@ pub async fn serve(root: &Path, service: Uuid) -> Result<()> {
     }
 }
 
-pub(crate) fn provider(root: &Path) -> Result<String> {
-    let path = root.join("agent/provider");
+pub(crate) fn provider() -> Result<String> {
+    let path = Path::new(POOL).join("agent/provider");
     let md = path.symlink_metadata()?;
     ensure!(
         md.is_file()
@@ -558,7 +559,7 @@ pub(crate) fn assignment(
     files::check_root(root)?;
     let service = files::service_id(root)?;
     let bytes = files::read_snapshot(root, path)?;
-    let t = files::ticket(&bytes, service, &files::asp_origin(root)?)?;
+    let t = files::ticket(&bytes, service, &files::asp_origin(Path::new(POOL))?)?;
     ensure!(
         path == files::snapshot_path(root, &t),
         "unapproved deployment"
@@ -584,7 +585,7 @@ pub fn notify_ready(root: &Path, deployment: &Path, actor_id: &str) -> Result<()
     let ticket = files::ticket(
         &files::read_snapshot(root, deployment)?,
         service,
-        &files::asp_origin(root)?,
+        &files::asp_origin(Path::new(POOL))?,
     )?;
     ensure!(
         deployment == files::snapshot_path(root, &ticket),
@@ -643,14 +644,19 @@ pub(crate) fn cleanup_input(
         ticket.service == owner.service_id
             && ticket.operation_id == owner.operation_id
             && ticket.revision == owner.revision
-            && ticket == files::ticket(&raw, files::service_id(root)?, &files::asp_origin(root)?)?,
+            && ticket
+                == files::ticket(
+                    &raw,
+                    files::service_id(root)?,
+                    &files::asp_origin(Path::new(POOL))?
+                )?,
         "wrong cleanup operation"
     );
     let asp = serde_json::from_slice(&raw)?;
     let approval =
         files::cleanup_input(root, &ticket).context("missing or invalid ASP cleanup record")?;
     ensure!(
-        approval.matches_assignment(&asp) && approval.release.audience == provider(root)?,
+        approval.matches_assignment(&asp) && approval.release.audience == provider()?,
         "cleanup record differs from ASP assignment"
     );
     Ok((approval, asp))
@@ -696,7 +702,7 @@ fn operation_ticket(root: &Path, deployment: &Path) -> Result<Ticket> {
     let ticket = files::ticket(
         &files::read_snapshot(root, deployment)?,
         files::service_id(root)?,
-        &files::asp_origin(root)?,
+        &files::asp_origin(Path::new(POOL))?,
     )?;
     ensure!(
         deployment == files::snapshot_path(root, &ticket),
@@ -754,6 +760,6 @@ pub(crate) async fn maintenance_lock(
     Ok(lock)
 }
 
-pub(crate) async fn agent_uid(root: &Path) -> Result<u32> {
-    Ok(unit::agent(root).await?.uid)
+pub(crate) async fn agent_uid() -> Result<u32> {
+    Ok(unit::agent().await?.uid)
 }

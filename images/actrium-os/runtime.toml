@@ -8,7 +8,7 @@ target = "x86_64-unknown-linux-gnu"
 workload_profile = "actr.container/1"
 host_profile = "actr.oci-host/1"
 ipc = "actr.oci-ipc/1"
-actrium_revision = "33bc963ffb035a450e9bc76eea0ba9a7aee78dd6"
+actrium_revision = "64db2819171344ceb13efdeae24a7f82580463fa"
 dstack_revision = "5c93a28b3ee73f0da5c74686d4d80425afcf78bf"
 
 [build]
@@ -106,7 +106,7 @@ accounts = ["asp-agent", "asp-launcher", "asp-service", "asp-sandbox"]
 mode = "actr asp-agent run"
 account = "asp-agent"
 # The provisioner installs these templates into volatile storage after authorization.
-unit_templates = ["actr-asp-agent.service.in", "actr-confidential-broker.service.in", "actr-enroll.service.in"]
+unit_templates = ["actr-asp-agent.service.in", "actr-confidential-broker.service.in"]
 transient_unit = "asp-workload@.service"
 require_isolated_units = true
 source_dir = "crates/asp-agent/deploy/systemd"

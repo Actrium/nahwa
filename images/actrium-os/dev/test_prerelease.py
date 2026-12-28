@@ -295,21 +295,23 @@ class PrereleaseTests(unittest.TestCase):
 
     def test_unenrolled_templates_limit_roles_and_bind_the_service_root(self):
         folder = Path(__file__).parent / "guest"
-        agent, broker, limited = [(folder / name).read_text() for name in SPEC["asp"]["unit_templates"]]
-        self.assertNotIn("/data", limited)
-        self.assertNotIn("broker", limited)
+        agent, broker = [(folder / name).read_text() for name in SPEC["asp"]["unit_templates"]]
+        self.assertNotIn("/data", agent)
+        self.assertNotIn("broker", agent)
+        self.assertFalse((folder / "actr-enroll.service.in").exists())
         self.assertIn("User=asp-agent\n", agent)
         self.assertIn("User=root\n", broker)
-        self.assertIn("BindPaths=@ROOT@/agent/state:/var/lib/asp-agent\n", agent)
+        self.assertIn("BindPaths=/var/lib/actrium/pool/agent/state:/var/lib/asp-agent\n", agent)
         self.assertIn("ReadWritePaths=/var/lib/asp-agent\n", agent)
-        self.assertIn("ExecStart=@ROOT@/tools/agent/actr asp-agent run --root @ROOT@ "
-                      "--config @ROOT@/agent/config.toml\n", agent)
+        self.assertIn("ConditionPathIsMountPoint=/var/lib/actrium\n", agent)
+        self.assertIn("ConditionPathIsMountPoint=/data\n", broker)
+        self.assertIn("ExecStart=/opt/actr/agent/actr asp-agent run --root /var/lib/actrium/pool "
+                      "--config /var/lib/actrium/pool/agent/config.toml\n", agent)
         self.assertIn("ExecStart=@ROOT@/tools/launcher/actr confidential broker --root @ROOT@ "
                       "--service @SERVICE_UUID@\n", broker)
         for unit in (agent, broker):
             self.assertNotIn("[Install]", unit)
             self.assertIn("NoNewPrivileges=yes\n", unit)
-            self.assertIn("ConditionPathIsMountPoint=/data\n", unit)
             self.assertEqual(unit.count("ExecStart="), 1)
 
     def test_runtime_probes_use_the_exact_role_identity(self):

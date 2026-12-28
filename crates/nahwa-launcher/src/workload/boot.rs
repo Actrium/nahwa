@@ -256,7 +256,7 @@ fn authorize(
             .as_ref()
             .context("missing package selection")?,
     )?;
-    let provider = control::provider(root)?;
+    let provider = control::provider()?;
     ensure!(
         approval.release.audience == provider,
         "direct deployment does not match the measured ASP provider"
@@ -508,7 +508,7 @@ impl Boot {
             "Checking archive manifest signature, layout and Guest binary (skipping full archive/model/runtime readback hashes)"
         );
         if !package::incoming::present(&self.root, d.archive, r.size)? {
-            let uid = control::agent_uid(&self.root).await?;
+            let uid = control::agent_uid().await?;
             package::incoming::import(&self.root, self.operation, uid, d.archive, r.size, || {
                 current()
             })?;

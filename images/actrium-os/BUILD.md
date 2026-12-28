@@ -126,7 +126,7 @@ contains no package-signing key, user credentials or inference service.
 ### Filesystems and startup
 
 The GPT disk uses 512-byte sectors. The builder adds 2 MiB to the sum
-of four 4096-byte-aligned payload lengths for the GPT ends, rounds up
+of five 4096-byte-aligned payload lengths for the GPT ends, rounds up
 to a whole GiB and applies a 64 GiB floor. The current builder caps the
 disk at 512 GiB. Workload delivery has separate [limits](../../docs/rust-migration.md#resource-contract)
 of 128 GiB per archive and 256 GiB for expanded OCI layers. The verifier
@@ -137,6 +137,9 @@ The first partition is a 128 MiB EFI System Partition containing
 `EFI/BOOT/BOOTX64.EFI`.
 The following three partitions carry the separate Runtime filesystem,
 its hash tree and the root filesystem with its appended hash tree.
+Partition 5 is a 1 GiB factory-empty ext4 filesystem, `actrium-state`.
+Its initial bytes are verified on release readback. Its contents change
+after enrollment and are outside the two read-only verity mappings.
 The signed inventory records the actual starts, lengths, ends and source
 digests. Verification reads these ranges from the final disk.
 
@@ -161,11 +164,11 @@ profile without provider credentials. Trusted instance User Data supplies
 the ASP HTTPS endpoint, public server CA and invitation. Enrollment and
 renewal return the Agent certificate and public issuer.
 
-The Agent registers under `/run/actrium/registration` with no storage
-or workload profiles. Separate ASP authorization and explicit activation
-of a dedicated fresh volume are required before the Broker starts.
-Deployment then requires a matching online approval. The boot process
-never formats a volume or grants model access. Login services stay disabled.
+The Agent uses the persistent state partition and starts with no workload
+profiles and zero storage. ASP approval and explicit volume activation
+start the Broker and activate OCI on the same Agent process. A reboot
+requires independent [boot reauthorization](PROVISIONING.md#reboot-with-the-same-pool).
+The guest never formats disks or grants model access at boot.
 
 ### Boot contract
 
@@ -184,7 +187,7 @@ The assembler retains a small set of format-specific operations.
   release signature and checksums, extracts the fallback UKI directly
   from the ESP, checks its PE measurement and embedded sections, verifies
   both block trees and reconstructs the filesystems. The signed release
-  binds the QCOW2 SHA-256, virtual size, GPT metadata and four complete
+  binds the QCOW2 SHA-256, virtual size, GPT metadata and five complete
   partition digests. The verifier checks the protective MBR, both GPT
   headers and entry arrays, exact extents and zero-filled gaps. It skips
   sparse holes and reads every allocated extent in unused space. When

@@ -190,7 +190,7 @@ Both paths run **11 baseline boots**. The [metadata suite](metadata_probe.py)
 uses a restricted virtual NIC and an isolated synthetic HTTP endpoint.
 No signing key, usable invitation, writable data disk or ASP enters these
 cases. Native checks must cover real enrollment, volume authorization,
-identity migration and deployment.
+pool reauthorization and deployment.
 
 Timeouts, missing markers and unrelated emulator failures cannot pass the
 gate. These cases establish neither ASP registration nor hardware trust.
@@ -242,7 +242,10 @@ library and issues the sole live decision.
 3. Follow the [Fresh ASP procedure](../PROVISIONING.md). Confirm the
    Agent registers with zero storage and no workload profiles. Check
    the pool and fresh boot identity before approving the dedicated
-   volume. Activate it explicitly and check the migrated identity.
+   volume. Activate it explicitly. Confirm that the Agent PID and key
+   stay unchanged and that advertised storage comes from `/data`.
+   After a clean shutdown, reauthorize the new boot with the same pool
+   and check that a stale boot or deployment cannot be reused.
    Verify the CPU boot measurements against independent references.
 4. Verify fresh CPU evidence, event-log replay and GPU evidence on the
    new host. Require the matching driver, protected device mode and

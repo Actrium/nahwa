@@ -55,7 +55,8 @@ Collect the exact product, memory and firmware versions, CPU TEE kind, kernel an
 | --- | --- |
 | Obsolete configuration disk, legacy envelope, broken trust pair or invalid invitation | Deny provisioning before workload activation. Confirm no active Broker. |
 | Missing, mismatched or retired ASP approval | Reject the launch and cold spool check. Permit cleanup only after the ASP accelerator authority confirms the exact operation and generation. |
-| No storage authorization, missing, occupied, substituted, unformatted or undersized volume | Preserve existing data. With valid enrollment credentials, expect `registered-storage-offline`, zero storage and an empty profile list. Reject placement and keep the broker stopped. Cold restart needs new credentials. |
+| No storage authorization, missing, occupied, substituted, unformatted or undersized volume | Preserve existing data. With valid enrollment credentials, expect `registered-storage-offline`, zero storage and an empty profile list. Reject placement and keep the broker stopped. A clean reboot may reuse the pool after independent boot reauthorization. |
+| Active Service, unreleased GPU, stale boot or mismatched state and volume pins on reboot | Reject reactivation, retain the original evidence and keep workload capacity offline. |
 | An authorized cache miss without a trusted source, changed link, wrong CA or corrupt cached object | Reject delivery. Never select another origin or serve unchecked bytes. |
 | Wrong archive, publisher, package selection, OCI or runtime layer, model file or signed resource range | Reject launch or fence the active grant. |
 | Missing permission, stale lease, unsupported CDI input or mismatched device | Expose no accelerator. |

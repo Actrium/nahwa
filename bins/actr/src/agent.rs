@@ -13,7 +13,6 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
 };
-#[cfg(test)]
 use uuid::Uuid;
 
 mod packages;
@@ -22,12 +21,57 @@ mod packages;
 #[path = "../../../crates/nahwa-provision/src/asp_endpoint.rs"]
 mod asp_endpoint;
 
-const LIMITED: &str = "/run/actrium/registration";
+const POOL: &str = "/var/lib/actrium/pool";
+const ACTIVATION: &str = "/run/actrium/agent/active.json";
 const FRESH_PROFILE: &str = "/etc/actrium/fresh-asp-profile.json";
 
 struct Control {
-    root: PathBuf,
     asp_origin: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Activation {
+    service: Uuid,
+    device: u64,
+    storage_bytes: u64,
+}
+
+struct Workload<'a> {
+    root: PathBuf,
+    asp_origin: &'a str,
+}
+
+impl Activation {
+    fn root(&self) -> Result<PathBuf> {
+        ensure!(
+            !self.service.is_nil() && !self.service.is_max() && self.storage_bytes > 0,
+            "invalid workload activation"
+        );
+        Ok(Path::new("/data").join(format!("nahwa-{}", self.service.simple())))
+    }
+}
+
+// Read only the privileged provisioner's boot-local publication. Merely
+// attaching a disk or finding an old service directory grants no capacity.
+fn activation() -> Result<Activation> {
+    use std::os::unix::fs::FileTypeExt;
+    let current: Activation =
+        serde_json::from_str(&packages::root_text(Path::new(ACTIVATION), 1024)?)?;
+    let root = current.root()?;
+    let volume = Path::new("/data").symlink_metadata()?;
+    let socket = root.join("agent/control.sock").symlink_metadata()?;
+    ensure!(
+        volume.is_dir()
+            && volume.dev() == current.device
+            && root.canonicalize()? == root
+            && socket.file_type().is_socket()
+            && socket.uid() == 0
+            && socket.dev() == current.device
+            && socket.mode() & 0o777 == 0o660,
+        "workload volume or Broker unavailable"
+    );
+    Ok(current)
 }
 
 #[derive(Deserialize)]
@@ -62,9 +106,8 @@ fn response(req: VmRequest, bytes: &[u8], expected_realm: Option<&str>) -> Resul
     }
 }
 
-impl Control {
+impl Workload<'_> {
     async fn exchange(&self, request: &[u8]) -> Result<Vec<u8>> {
-        ensure!(self.root != Path::new(LIMITED), "registration only");
         ensure!(request.len() <= 2048, "oversized VM request");
         let mut socket = UnixStream::connect(self.root.join("agent/control.sock")).await?;
         ensure!(socket.peer_cred()?.uid() == 0, "unexpected VM broker owner");
@@ -79,38 +122,56 @@ impl Control {
 
 impl VmControl for Control {
     fn accepts_direct_deployments(&self) -> bool {
-        self.root != Path::new(LIMITED)
+        activation().is_ok()
+    }
+
+    fn activated_oci_storage_bytes(&self) -> Option<u64> {
+        Some(activation().ok()?.storage_bytes)
     }
 
     fn storage_bytes(&self) -> Option<u64> {
-        Some(if self.root == Path::new(LIMITED) {
-            0
-        } else {
-            packages::available(&self.root).unwrap_or(0)
-        })
+        Some(
+            activation()
+                .and_then(|a| a.root())
+                .ok()
+                .and_then(|root| packages::available(&root))
+                .unwrap_or(0),
+        )
     }
 
     fn invoke(&self, req: VmRequest) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
         Box::pin(async move {
-            ensure!(self.root != Path::new(LIMITED), "registration only");
+            let active = activation().map_err(|_| anyhow::anyhow!("registration only"))?;
+            let workload = Workload {
+                root: active.root()?,
+                asp_origin: &self.asp_origin,
+            };
+            if let VmRequest::Start { service, .. }
+            | VmRequest::ReadReady { service, .. }
+            | VmRequest::Stop { service }
+            | VmRequest::Clean { service }
+            | VmRequest::Status { service } = req
+            {
+                ensure!(service == active.service, "task for another Service");
+            }
             let local = match req {
                 VmRequest::Start {
                     service,
                     operation_id,
                     revision,
-                } => packages::prepare(self, service, operation_id, revision)
+                } => packages::prepare(&workload, service, operation_id, revision)
                     .await
                     .map_err(|_| anyhow::anyhow!("VM package preparation refused"))?,
                 _ => None,
             };
-            let bytes = self.exchange(&serde_json::to_vec(&req)?).await?;
+            let bytes = workload.exchange(&serde_json::to_vec(&req)?).await?;
             let realm = match req {
                 VmRequest::ReadReady {
                     service,
                     operation_id,
                     revision,
                 } => Some(packages::assigned_realm(
-                    self,
+                    &workload,
                     service,
                     operation_id,
                     revision,
@@ -129,14 +190,7 @@ impl VmControl for Control {
 
 fn validate_root(root: &Path) -> Result<()> {
     ensure!(
-        (root == Path::new(LIMITED)
-            || (root.parent() == Some(Path::new("/data"))
-                && root.file_name().and_then(|v| v.to_str()).is_some_and(|s| s
-                    .starts_with("nahwa-")
-                    && s.len() > 6
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b)))))
-            && root.canonicalize()?.as_os_str() == root.as_os_str(),
+        root == Path::new(POOL) && root.canonicalize()?.as_os_str() == root.as_os_str(),
         "untrusted service root"
     );
     for part in root.ancestors() {
@@ -185,9 +239,15 @@ pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
     );
     let parsed: toml::Value = toml::from_str(&packages::root_text(&config, 65536)?)
         .map_err(|_| anyhow::anyhow!("invalid Agent configuration"))?;
-    if root == Path::new(LIMITED) {
-        registration_only(&parsed)?;
-    }
+    registration_only(&parsed)?;
+    ensure!(
+        parsed.get("oci_template").and_then(toml::Value::as_str)
+            == Some("/run/actrium/agent/oci.toml")
+            && parsed.get("ca_certificate").and_then(toml::Value::as_str)
+                == root.join("agent/asp-ca.pem").to_str(),
+        "unapproved VM configuration"
+    );
+    packages::state()?;
     let domain = packages::root_text(&pin, 256)?.trim().to_owned();
     let asp_url = parsed
         .get("asp_url")
@@ -201,7 +261,6 @@ pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
     asp_agent::run_vm(
         &config,
         Arc::new(Control {
-            root,
             asp_origin: asp_url.trim_end_matches('/').to_owned(),
         }),
     )
@@ -215,20 +274,13 @@ mod tests {
     #[tokio::test]
     async fn registration_cannot_schedule_or_probe_workloads() {
         let control = Control {
-            root: LIMITED.into(),
             asp_origin: String::new(),
         };
         assert_eq!(control.storage_bytes(), Some(0));
         assert!(!control.accepts_direct_deployments());
         assert!(!control.accepts_authorizations());
         assert!(control.stage_authorizations(None).await.is_err());
-        let activated = Control {
-            root: "/data/nahwa-test".into(),
-            asp_origin: String::new(),
-        };
-        assert!(activated.accepts_direct_deployments());
-        assert!(!activated.accepts_authorizations());
-        assert!(activated.stage_authorizations(None).await.is_err());
+        assert!(control.activated_oci_storage_bytes().is_none());
         for req in [
             VmRequest::List,
             VmRequest::Start {
@@ -251,6 +303,24 @@ mod tests {
         cfg["capacity"]["storage_bytes"] = toml::Value::Integer(1);
         assert!(registration_only(&cfg).is_err());
     }
+    #[test]
+    fn activation_only_selects_a_service_below_data() {
+        let mut activation = Activation {
+            service: Uuid::from_u128(8),
+            storage_bytes: 100,
+            device: 4,
+        };
+        assert_eq!(
+            activation.root().unwrap(),
+            Path::new("/data/nahwa-00000000000000000000000000000008")
+        );
+        activation.service = Uuid::nil();
+        assert!(activation.root().is_err());
+        activation.service = Uuid::from_u128(8);
+        activation.storage_bytes = 0;
+        assert!(activation.root().is_err());
+    }
+
     #[test]
     fn action_and_ready_identity_cannot_be_substituted() {
         let ready = VmRequest::ReadReady {

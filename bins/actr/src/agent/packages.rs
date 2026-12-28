@@ -1,6 +1,6 @@
 //! Agent-owned download staging. Only the broker can admit a verified package
 //! to the root-owned cache or use a cached archive for a workload.
-use super::Control;
+use super::{POOL, Workload};
 use anyhow::{Result, ensure};
 use asp_protocol::Deployment;
 use rustix::{
@@ -55,20 +55,36 @@ fn object(md: &fs::Metadata) -> (u64, u64) {
     (md.dev(), md.ino())
 }
 
-fn state(root: &Path) -> Result<File> {
-    let path = Path::new(STATE);
-    let state = File::from(open(path, flags() | OFlags::DIRECTORY, Mode::empty())?);
+pub(super) fn state() -> Result<File> {
+    let state = File::from(open(STATE, flags() | OFlags::DIRECTORY, Mode::empty())?);
+    let md = state.metadata()?;
+    let pool = Path::new(POOL);
+    ensure!(
+        md.dev() == pool.symlink_metadata()?.dev()
+            && md.dev() != fs::metadata("/var/lib")?.dev()
+            && object(&md) == object(&pool.join("agent/state").symlink_metadata()?)
+            && md.uid() == geteuid().as_raw()
+            && md.mode() & 0o7777 == 0o700,
+        "unexpected persistent Agent state"
+    );
+    Ok(state)
+}
+
+fn download_root(root: &Path) -> Result<File> {
+    let dir = root.join("agent/work");
+    let state = File::from(open(&dir, flags() | OFlags::DIRECTORY, Mode::empty())?);
     let md = state.metadata()?;
     let volume = Path::new("/data").symlink_metadata()?;
     ensure!(
-        volume.is_dir()
+        dir.canonicalize()? == dir
+            && volume.is_dir()
             && volume.dev() != fs::metadata("/")?.dev()
+            && volume.dev() != fs::metadata(STATE)?.dev()
             && volume.dev() == md.dev()
             && root.symlink_metadata()?.dev() == md.dev()
-            && object(&md) == object(&root.join("agent/state").symlink_metadata()?)
             && md.uid() == geteuid().as_raw()
             && md.mode() & 0o7777 == 0o700,
-        "private Agent state is not on the authorized volume"
+        "download directory is not on the approved data volume"
     );
     Ok(state)
 }
@@ -81,7 +97,7 @@ fn capacity(blocks: u64, available: u64, unit: u64, writable: bool) -> Option<u6
 }
 
 pub(super) fn available(root: &Path) -> Option<u64> {
-    let space = fstatvfs(state(root).ok()?).ok()?;
+    let space = fstatvfs(download_root(root).ok()?).ok()?;
     capacity(
         space.f_blocks,
         space.f_bavail,
@@ -142,13 +158,13 @@ fn assigned(
 }
 
 pub(super) fn assigned_realm(
-    control: &Control,
+    control: &Workload<'_>,
     service: Uuid,
     operation: Uuid,
     revision: u64,
 ) -> Result<String> {
-    let bytes = deployment(&state(&control.root)?, service)?;
-    Ok(assigned(&bytes, service, operation, revision, &control.asp_origin)?.realm)
+    let bytes = deployment(&state()?, service)?;
+    Ok(assigned(&bytes, service, operation, revision, control.asp_origin)?.realm)
 }
 
 #[derive(Deserialize)]
@@ -164,8 +180,9 @@ fn cached(bytes: &[u8]) -> Result<bool> {
     Ok(reply.cached)
 }
 
-fn staging(state: &File) -> Result<PathBuf> {
-    let dir = Path::new(STATE).join("packages");
+fn staging(root: &Path) -> Result<PathBuf> {
+    let state = download_root(root)?;
+    let dir = root.join("agent/work/packages");
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => state.sync_all()?,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
@@ -216,7 +233,7 @@ impl Download {
 }
 
 pub(super) async fn prepare(
-    control: &Control,
+    control: &Workload<'_>,
     service: Uuid,
     operation: Uuid,
     revision: u64,
@@ -231,9 +248,9 @@ pub(super) async fn prepare(
     if cached(&control.exchange(&probe).await?)? {
         return Ok(None);
     }
-    let state = state(&control.root)?;
+    let state = state()?;
     let bytes = deployment(&state, service)?;
-    let task = assigned(&bytes, service, operation, revision, &control.asp_origin)?;
+    let task = assigned(&bytes, service, operation, revision, control.asp_origin)?;
     ensure!(
         available(&control.root).is_some_and(|space| space >= task.storage_bytes),
         "insufficient Agent storage"
@@ -242,7 +259,7 @@ pub(super) async fn prepare(
     let origin = root_text(&agent.join("package-origin"), 1024)?;
     let ca = agent.join("package-ca.pem");
     root_text(&ca, 16384)?;
-    let destination = staging(&state)?.join(format!("{operation}.actr"));
+    let destination = staging(&control.root)?.join(format!("{operation}.actr"));
     asp_agent::fetch_vm_package(&task, &origin, &ca, &destination).await?;
     let download = Download::pin(destination)?;
     ensure!(

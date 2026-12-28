@@ -17,6 +17,8 @@ mod metadata;
 mod network;
 #[cfg(any(test, target_os = "linux"))]
 mod release_trust;
+#[cfg(any(target_os = "linux", test))]
+mod state;
 #[cfg(any(test, target_os = "linux"))]
 mod volume;
 

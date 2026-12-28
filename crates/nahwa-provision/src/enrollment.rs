@@ -1,4 +1,4 @@
-//! Materialize a Fresh ASP enrollment on an authenticated volume or in tmpfs.
+//! Retain one Agent on the OS state partition across workload activations.
 //! ASP issues the identity. Neither disk state nor these checks grant admission.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -20,7 +20,7 @@ mod install;
 mod tests;
 
 const DATA: &str = "/data";
-const LIMITED: &str = "/run/actrium/registration";
+use crate::state::POOL;
 const AGENT_BIN: &str = "/opt/actr/agent/actr";
 const INVITE: &str = "/run/actrium/agent/invite";
 const NVAT: &str = "nvat/usr/lib/x86_64-linux-gnu/libnvat.so.2";
@@ -135,7 +135,7 @@ impl Enrollment {
 
     pub(super) fn validate(&self) -> Result<()> {
         let valid_phase = if self.service.is_nil() {
-            self.storage_bytes == 0 && self.invitation.as_deref().is_some_and(pin)
+            self.storage_bytes == 0 && self.invitation.as_deref().is_none_or(pin)
         } else {
             !self.service.is_max() && self.storage_bytes > 0 && self.invitation.is_none()
         };
@@ -171,38 +171,23 @@ impl Enrollment {
         Path::new(DATA).join(format!("nahwa-{}", self.service.simple()))
     }
 
-    fn config(&self, root: &Path) -> String {
-        let base = root.join("agent");
-        let (template, profiles, storage) = if root == Path::new(LIMITED) {
-            (String::new(), "[]", 0)
-        } else {
-            (
-                format!("oci_template = \"{}/oci.toml\"\n", base.display()),
-                r#"["actr.container/1"]"#,
-                self.storage_bytes,
-            )
-        };
+    fn config(&self) -> String {
         format!(
             r#"asp_url = "https://{}:{}/"
-ca_certificate = "{}/asp-ca.pem"
+ca_certificate = "{POOL}/agent/asp-ca.pem"
 state = "/var/lib/asp-agent"
 invitation_file = "{INVITE}"
-{template}
+oci_template = "/run/actrium/agent/oci.toml"
 
 [capacity]
 backend = "vm"
 architecture = "x86_64"
-profiles = {profiles}
+profiles = []
 cpu_millis = {}
 memory_bytes = {}
-storage_bytes = {}
+storage_bytes = 0
 "#,
-            self.provider,
-            self.port,
-            base.display(),
-            self.cpu_millis,
-            self.memory_bytes,
-            storage
+            self.provider, self.port, self.cpu_millis, self.memory_bytes
         )
     }
 
@@ -214,7 +199,7 @@ storage_bytes = {}
 umoci = "/usr/bin/umoci"
 bubblewrap = "{root}/tools/bwrap"
 supervisor = "{root}/tools/actr-oci-supervisor"
-state-dir = "/var/lib/asp-agent/oci"
+state-dir = "{root}/agent/work/oci"
 image-dir = "{root}/spool"
 policy = "{root}/control/guest.syd-3"
 cgroup-parent = "/sys/fs/cgroup/system.slice"
@@ -325,15 +310,15 @@ fn volatile_root() -> Result<&'static Path> {
     Ok(base)
 }
 
-pub(super) fn prepare_limited(e: &Enrollment) -> Result<()> {
+pub(super) fn prepare_pool(e: &Enrollment) -> Result<()> {
     authority(e)?;
     ensure!(e.service.is_nil(), "registration-only identity required");
     volatile_root()?;
-    let _lock = install::limited(e, true)?;
+    let _lock = install::pool(e, true)?;
     Ok(())
 }
 
-pub(super) fn activate_limited(e: &Enrollment) -> Result<()> {
+pub(super) fn start_pool(e: &Enrollment) -> Result<()> {
     authority(e)?;
     ensure!(e.service.is_nil(), "registration-only identity required");
     volatile_root()?;
@@ -342,13 +327,13 @@ pub(super) fn activate_limited(e: &Enrollment) -> Result<()> {
         &["is-active", "--quiet", "actrium-check.service"],
         &[],
     )?;
-    let _lock = install::limited(e, false)?;
-    agent::start(e, Path::new(LIMITED))
+    let _lock = install::pool(e, false)?;
+    agent::start(e)
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn registered_pool() -> Result<(Uuid, [u8; 32])> {
-    let root = Path::new(LIMITED);
+    let root = Path::new(POOL);
     ensure!(
         fs::read("/run/actrium/provision.state")? == b"registered-storage-offline\n",
         "pool registration required"
@@ -392,14 +377,10 @@ pub(super) fn read_fresh_endpoint(root: &Path) -> Result<(String, u16, String)> 
         16384,
     )?)?;
     check_ca(&ca_pem)?;
-    if root != Path::new(LIMITED) {
-        let original = read_fresh_endpoint(Path::new(LIMITED))?;
-        ensure!(
-            (provider, port, ca_pem) == original,
-            "ASP endpoint or server CA changed during migration"
-        );
-        return Ok(original);
-    }
+    ensure!(
+        root == Path::new(POOL),
+        "unexpected Agent configuration root"
+    );
     Ok((provider, port, ca_pem))
 }
 
@@ -413,10 +394,10 @@ pub(super) fn promote_fresh_storage(
 ) -> Result<()> {
     authority(e)?;
     ensure!(
-        !e.service.is_nil() && e.registration_profile == <[u8; 32]>::from(Sha256::digest(binding)),
+        !e.service.is_nil() && e.registration_profile == crate::fresh::placement_digest(binding)?,
         "missing volume approval"
     );
-    let enrollment_lock = File::open(LIMITED)?;
+    let enrollment_lock = File::open(POOL)?;
     enrollment_lock.try_lock().context("pool enrollment busy")?;
     ensure!(
         registered_pool()? == (pool, *spki),
@@ -426,15 +407,35 @@ pub(super) fn promote_fresh_storage(
         checked("/usr/bin/systemctl", &["is-active", "--quiet", unit], &[])?;
     }
     let scope = format!("nahwa-{}", e.service.simple());
-    crate::volume::mount_fresh(volume, &scope, &e.binding()?)?;
+    let placement = e.binding()?;
+    let pin = Path::new(POOL).join("control/volume.sha256");
+    let resume = install::exists(&pin)?;
+    if resume {
+        install::exact(&pin, &placement, 0o600, 0, false)?;
+    }
+    crate::volume::mount_approved(volume, &scope, &placement, resume)?;
     let _volume = lock(e)?;
-    install::prepare_promotion(e)?;
-    install::exact(
-        &e.root().join("control/fresh-volume.json"),
-        binding,
-        0o600,
-        0,
-        true,
-    )?;
-    agent::promote(e, pool, spki)
+    install::prepare_workload(e, resume)?;
+    let current = e.root().join("control/fresh-volume.json");
+    if resume {
+        let previous = read_fresh_volume_binding(&e.root())?;
+        ensure!(
+            crate::fresh::placement_digest(&previous)? == e.registration_profile,
+            "different stored volume placement"
+        );
+        crate::boot::store(
+            &e.root().join("control"),
+            "fresh-volume.json",
+            binding,
+            0o600,
+        )?;
+    } else {
+        install::exact(&current, binding, 0o600, 0, true)?;
+        install::exact(&pin, &placement, 0o600, 0, true)?;
+    }
+    ensure!(
+        registered_pool()? == (pool, *spki),
+        "Agent changed during activation"
+    );
+    agent::activate_broker(e)
 }

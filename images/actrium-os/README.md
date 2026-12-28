@@ -98,13 +98,12 @@ authorization.
 | State | Result |
 | --- | --- |
 | `unenrolled` | No user data. The guest stays offline and the service volume is untouched. |
-| `registered-storage-offline` | An invitation registered the Agent in volatile storage. It reports zero storage and no workload profiles. |
-| `registered` | Explicit ASP volume activation migrated the Agent identity and enabled the Broker. |
+| `registered-storage-offline` | The Agent uses the dedicated system state partition. It reports zero storage and no workload profiles. |
+| `registered` | Explicit activation enabled the Broker without restarting the Agent. |
 | `denied` | Inspect the rejection phase privately and confirm network shutdown. |
 
 Follow [Fresh ASP provisioning](PROVISIONING.md) for the measured profile,
-metadata, dedicated volume and signed Service requirements. A new boot
-needs fresh enrollment. Deployment requires a current ASP approval for
+metadata, dedicated volume and signed Service requirements. Reusing the same pool requires [boot reauthorization](PROVISIONING.md#reboot-with-the-same-pool). Deployment requires a current ASP approval for
 the exact operation and revision. The Service package, workload policy
 and launcher key require separate delivery. Loran checks the measured
 release and hardware evidence before model publication. See

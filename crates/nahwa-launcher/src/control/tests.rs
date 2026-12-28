@@ -530,7 +530,8 @@ fn credential_handoff_keeps_one_private_copy_per_operation() -> Result<()> {
     let (service, deployment, ticket) = fixture();
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
-    let agent = root.join("agent/state/services").join(service.to_string());
+    let pool = root.join("persistent-pool");
+    let agent = pool.join("agent/state/services").join(service.to_string());
     fs::create_dir_all(&agent)?;
     fs::create_dir(root.join("control"))?;
     fs::set_permissions(root.join("control"), fs::Permissions::from_mode(0o700))?;
@@ -553,11 +554,11 @@ fn credential_handoff_keeps_one_private_copy_per_operation() -> Result<()> {
     let original = credential(4)?;
     write_private(&source, &original)?;
     let snapshot = files::snapshot(&root, &ticket, &raw)?.with_file_name("realm-client.json");
-    files::snapshot_credential(&root, &ticket, &raw, 0)?;
-    files::snapshot_credential(&root, &ticket, &raw, 0)?;
+    files::snapshot_credential(&root, &pool, &ticket, &raw, 0)?;
+    files::snapshot_credential(&root, &pool, &ticket, &raw, 0)?;
     assert_eq!(snapshot.metadata()?.mode() & 0o777, 0o600);
     write_private(&source, &credential(5)?)?;
-    assert!(files::snapshot_credential(&root, &ticket, &raw, 0).is_err());
+    assert!(files::snapshot_credential(&root, &pool, &ticket, &raw, 0).is_err());
     assert!(fs::read(&snapshot)? == original);
     files::remove_credential(&root, &ticket)?;
     files::remove_credential(&root, &ticket)?;
