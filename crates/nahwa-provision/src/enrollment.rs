@@ -1,5 +1,6 @@
 //! Retain one Agent on the OS state partition across workload activations.
 //! ASP issues the identity. Neither disk state nor these checks grant admission.
+use crate::{state::POOL, vm_capacity};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -20,7 +21,6 @@ mod install;
 mod tests;
 
 const DATA: &str = "/data";
-use crate::state::POOL;
 const AGENT_BIN: &str = "/opt/actr/agent/actr";
 const INVITE: &str = "/run/actrium/agent/invite";
 const NVAT: &str = "nvat/usr/lib/x86_64-linux-gnu/libnvat.so.2";
@@ -171,29 +171,32 @@ impl Enrollment {
         Path::new(DATA).join(format!("nahwa-{}", self.service.simple()))
     }
 
-    fn config(&self) -> String {
-        format!(
+    fn config(&self) -> Result<String> {
+        use vm_capacity::{BACKEND, OCI_TEMPLATE, PROFILE, STORAGE_CEILING};
+        let architecture = vm_capacity::architecture()?;
+        Ok(format!(
             r#"asp_url = "https://{}:{}/"
 ca_certificate = "{POOL}/agent/asp-ca.pem"
 state = "/var/lib/asp-agent"
 invitation_file = "{INVITE}"
-oci_template = "/run/actrium/agent/oci.toml"
+oci_template = "{OCI_TEMPLATE}"
 
 [capacity]
-backend = "vm"
-architecture = "x86_64"
-profiles = []
+backend = "{BACKEND}"
+architecture = "{architecture}"
+profiles = ["{PROFILE}"]
 cpu_millis = {}
 memory_bytes = {}
-storage_bytes = 0
+storage_bytes = {STORAGE_CEILING}
 "#,
             self.provider, self.port, self.cpu_millis, self.memory_bytes
-        )
+        ))
     }
 
-    fn oci(&self) -> String {
-        let root = self.root();
-        let root = root.display();
+    // The SDK parses the OCI template on startup. The root-owned link is
+    // installed only after the service volume is approved and mounted.
+    fn oci() -> String {
+        let root = vm_capacity::WORKLOAD;
         format!(
             r#"syd-oci = "{root}/tools/syd-oci"
 umoci = "/usr/bin/umoci"
@@ -364,6 +367,7 @@ pub(super) fn read_fresh_endpoint(root: &Path) -> Result<(String, u16, String)> 
     ensure!(!provider.is_empty(), "missing enrolled ASP provider");
     let config_raw = install::read(&root.join("agent/config.toml"), (0, agent.1), 0o640, 65536)?;
     let config: toml::Value = toml::from_str(std::str::from_utf8(&config_raw)?)?;
+    vm_capacity::validate(&config)?;
     let asp_url = config
         .get("asp_url")
         .and_then(|v| v.as_str())

@@ -43,9 +43,9 @@ Actrium OS Alpha.34 内置的 Runtime 为 `0.1.0-alpha.34`。Runtime 保留单�
 
 实例所有者必须信任并保护 User Data 的交付渠道。[启动配置](../images/actrium-os/PROVISIONING.md#supply-instance-metadata)仅包含 `format`、`asp_url`、`invitation` 和 `ca_pem`，版本为 `actrium.fresh-asp-bootstrap/2`。Agent 先使用 `ca_pem` 验证 ASP 服务端证书链和域名，再提交邀请和证书签名请求。后续控制请求仍沿用该信任根。注册和续签响应返回 `agent_ca_pem`，客户端私钥始终保存在 CVM 内。初次接受或更换 Agent CA 时，系统还会通过 mTLS 向 ASP 确认该证书属于当前资源池。
 
-系统盘第五分区 `actrium-state` 是 1 GiB 的未加密 ext4 文件系统。它保存 Agent 私钥、注册身份和任务记录，需限制对系统盘、快照和备份的访问。没有 User Data 时保持 `unenrolled`。首次注册必须提供邀请，再次启动时可在已保存完整身份的前提下省略邀请。Agent 启动时上报 `storage_bytes=0` 和 `profiles=[]`。
+系统盘第五分区 `actrium-state` 是 1 GiB 的未加密 ext4 文件系统。它保存 Agent 私钥、注册身份和任务记录，需限制对系统盘、快照和备份的访问。没有 User Data 时保持 `unenrolled`。首次注册必须提供邀请，再次启动时可在已保存完整身份的前提下省略邀请。Agent 启动时从来宾内核自动识别 `architecture`，后端固定为 `vm`，只上报 `profiles=["actr.container/1"]`。业务卷激活前，`storage_bytes` 为 0，不能调度服务。
 
-先通过 `nahwa-provision pool-identity` 核对本次启动身份，再由 ASP 批准专用 GPT 数据盘上的 ext4 分区。首次激活要求空卷。显式执行 `nahwa-provision activate-fresh-volume` 后，系统核验卷和硬件，启动 Broker，原 Agent 进程在后续轮询中上报实际可用容量和 OCI 能力。服务包暂存、缓存和工作负载仍放在 `/data`。
+先通过 `nahwa-provision pool-identity` 核对本次启动身份，再由 ASP 批准专用 GPT 数据盘上的 ext4 分区。首次激活要求空卷。显式执行 `nahwa-provision activate-fresh-volume` 后，系统核验卷和硬件，启动 Broker，原 Agent 进程在后续轮询中取 ASP 授权上限和业务盘可用空间的较小值上报。服务包暂存、缓存和工作负载仍放在 `/data`。
 
 冷启动复用已有资源池时，必须先停服并确认 GPU 租约全部释放。管理员独立核验新启动后，通过 `Store::rebind_fresh_test_pool` 重新授权。旧启动和部署批准失效，重新激活原卷后还需批准更高代次的部署。[详细流程](../images/actrium-os/PROVISIONING.md#reboot-with-the-same-pool)
 

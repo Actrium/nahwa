@@ -20,6 +20,8 @@ mod release_trust;
 #[cfg(any(target_os = "linux", test))]
 mod state;
 #[cfg(any(test, target_os = "linux"))]
+mod vm_capacity;
+#[cfg(any(test, target_os = "linux"))]
 mod volume;
 
 #[cfg(target_os = "linux")]

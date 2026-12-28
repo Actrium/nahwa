@@ -437,7 +437,7 @@ fn agent_files(e: &Enrollment, root: &Path, agent: Owner, create: bool) -> Resul
     for (name, bytes) in [
         ("agent/provider", e.provider.as_bytes().to_vec()),
         ("agent/asp-ca.pem", e.ca_pem.as_bytes().to_vec()),
-        ("agent/config.toml", e.config().into_bytes()),
+        ("agent/config.toml", e.config()?.into_bytes()),
     ] {
         let (mode, gid) = if name.starts_with("agent/") {
             (0o640, agent.1)

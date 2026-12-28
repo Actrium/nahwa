@@ -35,7 +35,7 @@ fn config_is_scoped_and_contains_no_invitation() -> Result<()> {
     binding.service = Uuid::from_u128(1);
     binding.storage_bytes = 2 << 30;
     binding.validate()?;
-    let config = binding.config();
+    let config = binding.config()?;
     let cfg: toml::Value = toml::from_str(&config)?;
     assert_eq!(cfg["state"].as_str(), Some("/var/lib/asp-agent"));
     assert_eq!(cfg["capacity"]["backend"].as_str(), Some("vm"));
@@ -47,14 +47,14 @@ fn config_is_scoped_and_contains_no_invitation() -> Result<()> {
         binding.service.simple()
     ));
     assert!(socket.as_os_str().len() < 108);
-    let oci: toml::Value = toml::from_str(&binding.oci())?;
+    let oci: toml::Value = toml::from_str(&Enrollment::oci())?;
     assert_eq!(
         oci["state-dir"].as_str(),
-        binding.root().join("agent/work/oci").to_str()
+        Some("/run/actrium/agent/workload/agent/work/oci")
     );
     assert_eq!(
         oci["bubblewrap"].as_str(),
-        Some(binding.root().join("tools/bwrap").to_str().unwrap())
+        Some("/run/actrium/agent/workload/tools/bwrap")
     );
     Ok(())
 }
@@ -186,11 +186,11 @@ fn rejects_untrusted_or_redirected_state_before_loading_credentials() -> Result<
 }
 
 #[test]
-fn registration_only_never_advertises_a_workload_or_data_volume() -> Result<()> {
+fn registration_declares_only_the_confidential_vm_profile() -> Result<()> {
     let e = enrollment();
     e.validate()?;
     {
-        let raw = e.config();
+        let raw = e.config()?;
         let cfg: toml::Value = toml::from_str(&raw)?;
         assert!(!raw.contains("/data"));
         assert!(!raw.contains("tools"));
@@ -203,8 +203,21 @@ fn registration_only_never_advertises_a_workload_or_data_volume() -> Result<()> 
             cfg["ca_certificate"].as_str(),
             Some("/var/lib/actrium/pool/agent/asp-ca.pem")
         );
-        assert_eq!(cfg["capacity"]["storage_bytes"].as_integer(), Some(0));
-        assert!(cfg["capacity"]["profiles"].as_array().unwrap().is_empty());
+        vm_capacity::validate(&cfg)?;
+        assert_eq!(cfg["capacity"]["backend"].as_str(), Some("vm"));
+        assert_eq!(
+            cfg["capacity"]["architecture"].as_str(),
+            Some(std::env::consts::ARCH)
+        );
+        assert_eq!(
+            cfg["capacity"]["profiles"].as_array().unwrap(),
+            &[toml::Value::from("actr.container/1")]
+        );
+        assert_eq!(
+            cfg["capacity"]["storage_bytes"].as_integer(),
+            Some(vm_capacity::STORAGE_CEILING)
+        );
+        assert_eq!(e.storage_bytes, 0);
     }
     let unit = format!(
         "ExecStart={AGENT_BIN} asp-agent run --root {POOL} --config {POOL}/agent/config.toml\nBindPaths={POOL}/agent/state:/var/lib/asp-agent\n"
@@ -218,5 +231,40 @@ fn registration_only_never_advertises_a_workload_or_data_volume() -> Result<()> 
     ] {
         assert!(agent::agent_template(&bad).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn rejects_mismatched_vm_capacity_and_missing_oci_template() -> Result<()> {
+    let cfg: toml::Value = toml::from_str(&enrollment().config()?)?;
+    for (name, value) in [
+        ("backend", toml::Value::from("kubernetes")),
+        ("architecture", "unexpected_arch".into()),
+        ("storage_bytes", 0_i64.into()),
+        ("profiles", toml::Value::Array(vec![])),
+        (
+            "profiles",
+            toml::Value::Array(vec!["actr.component/1".into()]),
+        ),
+        (
+            "profiles",
+            toml::Value::Array(vec!["actr.container/1".into(), "actr.component/1".into()]),
+        ),
+        (
+            "profiles",
+            toml::Value::Array(vec!["actr.container/1".into(), "actr.container/1".into()]),
+        ),
+        ("profiles", "actr.container/1".into()),
+    ] {
+        let mut invalid = cfg.clone();
+        invalid["capacity"][name] = value;
+        assert!(vm_capacity::validate(&invalid).is_err(), "{name}");
+    }
+    let mut missing = cfg.clone();
+    missing.as_table_mut().unwrap().remove("oci_template");
+    assert!(vm_capacity::validate(&missing).is_err());
+    let mut changed = cfg;
+    changed["oci_template"] = "/tmp/unapproved.toml".into();
+    assert!(vm_capacity::validate(&changed).is_err());
     Ok(())
 }

@@ -240,7 +240,8 @@ library and issues the sole live decision.
    name and expected driver version. The script changes no service
    state and grants no access.
 3. Follow the [Fresh ASP procedure](../PROVISIONING.md). Confirm the
-   Agent registers with zero storage and no workload profiles. Check
+   Agent registers with the guest architecture, `vm` backend, only the
+   `actr.container/1` profile and zero available storage. Check
    the pool and fresh boot identity before approving the dedicated
    volume. Activate it explicitly. Confirm that the Agent PID and key
    stay unchanged and that advertised storage comes from `/data`.

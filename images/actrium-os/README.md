@@ -98,7 +98,7 @@ authorization.
 | State | Result |
 | --- | --- |
 | `unenrolled` | No user data. The guest stays offline and the service volume is untouched. |
-| `registered-storage-offline` | The Agent uses the dedicated system state partition. It reports zero storage and no workload profiles. |
+| `registered-storage-offline` | The Agent uses the dedicated system state partition. It reports only `actr.container/1` and zero available storage. |
 | `registered` | Explicit activation enabled the Broker without restarting the Agent. |
 | `denied` | Inspect the rejection phase privately and confirm network shutdown. |
 

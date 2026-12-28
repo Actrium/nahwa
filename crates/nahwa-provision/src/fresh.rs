@@ -316,6 +316,9 @@ mod tests {
             ("format", json!("actrium.workload-grant/2")),
             ("agent_ca_pem", input()["ca_pem"].clone()),
             ("provider", json!("other.example")),
+            ("backend", json!("kubernetes")),
+            ("architecture", json!("override")),
+            ("profiles", json!(["actr.component/1"])),
             ("ca_pem", Value::Null),
             (
                 "ca_pem",

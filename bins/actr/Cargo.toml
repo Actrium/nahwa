@@ -39,7 +39,7 @@ nahwa-operator = { path = "../../crates/nahwa-operator", optional = true }
 asp-protocol = { workspace = true, optional = true }
 asp-agent = { workspace = true, optional = true }
 nahwa-launcher = { path = "../../crates/nahwa-launcher", optional = true }
-rustix = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true, features = ["system"] }
 serde = { workspace = true, optional = true }
 actr-framework = { workspace = true, optional = true }
 actr-hyper = { workspace = true, features = ["external-oci"], optional = true }

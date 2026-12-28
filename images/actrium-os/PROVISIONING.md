@@ -113,14 +113,31 @@ check. The result is recorded in `/run/actrium/provision.state`.
 | --- | --- |
 | `unenrolled` | No input. The guest stays offline with no Agent or Broker. |
 | `denied` | The guest rejected the input or could not establish trust. Inspect the rejection phase and confirm network shutdown. |
-| `registered-storage-offline` | One Agent runs with zero workload capacity and no Broker. |
-| `registered` | The same Agent now reports storage and an OCI profile. Deployment still needs direct approval. |
+| `registered-storage-offline` | The Agent reports `actr.container/1` with zero available storage. The Broker is stopped. |
+| `registered` | The same Agent now reports the approved, available storage. Deployment still needs direct approval. |
 
 The system starts `/opt/actr/agent/actr asp-agent run` once per boot.
-An existing pool is verified over the pinned mTLS connection. The
-provisioner starts only the Broker on activation. The Agent polls for
-the approved limit and actual free space on `/data`. Its state partition
-never contributes to advertised capacity.
+An existing pool is verified over the pinned mTLS connection. The Agent
+checks the following capacity settings before registration.
+
+| Setting | Source |
+| --- | --- |
+| `architecture` | Guest kernel machine name from `uname`, normalized to the ASP spelling, such as `x86_64` or `aarch64`. The current OS image still targets Linux x86-64. |
+| `backend` | Fixed to `vm`. |
+| `profiles` | Exactly `["actr.container/1"]` on registration and every poll. |
+| `storage_bytes` | Zero before activation. Afterwards, the lesser of the ASP-approved budget and available bytes on `/data`. |
+
+The profile identifies the supported workload type. Placement still
+requires a live volume and Broker. The SDK treats the configuration's
+storage value as a ceiling, so the provisioner uses the maximum exact
+integer allowed by the ASP volume protocol. The VM controller always
+supplies the live limit, including zero if the volume is unavailable.
+The system state partition never contributes to workload capacity.
+
+The provisioner supplies the OCI template before the Agent starts.
+Only after volume authorization and Broker readiness does it bind
+`/run/actrium/agent/workload` to the approved Service directory and
+publish the activation record. The Agent stays running throughout.
 
 ## Activate a volume
 

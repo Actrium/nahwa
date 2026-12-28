@@ -207,12 +207,14 @@ pub(super) fn activate_broker(e: &Enrollment) -> Result<()> {
     let runtime = volatile_root()?.join("agent");
     directory(&runtime, (0, owner.1), 0o710, true)?;
     exact(
-        &runtime.join("oci.toml"),
-        e.oci().as_bytes(),
+        Path::new(vm_capacity::OCI_TEMPLATE),
+        Enrollment::oci().as_bytes(),
         0o640,
         owner.1,
-        true,
+        false,
     )?;
+    let workload = Path::new(vm_capacity::WORKLOAD);
+    ensure!(!exists(workload)?, "workload root already bound");
     let marker = runtime.join("active.json");
     ensure!(!exists(&marker)?, "workload already activated");
     units(e, false)?;
@@ -235,6 +237,7 @@ pub(super) fn activate_broker(e: &Enrollment) -> Result<()> {
             thread::sleep(Duration::from_millis(100));
         }
         active(Path::new(POOL), AGENT, AGENT_BIN, owner)?;
+        std::os::unix::fs::symlink(&root, workload)?;
         let data = serde_json::to_vec(&serde_json::json!({
             "service":e.service, "storage_bytes":e.storage_bytes,
             "device":fs::metadata(DATA)?.dev()
@@ -245,6 +248,9 @@ pub(super) fn activate_broker(e: &Enrollment) -> Result<()> {
     if result.is_err() {
         if exists(&marker)? {
             fs::remove_file(&marker)?;
+        }
+        if exists(workload)? {
+            fs::remove_file(workload)?;
         }
         checked(SYSTEMCTL, &["stop", BROKER], &[])?;
     }
@@ -368,8 +374,6 @@ impl Drop for Invitation {
 }
 
 fn invitation(token: &str, group: u32) -> Result<Invitation> {
-    let base = volatile_root()?;
-    directory(&base.join("agent"), (0, group), 0o710, true)?;
     let file = Path::new(INVITE);
     ensure!(!exists(file)?, "stale registration input");
     let guard = Invitation;
@@ -389,6 +393,15 @@ pub(super) fn start(e: &Enrollment) -> Result<()> {
         ensure!(pool == id, "pool changed during startup");
         crate::fresh::confirm_agent(root, id, &session)?;
     }
+    let runtime = volatile_root()?.join("agent");
+    directory(&runtime, (0, owner.1), 0o710, true)?;
+    exact(
+        Path::new(vm_capacity::OCI_TEMPLATE),
+        Enrollment::oci().as_bytes(),
+        0o640,
+        owner.1,
+        true,
+    )?;
     units(e, true)?;
     let verify = || active(root, AGENT, AGENT_BIN, owner);
     let running = |name| -> Result<bool> {

@@ -151,7 +151,7 @@ fn assigned(
     );
     let task: Deployment = serde_json::from_value(data)?;
     ensure!(
-        task.package.profile == "actr.container/1" && task.storage_bytes > 0,
+        task.package.profile == super::vm_capacity::PROFILE && task.storage_bytes > 0,
         "invalid VM package assignment"
     );
     Ok(task)

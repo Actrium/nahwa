@@ -21,6 +21,9 @@ mod packages;
 #[path = "../../../crates/nahwa-provision/src/asp_endpoint.rs"]
 mod asp_endpoint;
 
+#[path = "../../../crates/nahwa-provision/src/vm_capacity.rs"]
+mod vm_capacity;
+
 const POOL: &str = "/var/lib/actrium/pool";
 const ACTIVATION: &str = "/run/actrium/agent/active.json";
 const FRESH_PROFILE: &str = "/etc/actrium/fresh-asp-profile.json";
@@ -43,6 +46,10 @@ struct Workload<'a> {
 }
 
 impl Activation {
+    fn available_storage(&self, free: Option<u64>) -> u64 {
+        self.storage_bytes.min(free.unwrap_or(0))
+    }
+
     fn root(&self) -> Result<PathBuf> {
         ensure!(
             !self.service.is_nil() && !self.service.is_max() && self.storage_bytes > 0,
@@ -64,6 +71,7 @@ fn activation() -> Result<Activation> {
     ensure!(
         volume.is_dir()
             && volume.dev() == current.device
+            && std::fs::read_link(vm_capacity::WORKLOAD)? == root
             && root.canonicalize()? == root
             && socket.file_type().is_socket()
             && socket.uid() == 0
@@ -125,18 +133,17 @@ impl VmControl for Control {
         activation().is_ok()
     }
 
-    fn activated_oci_storage_bytes(&self) -> Option<u64> {
-        Some(activation().ok()?.storage_bytes)
-    }
-
     fn storage_bytes(&self) -> Option<u64> {
-        Some(
-            activation()
-                .and_then(|a| a.root())
-                .ok()
-                .and_then(|root| packages::available(&root))
-                .unwrap_or(0),
-        )
+        // Always return a measurement. None would let the SDK advertise the
+        // static protocol ceiling when no workload volume is available.
+        Some(activation().ok().map_or(0, |active| {
+            active.available_storage(
+                active
+                    .root()
+                    .ok()
+                    .and_then(|root| packages::available(&root)),
+            )
+        }))
     }
 
     fn invoke(&self, req: VmRequest) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
@@ -203,23 +210,6 @@ fn validate_root(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn registration_only(config: &toml::Value) -> Result<()> {
-    let capacity = config.get("capacity");
-    ensure!(
-        capacity
-            .and_then(|v| v.get("storage_bytes"))
-            .and_then(|v| v.as_integer())
-            == Some(0)
-            && capacity
-                .and_then(|v| v.get("profiles"))
-                .and_then(|v| v.as_array())
-                .is_some_and(Vec::is_empty)
-            && config.get("oci_template").is_none(),
-        "registration must not advertise workload capacity"
-    );
-    Ok(())
-}
-
 pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
     use rustix::process::geteuid;
     validate_root(&root)?;
@@ -239,12 +229,10 @@ pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
     );
     let parsed: toml::Value = toml::from_str(&packages::root_text(&config, 65536)?)
         .map_err(|_| anyhow::anyhow!("invalid Agent configuration"))?;
-    registration_only(&parsed)?;
+    vm_capacity::validate(&parsed)?;
     ensure!(
-        parsed.get("oci_template").and_then(toml::Value::as_str)
-            == Some("/run/actrium/agent/oci.toml")
-            && parsed.get("ca_certificate").and_then(toml::Value::as_str)
-                == root.join("agent/asp-ca.pem").to_str(),
+        parsed.get("ca_certificate").and_then(toml::Value::as_str)
+            == root.join("agent/asp-ca.pem").to_str(),
         "unapproved VM configuration"
     );
     packages::state()?;
@@ -294,14 +282,6 @@ mod tests {
                 "registration only"
             );
         }
-        let mut cfg: toml::Value =
-            toml::from_str("[capacity]\nprofiles=[]\nstorage_bytes=0").unwrap();
-        registration_only(&cfg).unwrap();
-        cfg["capacity"]["profiles"] = toml::Value::Array(vec!["actr.container/1".into()]);
-        assert!(registration_only(&cfg).is_err());
-        cfg["capacity"]["profiles"] = toml::Value::Array(vec![]);
-        cfg["capacity"]["storage_bytes"] = toml::Value::Integer(1);
-        assert!(registration_only(&cfg).is_err());
     }
     #[test]
     fn activation_only_selects_a_service_below_data() {
@@ -314,6 +294,10 @@ mod tests {
             activation.root().unwrap(),
             Path::new("/data/nahwa-00000000000000000000000000000008")
         );
+        assert_eq!(activation.available_storage(None), 0);
+        assert_eq!(activation.available_storage(Some(0)), 0);
+        assert_eq!(activation.available_storage(Some(50)), 50);
+        assert_eq!(activation.available_storage(Some(200)), 100);
         activation.service = Uuid::nil();
         assert!(activation.root().is_err());
         activation.service = Uuid::from_u128(8);

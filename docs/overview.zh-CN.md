@@ -46,7 +46,7 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 ## 资源池注册和存储
 
-[Fresh ASP](../images/actrium-os/PROVISIONING.md) 是唯一的初始化路径。同一镜像可加入不同 ASP。可信 User Data 提供 ASP 地址、服务端 CA 公共证书和一次性邀请。Agent 验证 HTTPS 证书链和域名后提交注册，ASP 返回客户端证书和签发它的 Agent CA 公共证书。没有输入时系统保持离线，旧配置盘和旧授权会被拒绝。Agent 在系统盘独立的未加密 ext4 分区 `actrium-state` 中保留身份和日志。启动时上报零存储和空工作负载列表，ASP 批准业务卷并完成显式激活后，系统启动 Broker，同一个 Agent 进程动态更新容量。冷启动可在旧任务和 GPU 租约清理完成后，由 ASP 管理员重新授权同一资源池。
+[Fresh ASP](../images/actrium-os/PROVISIONING.md) 是唯一的初始化路径。同一镜像可加入不同 ASP。可信 User Data 提供 ASP 地址、服务端 CA 公共证书和一次性邀请。Agent 验证 HTTPS 证书链和域名后提交注册，ASP 返回客户端证书和签发它的 Agent CA 公共证书。没有输入时系统保持离线，旧配置盘和旧授权会被拒绝。Agent 在系统盘独立的未加密 ext4 分区 `actrium-state` 中保留身份和日志。Agent 自动识别来宾架构，后端固定为 `vm`，只支持 `actr.container/1`。注册时上报零存储，ASP 批准业务卷并完成显式激活后，系统启动 Broker，同一个 Agent 进程动态更新容量。冷启动可在旧任务和 GPU 租约清理完成后，由 ASP 管理员重新授权同一资源池。
 
 ## 镜像和模型
 

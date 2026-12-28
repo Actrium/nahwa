@@ -164,9 +164,10 @@ profile without provider credentials. Trusted instance User Data supplies
 the ASP HTTPS endpoint, public server CA and invitation. Enrollment and
 renewal return the Agent certificate and public issuer.
 
-The Agent uses the persistent state partition and starts with no workload
-profiles and zero storage. ASP approval and explicit volume activation
-start the Broker and activate OCI on the same Agent process. A reboot
+The Agent uses the persistent state partition and detects the guest
+architecture at startup. It advertises the `vm` backend and only
+`actr.container/1`. Available storage stays at zero until ASP approval
+and explicit volume activation start the Broker. A reboot
 requires independent [boot reauthorization](PROVISIONING.md#reboot-with-the-same-pool).
 The guest never formats disks or grants model access at boot.
 

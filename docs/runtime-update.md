@@ -52,8 +52,8 @@ cannot change the measured host software.
    trust domain. Never clone them to the new host.
 4. Verify the new firmware chain, event-log replay, CPU and accelerator
    evidence and independently approved reference set. Confirm that an
-   Agent with unavailable storage reports zero capacity and no workload
-   profiles. Workload qualification requires user-authorized service
+   Agent with unavailable storage reports zero bytes and only the
+   `actr.container/1` profile. Workload qualification requires user-authorized service
    storage, the broker, active device grants and fresh Loran decisions.
 
 ## 2. Retire the previous placement
