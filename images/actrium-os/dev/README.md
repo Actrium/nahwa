@@ -75,9 +75,8 @@ are satisfied and redistribution has explicit authorization.
 
 Use the [complete Linux build and Cargo capture commands](../RUST-SOURCES.md#capture-the-actual-build)
 to populate a fresh `TOOLS` directory from one reviewed Nahwa revision.
-The embedded Hyper Runtime, Agent, Launcher and Provisioner in this release
-are all `0.1.0-alpha.34`. Pin the Actrium SDK and dstack revisions in
-[runtime.toml](../runtime.toml). Rebuild and requalify the entire OS to
+Read the shared release version and the pinned Actrium SDK and dstack revisions
+from [runtime.toml](../runtime.toml). Rebuild and requalify the entire OS to
 upgrade any component.
 
 | Pinned basename | Source and role | Location after assembly |
@@ -88,7 +87,7 @@ upgrade any component.
 | `nahwa-provision` | `nahwa-provision`, guest first boot | `/usr/local/libexec/nahwa-provision` |
 | `actr-oci-supervisor` | Public `actr-hyper`, feature `oci-engine` | `/opt/actr/bin/actr-oci-supervisor` |
 | `jit-guard` | `nahwa-runtime`, feature `launcher`, separate guard target | `/usr/local/libexec/jit-guard` |
-| `nahwa-collector` | Collector workspace using unmodified dstack sources | `/usr/local/libexec/nahwa-collector` |
+| `nahwa-collector` | Collector workspace using the [six vendored dstack libraries](../../../third_party/dstack/README.md) | `/usr/local/libexec/nahwa-collector` |
 | `syd-oci` | Syd with `oci,log`, default features disabled | `/opt/actr/bin/syd-oci` |
 | `libseccomp.so.2` | Approved private Syd library | `/opt/actr/lib/libseccomp.so.2` |
 

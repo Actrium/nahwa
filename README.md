@@ -49,12 +49,12 @@ Missing or invalid evidence, stale challenges, invalid or revoked certificates, 
 
 ## Build from source
 
-Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C toolchain, pkg-config, OpenSSL development files and protoc. Cargo resolves Actrium at the full Git commit recorded in the [image contract](images/actrium-os/runtime.toml). The Collector uses its independently pinned dstack sources. Rebuild and re-sign the Guest package, clients and affected authorizations when changing the SDK revision. Actrium builds independently of Nahwa.
+Use a Linux x86-64 builder with Git, Rust 1.99, Cargo, Python 3.12 or newer, a C toolchain, pkg-config, OpenSSL development files and protoc. Cargo resolves Actrium at the full Git commit recorded in the [image contract](images/actrium-os/runtime.toml). The Collector has a separate lockfile and uses six [vendored dstack libraries](third_party/dstack/README.md). Both workspaces use the same Actrium protocol revision. Rebuild and re-sign the Guest package, clients and affected authorizations when changing the SDK revision. Actrium builds independently of Nahwa.
 
 ```sh
 python3 -IB scripts/sdk_source.py
 cargo fetch --locked
-python3 -B crates/nahwa-collector/prepare.py
+cargo fetch --locked --manifest-path crates/nahwa-collector/Cargo.toml
 cargo build --release --locked -p nahwa-runtime --no-default-features --features runtime
 for role in agent launcher; do
   cargo build --release --locked -p nahwa-runtime --no-default-features \

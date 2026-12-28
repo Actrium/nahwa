@@ -1,8 +1,10 @@
 """Synthetic source inventory and rejection cases. No network or real build records."""
 import io
 import json
+import shutil
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -219,10 +221,42 @@ version="1.0.0"
         with self.assertRaises(ValueError):
             rs.verify_inputs(rs.canonical(item))
 
-    def test_all_image_jobs_select_only_pinned_registry_members(self):
+    def dstack_fixture(self):
+        root = Path(__file__).resolve().parents[3]
+        image = root / "images/actrium-os"
         (self.root / "images/actrium-os").mkdir(parents=True)
+        shutil.copyfile(image / "sources.toml", self.root / "images/actrium-os/sources.toml")
+        shutil.copytree(root / "third_party/dstack", self.root / "third_party/dstack",
+                        ignore=shutil.ignore_patterns("target", "Cargo.lock"), symlinks=True)
+        return tomllib.loads((image / "runtime.toml").read_text())["dstack_revision"]
+
+    def test_local_source_and_notices_are_pinned(self):
+        revision = self.dstack_fixture()
+        base = self.root / "third_party/dstack"
+        (base / "target").mkdir()
+        (base / "target/output").write_bytes(b"unused")
+        (base / "Cargo.lock").write_bytes(b"unused")
+        dest = self.root / "review"
+        data = rs.vendored_dstack(self.root, revision, dest)
+        self.assertNotIn("Cargo.lock", data["files"])
+        self.assertNotIn("target/output", data["files"])
+        for name in rs.DSTACK_NOTICES:
+            self.assertEqual((dest / "notices/dstack" / name).read_bytes(), (base / name).read_bytes())
+        for name in ("LICENSE", "Cargo.toml", "tdx-attest/src/linux.rs", "size-parser/src/lib.rs"):
+            path = base / name
+            original = path.read_bytes()
+            path.write_bytes(original + b"\n")
+            with self.subTest(path=name), self.assertRaisesRegex(ValueError, "source mismatch"):
+                rs.vendored_dstack(self.root, revision)
+            path.write_bytes(original)
+        (base / "alias").symlink_to("cc-eventlog")
+        with self.assertRaises(ValueError):
+            rs.vendored_dstack(self.root, revision)
+
+    def test_all_image_jobs_select_only_pinned_sources(self):
+        revision = self.dstack_fixture()
         (self.root / "images/actrium-os/runtime.toml").write_text(
-            'actrium_revision="' + "a"*40 + '"\ndstack_revision="' + "b"*40
+            'actrium_revision="' + "a"*40 + '"\ndstack_revision="' + revision
             + '"\ntarget="x86_64-unknown-linux-gnu"\nos_version="1.0.0"\n'
             '[runtime_bundle]\nversion="1.0.0"\ndelivery="embedded"\nupgrade="replace-image"\n'
             'features=["runtime"]\ndefault_features=false\n[sandbox]\nsyd_version="1.0.0"\n')
@@ -231,9 +265,18 @@ version="1.0.0"
             lock += f'\n[[package]]\nname="{name}"\nversion="1.0.0"\n'.encode()
         (self.root / "Cargo.lock").write_bytes(lock)
         (self.root / "crates/nahwa-collector").mkdir(parents=True)
-        (self.root / "crates/nahwa-collector/Cargo.lock").write_bytes(lock)
+        sdk = "git+https://github.com/Actrium/actrium.git?rev=" + "a" * 40
+        protocol = f'[[package]]\nname="actr-protocol"\nversion="0.15.0"\nsource="{sdk}#{"a"*40}"\n'
+        version = rs.vendored_dstack(self.root, revision)["version"]
+        local = "".join(f'[[package]]\nname="{name}"\nversion="{version}"\n'
+                        for name in sorted(rs.DSTACK_CRATES))
+        (self.root / "crates/nahwa-collector/Cargo.lock").write_bytes(lock + (protocol + local).encode())
         for role, binaries in rs.BINS.items():
             rows = [self.artifacts[0]]
+            if role == "collector":
+                rows.append(dict(rows[0], package_id=sdk + "#actr-protocol@0.15.0"))
+                for name in sorted(rs.DSTACK_CRATES):
+                    rows.append(dict(rows[0], package_id=f"path+file:///src/third_party/dstack/{name}#{version}"))
             if role in ("agent", "runtime", "launcher"):
                 rows.append(dict(reason="compiler-artifact", package_id="path+file:///pkg#actr-cli@1.0.0",
                                  target=dict(kind=["lib"], name="actr_cli"), features=["host"]))
@@ -259,6 +302,21 @@ version="1.0.0"
         self.assertEqual(report["needs_notices"], [])
         self.assertEqual(len(list((output/"registry").iterdir())), 2)
         self.assertNotIn("manager", report["builds"])
+        self.assertIn("actr-protocol-0.15.0", report["builds"]["collector"]["packages"])
+        self.assertNotIn("actr-protocol-0.15.0", report["registry"])
+        self.assertNotIn("/src/third_party", json.dumps(report))
+        for name, digest in report["vendored_dstack"]["files"].items():
+            self.assertEqual(rs.sha((output / "projects/third_party/dstack" / name).read_bytes()), digest)
+        trace = self.root / "collector.jsonl"
+        original = trace.read_text()
+        for invalid in (original.replace("third_party/dstack", "other"),
+                        original.replace(sdk, "git+https://example.org/sdk"),
+                        "".join(line for line in original.splitlines(True) if "/size-parser#" not in line),
+                        "".join(line for line in original.splitlines(True) if "#actr-protocol@" not in line)):
+            trace.write_text(invalid)
+            with self.assertRaises(ValueError):
+                rs.inventory(args)
+        trace.write_text(original)
         config = self.root / "images/actrium-os/runtime.toml"
         valid = config.read_text()
         for invalid in (valid.replace("embedded", "download"), valid.replace("replace-image", "online"),

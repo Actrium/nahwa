@@ -73,9 +73,10 @@ personal token or manually prepared seed is required.
 
 | Input | Authentication and build |
 | --- | --- |
-| Actrium, dstack and mkosi | Official upstream source archives pinned by full revision and SHA-256 |
+| Actrium and mkosi | Official upstream source archives pinned by full revision and SHA-256 |
+| dstack | Six crates in [third_party/dstack](../third_party/dstack/README.md) pinned by upstream revision and local file inventory SHA-256 |
 | Rust | Pinned channel manifest SHA-256, then the per-component SHA-256 for the native compiler, Cargo and standard library |
-| Rust dependencies | Every registry package from the four Cargo lockfiles is fetched from crates.io and verified before vendoring. Git dependencies and checksum conflicts fail the build. |
+| Rust dependencies | Every registry package from the four Cargo lockfiles is fetched from crates.io and verified before vendoring. The Nahwa and Collector locks share one approved Actrium Git revision. Other Git sources and checksum conflicts fail the build. |
 | Ubuntu, kernel, host tools, QEMU and OVMF | [Ubuntu snapshot](https://snapshot.ubuntu.com/) with independent SHA-256 pins for the three signed InRelease files. The Ubuntu keyring verifies their signatures. They pin six Packages indexes, which in turn pin the version, path and SHA-256 of each package. |
 | Driver and accelerator tooling | Original NVIDIA installer and three distribution packages. Extract only approved payloads. Compile the matching kernel interfaces against the pinned guest headers. |
 | Syd and libseccomp | Compile the pinned crates.io source and upstream libseccomp release in a networkless build namespace. |

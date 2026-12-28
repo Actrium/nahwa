@@ -6,3 +6,5 @@ __pycache__/
 /plan.md
 /images/actrium-os/.local/
 /.ruff_cache/
+/third_party/dstack/target/
+/third_party/dstack/Cargo.lock

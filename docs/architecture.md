@@ -84,7 +84,7 @@ Nahwa builds the Agent, Launcher and slim Hyper Runtime as mutually exclusive pr
 
 ## Upstream library boundary
 
-The collector prepares an independently pinned, unmodified dstack v0.6.8 source snapshot. The [upstream source record](rust-migration.md#upstream-source-boundary) identifies the APIs and lockfiles.
+The Collector uses six local libraries from [dstack v0.6.8](../third_party/dstack/README.md). The [upstream source record](rust-migration.md#upstream-source-boundary) identifies the APIs and lockfiles.
 
 | Library | Use |
 | --- | --- |

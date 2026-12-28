@@ -12,8 +12,8 @@ members = [
     "crates/nahwa-integrity",
     "crates/nahwa-launcher",
 ]
-# Keep Cargo from resolving dstack members against the enclosing workspace.
-exclude = ["crates/nahwa-collector"]
+# The Collector and the vendored libraries each have their own workspace.
+exclude = ["crates/nahwa-collector", "third_party/dstack"]
 
 [workspace.package]
 authors = ["Actr Contributors"]

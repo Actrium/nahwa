@@ -13,6 +13,8 @@ on:
       - '**/Cargo.toml'
       - '**/Cargo.lock'
       - 'bins/actr/build.rs'
+      - 'crates/nahwa-collector/**'
+      - 'third_party/dstack/**'
 
 env:
   OS_CACHE: ${{ github.workspace }}/.local/os-downloads

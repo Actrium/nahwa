@@ -9,13 +9,14 @@ Use Rust 1.95 or newer, Cargo, Python 3.12 or newer and protoc. Follow the [Linu
 ```sh
 python3 -IB scripts/sdk_source.py
 cargo fetch --locked
+cargo fetch --locked --manifest-path crates/nahwa-collector/Cargo.toml
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 See [diagnostic input and trust configuration](evidence-cli.md), [Service approvals and session authorization](serving-sessions.md) and [whole-image upgrades](runtime-update.md). The optional operator build enables `actr confidential` and its `profile`, `inventory`, `approve`, `sign-deployment`, `check-spool`, `recover`, `evidence inspect`, `evidence verify` and `evidence audit` commands. The ordinary Runtime uses `actr oci managed-relay`. Keep the ASP Agent, Collector and Loran in their respective permission domains.
 
-Prepare the collector's independently pinned source snapshot through `crates/nahwa-collector/prepare.py`. Use the Linux environment for kernel and filesystem integration tests. Build and test Actrium OS separately through its [preflight and offline build](../images/actrium-os/dev/PRERELEASE.md).
+The Collector reads [dstack sources](../third_party/dstack/README.md) from this checkout. Run `cargo build --frozen --manifest-path crates/nahwa-collector/Cargo.toml` after fetching its dependencies. Use the Linux environment for kernel and filesystem integration tests. Build and test Actrium OS separately through its [preflight and offline build](../images/actrium-os/dev/PRERELEASE.md).
 
 ## M0 · Audit and decisions
 

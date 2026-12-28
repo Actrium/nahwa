@@ -54,6 +54,15 @@ def checked_sdk(root):
             raise ValueError("Actrium Hyper version differs from runtime contract")
     if not required <= found:
         raise ValueError("missing locked Actrium dependency")
+    # The Collector has its own lock but inherits actr-protocol via nahwa-evidence.
+    collector = root / "crates/nahwa-collector/Cargo.lock"
+    pinned = tomllib.loads(collector.read_text())["package"]
+    protocol = [(p["version"], p.get("source")) for p in pinned if p["name"] == "actr-protocol"]
+    expected = [(p["version"], source) for p in packages if p["name"] == "actr-protocol"]
+    if protocol != expected or len(protocol) != 1 or any(
+        p.get("source", "").startswith("git+") and p["name"] != "actr-protocol" for p in pinned
+    ):
+        raise ValueError("Collector lock must use the same pinned Actrium protocol")
     return revision, source
 
 

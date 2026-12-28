@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: © 2024-2025 Phala Network <dstack@phala.network>
+# SPDX-FileCopyrightText: © 2025 Created-for-a-purpose <rachitchahar@gmail.com>
+# SPDX-FileCopyrightText: © 2025 Daniel Sharifi <daniel.sharifi@nearone.org>
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Nahwa retains the workspace metadata and dependencies of six Collector libraries.
+
+[workspace.package]
+version = "0.6.8"
+authors = ["Kevin Wang <wy721@qq.com>", "Leechael <Leechael@github.com>"]
+edition = "2021"
+license = "MIT"
+homepage = "https://github.com/Dstack-TEE/dstack"
+repository = "https://github.com/Dstack-TEE/dstack"
+
+[workspace]
+resolver = "2"
+members = [
+    "cc-eventlog",
+    "dstack-types",
+    "lspci",
+    "nvattest",
+    "size-parser",
+    "tdx-attest",
+]
+
+[workspace.metadata.upstream]
+revision = "5c93a28b3ee73f0da5c74686d4d80425afcf78bf"
+tree = "9d03b83ea3c8cea23cf38b34899fd63bfb06ca5d"
+
+[workspace.dependencies]
+anyhow = { version = "1.0.97", default-features = false }
+cc-eventlog = { path = "cc-eventlog" }
+ciborium = "0.2"
+dstack-types = { path = "dstack-types" }
+ez-hash = "1.1.0"
+fs-err = "3.1.0"
+hex = { version = "0.4.3", default-features = false }
+hkdf = "0.12.4"
+libc = "0.2.189"
+or-panic = { version = "1.0", default-features = false }
+scale = { version = "3.7.4", package = "parity-scale-codec", features = [
+    "derive",
+] }
+serde = { version = "1.0.228", features = ["derive"], default-features = false }
+serde-human-bytes = "0.1.2"
+serde_jcs = "0.2.0"
+serde_json = { version = "1.0.140", default-features = false }
+serde_with = "3.14.0"
+sha2 = { version = "0.10.8", default-features = false }
+sha3 = "0.10.8"
+size-parser = { path = "size-parser" }
+tempfile = "3.18.0"
+thiserror = "2.0.12"
+tokio = { version = "1.46.1" }
+tracing = "0.1.40"
+url = "2.5"
+zeroize = "1.8"

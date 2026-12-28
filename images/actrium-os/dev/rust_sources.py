@@ -19,6 +19,8 @@ VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?"
 NAME = r"[A-Za-z0-9_][A-Za-z0-9_-]*"
 NOTICE = re.compile(r"^(?:licen[cs]e|copying|copyright|notice|authors|unlicense|third[_-]party)(?:[_. -].*)?$", re.I)
 MIB = 1 << 20
+DSTACK_CRATES = {"tdx-attest", "cc-eventlog", "lspci", "nvattest", "dstack-types", "size-parser"}
+DSTACK_NOTICES = {"LICENSE", "LICENSES/Apache-2.0.txt", "LICENSES/MIT.txt", "README.md"}
 BINS = {
     "runtime": {"actr": "nahwa-runtime"},
     "agent": {"actr": "nahwa-runtime"},
@@ -65,6 +67,42 @@ def store(dest, subpath, data):
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with path.open("xb") as file:
             file.write(data)
+
+
+def vendored_dstack(root, revision, dest=None):
+    """Pin the exact local source subset, including the reduced workspace and notices."""
+    base = root / "third_party/dstack"
+    lock = tomllib.loads(raw(root / "images/actrium-os/sources.toml").decode())
+    expected = pin(lock["vendored"]["dstack"]["sha256"])
+    files = {}
+    for directory, dirs, names in os.walk(base):
+        folder = Path(directory)
+        if folder == base:
+            # Standalone library tests can generate these outside the Collector build.
+            dirs[:] = [name for name in dirs if name != "target"]
+            names = [name for name in names if name != "Cargo.lock"]
+        require(not any((folder / name).is_symlink() for name in dirs), "vendored directory link")
+        for name in names:
+            path = folder / name
+            files[path.relative_to(base).as_posix()] = raw(path)
+    hashes = {name: sha(data) for name, data in files.items()}
+    require(sha(canonical(hashes)) == expected, "vendored dstack source mismatch")
+    workspace = tomllib.loads(files["Cargo.toml"].decode())["workspace"]
+    upstream = workspace["metadata"]["upstream"]
+    require(upstream["revision"] == revision and re.fullmatch("[0-9a-f]{40}", revision)
+            and re.fullmatch("[0-9a-f]{40}", upstream["tree"])
+            and set(workspace["members"]) == DSTACK_CRATES and DSTACK_NOTICES <= files.keys(),
+            "unexpected dstack revision, members or notices")
+    for name in DSTACK_CRATES:
+        manifest = tomllib.loads(files[f"{name}/Cargo.toml"].decode())
+        require(manifest["package"]["name"] == name and f"{name}/src/lib.rs" in files,
+                "incomplete vendored crate")
+    for path, data in files.items():
+        store(dest, "projects/third_party/dstack/" + path, data)
+        if path in DSTACK_NOTICES:
+            store(dest, "notices/dstack/" + path, data)
+    return {"version": workspace["package"]["version"], "tree": upstream["tree"],
+            "sha256": expected, "files": hashes}
 
 
 def locked(data, sdk_source=None):
@@ -117,6 +155,9 @@ def active(path, entries, binaries, role=None, sdk_source=None):
         key = f"{name}-{version}"
         require(key in entries, "unlocked crate or unsupported source")
         locked_source = entries[key]
+        if role == "collector" and name in DSTACK_CRATES:
+            require(locked_source is None and unquote(source).endswith("/third_party/dstack/" + name),
+                    "unexpected dstack artifact source")
         if sdk_source is not None and locked_source == sdk_source:
             require(source == sdk_source.rsplit("#", 1)[0], "unapproved Actrium Git artifact")
         elif locked_source is not None:
@@ -241,6 +282,7 @@ def inventory(args, dest=None):
         "collector": raw(args.nahwa / "crates/nahwa-collector/Cargo.lock"),
         "syd": crate_metadata(blob, syd)["Cargo.lock"],
     }
+    dstack = vendored_dstack(args.nahwa, config["dstack_revision"], dest)
     jobs = {k: dict(v) for k, v in BINS.items()}
     if (args.records / "guard.jsonl").exists():
         jobs["guard"] = {"jit-guard": jobs["launcher"].pop("jit-guard")}
@@ -249,13 +291,18 @@ def inventory(args, dest=None):
     for job, bins in jobs.items():
         origin = {"syd": "syd", "collector": "collector", "supervisor": "actrium"}.get(job, "nahwa")
         sdk_source = (f"git+https://github.com/Actrium/actrium.git?rev={config['actrium_revision']}"
-                      f"#{config['actrium_revision']}") if origin == "nahwa" else None
+                      f"#{config['actrium_revision']}") if origin in ("nahwa", "collector") else None
         entries = locked(locks[origin], sdk_source)
         if job == "syd" and args.syd_deps:
             selected = dep_info(args.syd_deps, entries, syd)
         else:
             selected = active(args.records / (job + ".jsonl"), entries, bins, role=job,
                               sdk_source=sdk_source)
+        if job == "collector":
+            require(all(f"{name}-{dstack['version']}" in selected for name in DSTACK_CRATES),
+                    "incomplete dstack build record")
+            require(any(re.fullmatch("actr-protocol-" + VERSION, key) and entries[key] == sdk_source
+                        for key in selected), "missing pinned Collector protocol")
         if "nahwa-runtime" in bins.values():
             require("nahwa-runtime-" + embedded["version"] in selected,
                     "Runtime build does not match image version")
@@ -280,6 +327,7 @@ def inventory(args, dest=None):
         "format": "actrium-os.rust-sources/1",
         "redistribution_approved": False,
         "actrium": config["actrium_revision"], "dstack": config["dstack_revision"],
+        "vendored_dstack": dstack,
         "target": config["target"], "syd_dep_info_only": bool(args.syd_deps),
         "locks": {k: sha(v) for k, v in locks.items()}, "builds": builds, "registry": packages,
         "needs_notices": [k for k, p in packages.items() if not p["notices"] or not p["license"]],
@@ -343,16 +391,11 @@ def approved(folder, name, expected, limit=4 * MIB):
 
 def project_source(data, project, summary):
     """Check identity markers in pre-reviewed public tarballs, without extracting them."""
-    needed = {"LICENSE"}
-    if project == "actrium":
-        needed.update({"Cargo.toml", "Cargo.lock", "THIRD_PARTY_NOTICES.md",
-                       "crates/actr-hyper/src/bin/actr_oci_supervisor.rs",
-                       "crates/actr-cli/src/host.rs", "crates/actr-cli/src/host/parser.rs",
-                       "crates/asp-agent/src/lib.rs"})
-    else:
-        needed.add("dstack/Cargo.toml")
-        for name in ("tdx-attest", "cc-eventlog", "lspci", "nvattest", "dstack-types", "size-parser"):
-            needed.update({f"dstack/{name}/Cargo.toml", f"dstack/{name}/src/lib.rs"})
+    require(project == "actrium", "unexpected external project")
+    needed = {"LICENSE", "Cargo.toml", "Cargo.lock", "THIRD_PARTY_NOTICES.md",
+              "crates/actr-hyper/src/bin/actr_oci_supervisor.rs",
+              "crates/actr-cli/src/host.rs", "crates/actr-cli/src/host/parser.rs",
+              "crates/asp-agent/src/lib.rs"}
     notices = {}
     total = 0
     with tarfile.open(fileobj=io.BytesIO(data), mode="r|gz") as archive:
@@ -392,7 +435,7 @@ def supplement(summary, folder, approval, dest):
             and re.fullmatch("[a-f0-9]{40}", approval["nahwa_revision"])
             and pin(approval["inventory_sha256"]) == sha(canonical(summary)),
             "unexpected approval format or source graph")
-    files = {"BUILD.md", "build.sh", "actrium.tar.gz", "dstack.tar.gz", "libseccomp.LGPL"}
+    files = {"BUILD.md", "build.sh", "actrium.tar.gz", "libseccomp.LGPL"}
     patches = approval["patches"]
     require(isinstance(patches, list) and len(set(patches)) == len(patches)
             and all(re.fullmatch(r"[0-9]{4}-[A-Za-z0-9_-]+\.patch", p) for p in patches),
@@ -422,7 +465,7 @@ def supplement(summary, folder, approval, dest):
     for name, content in native.items():
         store(dest, "native/" + name, content)
     for name in sorted(files):
-        if name in ("actrium.tar.gz", "dstack.tar.gz"):
+        if name == "actrium.tar.gz":
             data = approved(folder, name, parts[name], 128 * MIB)
             project = name.split(".")[0]
             for notice, text in project_source(data, project, summary).items():

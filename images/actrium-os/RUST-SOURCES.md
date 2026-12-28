@@ -16,8 +16,9 @@ diagnostics. Supply absolute paths to real directories without symlinks.
 
 Capture a [Cargo artifact stream](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages)
 for each invocation. Build all three `actr` profiles, the guard, Provisioner
-and Collector from one approved Nahwa checkout for **0.1.0-alpha.34**.
-The Collector has its own workspace and uses the pinned dstack sources.
+and Collector from the same approved Nahwa checkout for the selected release.
+The Collector has a separate lockfile and uses the [vendored dstack workspace](../../third_party/dstack/README.md).
+Fetch both sets of locked Cargo dependencies before entering the offline builder.
 The OCI Supervisor comes from the public SDK commit in
 [runtime.toml](runtime.toml). The embedded Hyper Runtime, Agent and
 Launcher share the same executable name. Install each before the next
@@ -31,7 +32,7 @@ toolchain and linker configuration privately.
 
 | Variable | Input |
 | --- | --- |
-| `NAHWA`, `ACTRIUM`, `DSTACK_SOURCE` | Reviewed source directories. The last must be a Git repository containing the pinned dstack commit. |
+| `NAHWA`, `ACTRIUM` | Reviewed source directories for Nahwa and the pinned Actrium SDK. |
 | `SYD` | Unpacked source for the pinned Syd crate with its Cargo lock. |
 | `SYD_NATIVE` | Approved prefix with `include/`, `lib/pkgconfig/libseccomp.pc`, the linker name and matching shared library under `lib/`. |
 | `CARGO_TARGET_DIR` | Absolute path to a private target cache for this architecture and toolchain. Serialize jobs that write the same executable. |
@@ -55,7 +56,6 @@ getconf GNU_LIBC_VERSION
 mkdir -m 0700 "$RECORDS" "$TOOLS"
 cd "$NAHWA"
 python3 -IB scripts/sdk_source.py
-python3 -B crates/nahwa-collector/prepare.py --source "$DSTACK_SOURCE"
 
 cd "$ACTRIUM"
 cargo build --frozen --release --message-format=json -p actr-hyper \
@@ -146,16 +146,16 @@ Rebuild with complete Cargo messages before preparation.
 
 Place the following materials in a private flat directory `MATERIALS`.
 
-- Prepare audited public `actrium.tar.gz` and `dstack.tar.gz` from the
-  pinned commits with `git archive --format=tar.gz` and the respective
-  `actrium/` and `dstack/` prefixes. Preserve the appropriate root license
-  files, notices, workspaces, dependencies and builder inputs. Include the
-  Actrium top-level Cargo files, `THIRD_PARTY_NOTICES.md`, `crates`, `contracts`,
-  `tools`, the public `actr-cli` host parser and any other required inputs. Include dstack's
-  [root license](https://github.com/Dstack-TEE/dstack/blob/5c93a28b3ee73f0da5c74686d4d80425afcf78bf/LICENSE)
-  and its `dstack` workspace. Review differing workspace and file-level
-  notices. Check coverage against approved Git trees. The tool checks
-  commit markers and selected required members and rejects links.
+- Prepare the audited public `actrium.tar.gz` with `git archive --format=tar.gz`
+  and an `actrium/` prefix at the pinned SDK commit. Include the root license,
+  top-level Cargo files, `THIRD_PARTY_NOTICES.md`, `crates`, `contracts`, `tools`,
+  the public `actr-cli` host parser and any other required inputs. The tool
+  checks the commit marker and selected required members and rejects links.
+- Review the six dstack crates in the Nahwa checkout. The inventory records
+  the upstream revision, original subtree ID and local file hashes. Preparation
+  copies the checked subset to `projects/third_party/dstack/` and its license
+  and attribution records to `notices/dstack/`. The [source lock](sources.toml)
+  covers the local workspace adjustments as well as the upstream library code.
 - Provide `BUILD.md`, `build.sh` and each patch in order with names like
   `0001-link-settings.patch`. Specify exact compiler, linker, versions,
   flags, source origins, build, modification, relinking, packaging and
@@ -191,7 +191,6 @@ patches = []
 "BUILD.md" = "<digest>"
 "build.sh" = "<digest>"
 "actrium.tar.gz" = "<digest>"
-"dstack.tar.gz" = "<digest>"
 "libseccomp.LGPL" = "<digest>"
 # Add native records, source parts, supplemental notices and patches.
 ```
@@ -203,7 +202,8 @@ python3 -IB "$tool" prepare "${common[@]}" --inputs "$RELEASE/inputs.json" \
 ```
 
 The result contains four locks, selected crate archives and notices,
-approved public archives, recipes, source parts and binary digests. The
+the approved SDK archive, vendored dstack sources, recipes, source parts
+and binary digests. The
 tool omits raw build reports, local checkouts, home directories and
 registry configuration. Inspect all nested archives separately. Public
 dependencies may contain test data, credentials used in fixtures and

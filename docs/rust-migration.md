@@ -80,7 +80,7 @@ The ASP Agent, broker, workload supervisor and Hyper run as distinct processes w
 
 ### Upstream source boundary
 
-Use unmodified [dstack v0.6.8](https://github.com/Dstack-TEE/dstack/tree/v0.6.8/dstack). The collector build owns the reviewed source pins. Keep the collector's separate Cargo workspace while it isolates upstream workspace resolution. Verify the extracted tree and both lockfiles offline. Update pins only through reviewed source and fixture changes.
+The [vendored dstack workspace](../third_party/dstack/README.md) contains six libraries from v0.6.8. The Collector keeps its own Cargo workspace and lockfile. Both Nahwa lockfiles pin the same Actrium protocol. The OS build checks the vendored file inventory against the [source lock](../images/actrium-os/sources.toml). Review the source changes and notices before updating the pins.
 
 | Source | Use |
 | --- | --- |

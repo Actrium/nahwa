@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -26,13 +27,18 @@ class SourceTests(unittest.TestCase):
 
     def test_pins_and_platform_are_consistent(self):
         sources["validate"]()
+        self.assertNotIn("dstack", sources["LOCK"]["archives"])
+        with patch.dict(sources["SPEC"], dstack_revision="0" * 40):
+            with self.assertRaisesRegex(ValueError, "dstack revision"):
+                sources["validate"]()
         with patch.dict(sources["LOCK"]["archives"]["sdk"], version="wrong"):
             with self.assertRaises(ValueError):
                 sources["validate"]()
 
     def test_sdk_lock_must_match_the_runtime_and_archive(self):
         root = HERE.parent
-        for name in ("Cargo.toml", "Cargo.lock", "images/actrium-os/runtime.toml",
+        for name in ("Cargo.toml", "Cargo.lock", "crates/nahwa-collector/Cargo.lock",
+                     "images/actrium-os/runtime.toml",
                      "images/actrium-os/sources.toml"):
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -40,6 +46,18 @@ class SourceTests(unittest.TestCase):
         checked = sources["SDK_CHECK"]["checked_sdk"]
         revision, source = checked(self.root)
         self.assertTrue(source.endswith("#" + revision))
+        collector = self.root / "crates/nahwa-collector/Cargo.lock"
+        original = collector.read_text()
+        version, = [p["version"] for p in tomllib.loads(original)["package"]
+                    if p["name"] == "actr-protocol"]
+        for wrong in (original.replace(source, source[:-40] + "f" * 40),
+                      original.replace(f'source = "{source}"', ""),
+                      original.replace(f'version = "{version}"', 'version = "0.0.0"'),
+                      original.replace('name = "actr-protocol"', 'name = "other"')):
+            collector.write_text(wrong)
+            with self.assertRaisesRegex(ValueError, "Collector lock"):
+                checked(self.root)
+        collector.write_text(original)
         lock = self.root / "Cargo.lock"
         original_lock = lock.read_text()
         lock.write_text(original_lock.replace("#" + revision, "#" + "f" * 40, 1))
@@ -53,6 +71,23 @@ class SourceTests(unittest.TestCase):
         ))
         with self.assertRaisesRegex(ValueError, "missing Git-pinned"):
             checked(self.root)
+
+    def test_offline_inputs_include_collector_registry_dependencies_only(self):
+        for name in ("sdk", "syd"):
+            (self.root / name).mkdir()
+            (self.root / name / "Cargo.lock").write_text("version = 4\npackage = []\n")
+        registry = sources["registry_crates"](self.root)
+        lock = HERE.parent / "crates/nahwa-collector/Cargo.lock"
+        for package in tomllib.loads(lock.read_text())["package"]:
+            key = f"{package['name']}-{package['version']}"
+            if "checksum" in package:
+                self.assertEqual(registry[key], (package["name"], package["checksum"]))
+            else:
+                self.assertNotIn(key, registry)
+        # The standalone SDK and Syd locks cannot supply Git replacements.
+        (self.root / "syd/Cargo.lock").write_bytes(lock.read_bytes())
+        with self.assertRaisesRegex(ValueError, "ambiguous or unpinned"):
+            sources["registry_crates"](self.root)
 
     def test_reverify_cache_hit_and_repair_corruption(self):
         url = "https://packages.example/source"

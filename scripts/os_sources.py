@@ -22,6 +22,7 @@ LOCK = tomllib.loads((IMAGE / "sources.toml").read_text())
 SPEC = tomllib.loads((IMAGE / "runtime.toml").read_text())
 VENDOR = runpy.run_path(str(IMAGE / "dev/vendor_materials.py"))
 SDK_CHECK = runpy.run_path(str(ROOT / "scripts/sdk_source.py"))
+RUST_SOURCES = runpy.run_path(str(IMAGE / "dev/rust_sources.py"))
 MIB = 1024 * 1024
 
 
@@ -70,7 +71,7 @@ class Cache:
         return path
 
 
-def unpack(archive, dest, *, subtree=None):
+def unpack(archive, dest):
     dest.mkdir()
     prefix = None
     with tarfile.open(archive, "r:*") as tar:
@@ -79,7 +80,7 @@ def unpack(archive, dest, *, subtree=None):
             require(parts and not member.name.startswith("/") and ".." not in parts, "unsafe archive")
             prefix = prefix or parts[0]
             require(prefix == parts[0], "multiple source roots")
-            if len(parts) < 2 or (subtree and parts[1] != subtree):
+            if len(parts) < 2:
                 continue
             member.name = "/".join(parts[1:])
             tar.extract(member, dest, filter="data")
@@ -88,7 +89,8 @@ def unpack(archive, dest, *, subtree=None):
 
 def validate():
     versions = {k: v["version"] for k, v in LOCK["archives"].items()}
-    require(versions == dict(sdk=SPEC["actrium_revision"], dstack=SPEC["dstack_revision"],
+    RUST_SOURCES["vendored_dstack"](ROOT, SPEC["dstack_revision"])
+    require(versions == dict(sdk=SPEC["actrium_revision"],
                              mkosi=SPEC["build"]["mkosi_revision"], syd=SPEC["sandbox"]["syd_version"],
                              seccomp=SPEC["sandbox"]["libseccomp_minimum"]), "source version drift")
     require(LOCK["ubuntu"]["snapshot"] == SPEC["build"]["snapshot"]
@@ -104,10 +106,9 @@ def validate():
 def archives(cache, data):
     for name, source in LOCK["archives"].items():
         blob = cache.get(source["url"].format(version=source["version"]), source["sha256"])
-        unpack(blob, data / name, subtree="dstack" if name == "dstack" else None)
+        unpack(blob, data / name)
     require((data / "sdk/crates/asp-agent/deploy/systemd/asp.sysusers").is_file(),
             "incomplete SDK archive")
-    require((data / "dstack/dstack/tdx-attest/Cargo.toml").is_file(), "missing collector input")
 
 
 def sdk_files(archive, *, strip=0):
@@ -170,14 +171,16 @@ def rust(cache, data):
                             f"--prefix={dest}"], check=True)
 
 
-def vendor(cache, data):
+def registry_crates(data):
+    """Collect the crates.io inputs for all four offline builds."""
     crates = {}
     _, sdk_source = SDK_CHECK["checked_sdk"](ROOT)
-    for project in (ROOT, ROOT / "crates/nahwa-collector", data / "sdk", data / "syd"):
+    local = (ROOT, ROOT / "crates/nahwa-collector")
+    for project in (*local, data / "sdk", data / "syd"):
         for pkg in tomllib.loads((project / "Cargo.lock").read_text())["package"]:
             if "source" not in pkg:
                 continue
-            if project == ROOT and pkg["source"] == sdk_source:
+            if project in local and pkg["source"] == sdk_source:
                 continue
             name, version = pkg["name"], pkg["version"]
             key = f"{name}-{version}"
@@ -186,6 +189,11 @@ def vendor(cache, data):
                     and re.fullmatch(r"[a-zA-Z0-9.+_-]+", version)
                     and crates.setdefault(key, (name, pin(pkg["checksum"]))) == (name, pkg["checksum"]),
                     "ambiguous or unpinned Cargo source")
+    return crates
+
+
+def vendor(cache, data):
+    crates = registry_crates(data)
     directory = data / "vendor"
     directory.mkdir()
 

@@ -8,7 +8,7 @@ if (( $# > 1 )) || [[ $# == 1 && $1 != --collector ]]; then
     exit 2
 fi
 export PYTHONDONTWRITEBYTECODE=1
-scripts/link-actrium.sh .local/actrium
+"$python" -IB scripts/sdk_source.py
 "$python" -IB scripts/test_publication.py
 "$python" -m unittest discover -s images/actrium-os/dev -p 'test_*.py'
 cargo fmt --all -- --check

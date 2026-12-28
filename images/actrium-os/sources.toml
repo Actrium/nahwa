@@ -16,10 +16,9 @@ version = "cb6435f08da0b7635ac5879c7c219a8d000990db"
 url = "https://codeload.github.com/Actrium/actrium/tar.gz/{version}"
 sha256 = "674d523b4301105e17816430e8269fbf0cb5a96db3d1161d796ae6746d49f490"
 
-[archives.dstack]
-version = "5c93a28b3ee73f0da5c74686d4d80425afcf78bf"
-url = "https://codeload.github.com/Dstack-TEE/dstack/tar.gz/{version}"
-sha256 = "2262543079b889ed4c8e97e3e9f1fda75414a1051afb2a98d55314a1190fd822"
+# SHA-256 of the canonical relative path to file digest map, including notices.
+[vendored.dstack]
+sha256 = "71f436ff1895bcf3acaf7ec3c20511f2416ea826fbef5b82e84753582953ae6a"
 
 [archives.syd]
 version = "3.60.0"

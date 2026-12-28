@@ -58,7 +58,7 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 ## 从源码到候选镜像
 
-按照[源码构建说明](../README.md#build-from-source)准备固定版本的 Actrium 和 dstack。运行时与操作员工具使用不同的 Cargo target 目录。[`actr confidential` 的证据命令](evidence-cli.md)用于检查格式、验证硬件证据或审计历史签名，不能签发准入授权。
+按照[源码构建说明](../README.md#build-from-source)获取主工作区和 Collector 各自锁定的依赖。Collector 所需的六个 dstack 库已随仓库提供，详见[来源说明](../third_party/dstack/README.md)。运行时与操作员工具使用不同的 Cargo target 目录。[`actr confidential` 的证据命令](evidence-cli.md)用于检查格式、验证硬件证据或审计历史签名，不能签发准入授权。
 
 在准备好可信输入与外置密钥的 Linux 构建机上，使用以下命令之一。
 
