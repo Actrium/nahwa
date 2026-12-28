@@ -84,7 +84,7 @@ fn download_root(root: &Path) -> Result<File> {
             && root.symlink_metadata()?.dev() == md.dev()
             && md.uid() == geteuid().as_raw()
             && md.mode() & 0o7777 == 0o700,
-        "download directory is not on the approved data volume"
+        "download directory is not on the selected data volume"
     );
     Ok(state)
 }

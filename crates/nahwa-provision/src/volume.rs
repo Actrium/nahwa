@@ -1,7 +1,7 @@
-//! Mount a fresh or previously sealed ext4 partition after current ASP approval.
-//! UUIDs and this local marker prevent accidental reuse. They cannot authenticate
-//! restored storage or replace a fresh registration and external authorization.
+//! Local storage selection is independent of enrollment and deployment approval.
+//! An explicit volume must match both IDs. Only the known system disk may grow.
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -11,75 +11,55 @@ use std::{
     path::Path,
 };
 use uuid::Uuid;
+mod system;
 
 const MARKER: &str = ".actrium-volume";
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Volume {
-    filesystem_uuid: Uuid,
-    partition_uuid: Uuid,
-    minimum_bytes: u64,
-    free_bytes: u64,
+    pub(super) filesystem_uuid: Uuid,
+    pub(super) partition_uuid: Uuid,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct LocalDisk {
+    volume: Volume,
+    system: bool,
+    instance: Uuid,
+}
+
+impl LocalDisk {
+    fn validate(&self, requested: Option<Volume>) -> Result<()> {
+        self.volume.validate()?;
+        ensure!(
+            !self.instance.is_nil()
+                && self.system == requested.is_none()
+                && requested.is_none_or(|v| v == self.volume),
+            "local storage selection changed"
+        );
+        Ok(())
+    }
+
+    fn marker(&self) -> Result<[u8; 32]> {
+        Ok(Sha256::new()
+            .chain_update(b"nahwa.local-disk/1\0")
+            .chain_update(serde_json::to_vec(self)?)
+            .finalize()
+            .into())
+    }
 }
 
 impl Volume {
-    pub(super) fn fresh_partition(
-        filesystem_uuid: Uuid,
-        partition_uuid: Uuid,
-        minimum_bytes: u64,
-        free_bytes: u64,
-    ) -> Result<Self> {
-        let volume = Self {
-            filesystem_uuid,
-            partition_uuid,
-            minimum_bytes,
-            free_bytes,
-        };
-        volume.validate()?;
-        Ok(volume)
-    }
-
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             !self.filesystem_uuid.is_nil()
                 && !self.filesystem_uuid.is_max()
                 && !self.partition_uuid.is_nil()
                 && !self.partition_uuid.is_max()
-                && self.partition_uuid != self.filesystem_uuid
-                && (1..=self.minimum_bytes).contains(&self.free_bytes),
-            "invalid fresh partition authorization"
-        );
-        Ok(())
-    }
-
-    fn marker(&self, directory: &str, binding: &[u8; 32]) -> Result<[u8; 32]> {
-        self.validate()?;
-        let name = directory
-            .strip_prefix("nahwa-")
-            .context("invalid service directory")?;
-        let id = Uuid::try_parse(name)?;
-        ensure!(
-            !id.is_nil() && id.simple().to_string() == name && *binding != [0; 32],
-            "invalid volume authorization"
-        );
-        let mut h = Sha256::new();
-        h.update(b"nahwa.volume/1\0");
-        h.update(self.filesystem_uuid.as_bytes());
-        h.update(self.partition_uuid.as_bytes());
-        h.update(binding);
-        h.update(directory.as_bytes());
-        Ok(h.finalize().into())
-    }
-
-    fn capacity(&self, blocks: u64, available: u64, unit: u64) -> Result<()> {
-        ensure!(
-            available <= blocks
-                && blocks
-                    .checked_mul(unit)
-                    .is_some_and(|n| n >= self.minimum_bytes)
-                && available
-                    .checked_mul(unit)
-                    .is_some_and(|n| n >= self.free_bytes),
-            "insufficient or invalid data volume capacity"
+                && self.partition_uuid != self.filesystem_uuid,
+            "invalid local volume selector"
         );
         Ok(())
     }
@@ -247,7 +227,7 @@ fn bound(path: &Path, marker: &[u8; 32], owner: (u32, u32)) -> Result<bool> {
     Ok(sealed)
 }
 
-// A previously approved volume may contain packages and workload state.
+// A previously sealed local volume may contain packages and workload state.
 // Its root and immutable placement marker must match before enabling writes.
 fn check_existing(path: &Path, marker: &[u8; 32], owner: (u32, u32)) -> Result<()> {
     let md = path.symlink_metadata()?;
@@ -259,7 +239,7 @@ fn check_existing(path: &Path, marker: &[u8; 32], owner: (u32, u32)) -> Result<(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) use linux::mount_approved;
+pub(super) use linux::prepare;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -322,7 +302,7 @@ mod linux {
     }
 
     impl Partition {
-        fn find(volume: &Volume) -> Result<Self> {
+        fn find(volume: &Volume, system_partition: Option<&Path>) -> Result<Self> {
             let mut selected = None;
             for item in Path::new("/sys/class/block").read_dir()? {
                 let sys = item?.path().canonicalize()?;
@@ -343,13 +323,17 @@ mod linux {
                     continue;
                 }
                 ensure!(selected.is_none(), "duplicate data volume identity");
-                for entry in disk.read_dir()? {
-                    let sibling = entry?;
-                    if sibling.file_type()?.is_dir() && sibling.path() != sys {
-                        ensure!(
-                            !sibling.path().join("partition").try_exists()?,
-                            "a dedicated disk is required"
-                        );
+                if let Some(expected) = system_partition {
+                    ensure!(expected == path, "different system data partition");
+                } else {
+                    for entry in disk.read_dir()? {
+                        let sibling = entry?;
+                        if sibling.file_type()?.is_dir() && sibling.path() != sys {
+                            ensure!(
+                                !sibling.path().join("partition").try_exists()?,
+                                "a dedicated disk is required"
+                            );
+                        }
                     }
                 }
                 for part in [&sys as &Path, disk] {
@@ -372,7 +356,7 @@ mod linux {
                     parent,
                 });
             }
-            selected.context("approved data volume is absent")
+            selected.context("selected data volume is absent")
         }
 
         fn state(&self) -> Result<Mount> {
@@ -417,13 +401,7 @@ mod linux {
             Ok(())
         }
 
-        fn inspect(
-            &self,
-            volume: &Volume,
-            marker: &[u8; 32],
-            expected: Mount,
-            resume: bool,
-        ) -> Result<bool> {
+        fn inspect(&self, marker: &[u8; 32], expected: Mount, resume: bool) -> Result<bool> {
             ensure!(self.state()? == expected, "unexpected data mount state");
             let root = File::open(DATA)?;
             ensure!(
@@ -431,7 +409,13 @@ mod linux {
                 "data device changed"
             );
             let space = fstatvfs(&root)?;
-            volume.capacity(space.f_blocks, space.f_bavail, space.f_frsize)?;
+            ensure!(
+                space.f_blocks > 0
+                    && space.f_frsize > 0
+                    && space.f_bavail <= space.f_blocks
+                    && space.f_blocks.checked_mul(space.f_frsize).is_some(),
+                "invalid data volume capacity"
+            );
             if resume {
                 check_existing(Path::new(DATA), marker, (0, 0))?;
                 return Ok(true);
@@ -466,13 +450,22 @@ mod linux {
         Ok(())
     }
 
-    pub(crate) fn mount_approved(
-        volume: &Volume,
-        service: &str,
-        binding: &[u8; 32],
-        resume: bool,
-    ) -> Result<()> {
-        let marker = volume.marker(service, binding)?;
+    pub(crate) fn prepare(requested: Option<Volume>) -> Result<u64> {
+        use crate::{state::POOL, vm_capacity};
+        let pin = Path::new(POOL).join("control/local-data.json");
+        let saved = match pin.symlink_metadata() {
+            Ok(_) => Some(serde_json::from_slice::<LocalDisk>(
+                &crate::enrollment::read_disk_pin(&pin)?,
+            )?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(record) = &saved {
+            record.validate(requested)?;
+        }
+        if let Some(v) = requested {
+            v.validate()?;
+        }
         let target = Path::new(DATA).symlink_metadata()?;
         ensure!(
             rustix::process::geteuid().is_root()
@@ -484,39 +477,76 @@ mod linux {
                     == fs::metadata("/proc/1/ns/mnt")?.ino(),
             "unsafe data mountpoint or private mount namespace"
         );
-        let dev = Partition::find(volume)?;
+        ensure!(empty(Path::new(DATA))?, "data mountpoint occupied");
+        let (volume, system_path) = if let Some(v) = requested {
+            (v, None)
+        } else {
+            let (v, path) = system::resolve(saved.as_ref().map(|old| old.volume))?;
+            (v, Some(path))
+        };
+        let resume = saved.is_some();
+        let disk = saved.unwrap_or_else(|| LocalDisk {
+            volume,
+            system: system_path.is_some(),
+            instance: Uuid::new_v4(),
+        });
+        disk.validate(requested)?;
+        let marker = disk.marker()?;
+        let volume = &disk.volume;
+        let dev = Partition::find(volume, system_path.as_deref())?;
         dev.node.try_lock().context("volume is being provisioned")?;
         ensure!(
             dev.state()? == Mount::Absent,
-            "fresh volume is already mounted"
+            "data volume is already mounted"
         );
-        ensure!(
-            !dev.metadata(volume)?,
-            "fresh volume needs offline recovery"
-        );
+        ensure!(!dev.metadata(volume)?, "data volume needs offline recovery");
         dev.attach(volume, true)?;
-        let checked = dev.inspect(volume, &marker, Mount::Probe, resume);
+        let checked = dev.inspect(&marker, Mount::Probe, resume);
         dev.detach()?;
         ensure!(
             checked? == resume && !dev.metadata(volume)?,
-            "fresh volume already enrolled or changed"
+            "data volume already enrolled or changed"
         );
         dev.attach(volume, false)?;
         let result = (|| {
             ensure!(
-                dev.inspect(volume, &marker, Mount::Active, resume)? == resume,
+                dev.inspect(&marker, Mount::Active, resume)? == resume,
                 "volume changed during mount"
             );
             if !resume {
                 bind_new(&marker)?;
             }
             ensure!(
-                dev.inspect(volume, &marker, Mount::Active, resume)?,
+                dev.inspect(&marker, Mount::Active, resume)?,
                 "unbound writable data volume"
             );
-            Ok(())
+            let space = fstatvfs(File::open(DATA)?)?;
+            let bytes = space
+                .f_bavail
+                .checked_mul(space.f_frsize)
+                .context("invalid storage size")?;
+            ensure!(
+                bytes > 0 && bytes <= i64::MAX as u64,
+                "no usable data storage"
+            );
+            if !resume {
+                crate::enrollment::save_disk_pin(&pin, &serde_json::to_vec(&disk)?)?;
+            }
+            let device = fs::metadata(DATA)?.dev();
+            crate::boot::store(
+                Path::new("/run/actrium"),
+                "data-device",
+                device.to_string().as_bytes(),
+                0o644,
+            )?;
+            ensure!(
+                vm_capacity::mounted_data()?.0 == device,
+                "local mount changed"
+            );
+            Ok(bytes)
         })();
         if result.is_err() {
+            let _ = fs::remove_file(vm_capacity::DATA_DEVICE);
             dev.detach()?;
         }
         result
@@ -529,7 +559,10 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn spec() -> Volume {
-        Volume::fresh_partition(Uuid::new_v4(), Uuid::new_v4(), 8192, 4096).unwrap()
+        Volume {
+            filesystem_uuid: Uuid::new_v4(),
+            partition_uuid: Uuid::new_v4(),
+        }
     }
 
     fn directory() -> String {
@@ -537,26 +570,36 @@ mod tests {
     }
 
     #[test]
-    fn approval_is_scoped_to_one_partition_filesystem_and_service() -> Result<()> {
-        let mut v = spec();
+    fn local_pin_never_falls_back_between_external_and_system_storage() -> Result<()> {
+        let v = spec();
+        let mut local = LocalDisk {
+            volume: v,
+            system: false,
+            instance: Uuid::new_v4(),
+        };
+        local.validate(Some(v))?;
+        assert!(local.validate(None).is_err());
+        assert!(local.validate(Some(spec())).is_err());
+        let tag = local.marker()?;
+        local.system = true;
+        local.validate(None)?;
+        assert!(local.validate(Some(v)).is_err());
+        assert_ne!(tag, local.marker()?);
         for bad in [Uuid::nil(), Uuid::max(), v.filesystem_uuid] {
-            assert!(Volume::fresh_partition(v.filesystem_uuid, bad, 8192, 4096).is_err());
+            assert!(
+                Volume {
+                    partition_uuid: bad,
+                    ..v
+                }
+                .validate()
+                .is_err()
+            );
         }
-        let name = directory();
-        let tag = v.marker(&name, &[1; 32])?;
-        assert_ne!(tag, v.marker(&name, &[2; 32])?);
-        assert_ne!(tag, v.marker(&directory(), &[1; 32])?);
-        assert!(v.marker(&name, &[0; 32]).is_err());
-        for invalid in ["/data", "nahwa-../", "nahwa-device-leases", "nahwa-"] {
-            assert!(v.marker(invalid, &[1; 32]).is_err());
-        }
-        v.partition_uuid = v.filesystem_uuid;
-        assert!(v.marker(&name, &[1; 32]).is_err());
         Ok(())
     }
 
     #[test]
-    fn reject_ambiguous_signatures_and_undersized_or_overflowing_filesystems() -> Result<()> {
+    fn reject_ambiguous_signatures_and_partial_identifiers() -> Result<()> {
         let v = spec();
         let output = format!(
             "UUID={}\nTYPE=ext4\nPART_ENTRY_UUID={}\nPART_ENTRY_SCHEME=gpt\n",
@@ -574,10 +617,6 @@ mod tests {
         ] {
             assert!(v.matches(&changed).is_err());
         }
-        v.capacity(2, 1, 4096)?;
-        assert!(v.capacity(1, 1, 4096).is_err());
-        assert!(v.capacity(2, 0, 4096).is_err());
-        assert!(v.capacity(u64::MAX, 1, 4096).is_err());
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 # Authorizing Service RPC
 
 Use matching Actrium and Nahwa revisions. The ASP direct approval binds
-the volume, release and deployment under `actrium/asp-direct-deployment/1`.
+the boot, release and deployment under `actrium/asp-direct-deployment/2`.
 The Guest-facing admission projection uses `actrium/compute-ticket/2`.
 
 ## Service approval
@@ -14,7 +14,7 @@ deployment's Verifier key must match. Authenticate the Profile and its trust
 root independently; a placement record cannot establish its own trust root.
 
 Register the Agent first. Reserve a unique nonzero Service UUID for the
-[approved volume](../images/actrium-os/PROVISIONING.md#activate-a-volume).
+[verified boot](../images/actrium-os/PROVISIONING.md#confirm-a-boot).
 Bind that UUID and pool to the release and deployment. A replacement
 instance must have a new operation and lease.
 
@@ -26,9 +26,9 @@ instance must have a new operation and lease.
    and boot references in the ASP deployment.
 3. Use the existing restricted ASP management route to authorize the
    direct Test deployment. The Agent accepts direct tasks only after
-   activation. The Broker checks the current operation and revision
+   Broker readiness. The Broker checks the current operation and revision
    through ASP before launch. The Launcher checks the approval against
-   the selected volume, Realm profile and actual package.
+   the current boot, Realm profile and actual package.
 4. Configure [Loran](loran-verifier.md) independently. Hyper and Loran
    authenticate the Realm. A browser receives the Front separately.
 

@@ -239,7 +239,7 @@ pub(super) fn activate_broker(e: &Enrollment) -> Result<()> {
         active(Path::new(POOL), AGENT, AGENT_BIN, owner)?;
         std::os::unix::fs::symlink(&root, workload)?;
         let data = serde_json::to_vec(&serde_json::json!({
-            "service":e.service, "storage_bytes":e.storage_bytes,
+            "service":e.service,
             "device":fs::metadata(DATA)?.dev()
         }))?;
         exact(&marker, &data, 0o640, owner.1, true)?;
@@ -270,12 +270,15 @@ pub(super) fn render(template: &str, e: &Enrollment) -> Result<String> {
 
 pub(super) fn agent_template(source: &str) -> Result<()> {
     let start = format!(
-        "ExecStart={AGENT_BIN} asp-agent run --root {POOL} --config {POOL}/agent/config.toml"
+        "ExecStart={AGENT_BIN} asp-agent run --root {POOL} --config /run/actrium/agent/config.toml"
     );
     let bind = format!("BindPaths={POOL}/agent/state:/var/lib/asp-agent");
     ensure!(
         !source.contains(BROKER)
-            && !source.contains("/data")
+            && source
+                .lines()
+                .filter(|line| line.contains("/data"))
+                .eq(["ReadWritePaths=-/data"])
             && !source.contains('@')
             && source
                 .lines()

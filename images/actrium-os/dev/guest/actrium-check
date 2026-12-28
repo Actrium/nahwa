@@ -33,6 +33,9 @@ for tool in systemctl systemd-run nsenter timeout ip mount umount unshare findmn
     test -x "/usr/bin/$tool"
 done
 test -x /usr/sbin/blkid
+test -x /usr/sbin/sfdisk
+test -x /usr/bin/partx
+test -x /usr/sbin/mke2fs
 test -x /usr/sbin/veritysetup
 test ! -e /run/actrium/network-authorized
 test ! -e /run/actrium/provision.state

@@ -64,7 +64,7 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
     *phase = "metadata";
     let input = bootstrap::metadata()?;
     *phase = "fresh-registration";
-    let Some(registration) = bootstrap::select(profile, input.as_deref())? else {
+    let Some(mut registration) = bootstrap::select(profile, input.as_deref())? else {
         return Ok("unenrolled");
     };
     *phase = "fresh-root";
@@ -72,11 +72,26 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
     *phase = "state";
     crate::state::mount()?;
     enrollment::prepare_pool(&registration.enrollment)?;
+    *phase = "local-data";
+    // Invalid selectors have already failed parsing. Storage failures keep
+    // enrollment available without selecting another disk or starting work.
+    let storage = crate::volume::prepare(registration.data_volume);
+    registration.enrollment.storage_bytes = match storage {
+        Ok(free) => free,
+        Err(_) => {
+            eprintln!("ACTRIUM_DATA_UNAVAILABLE");
+            0
+        }
+    };
     *phase = "network";
     registration.network.connect()?;
     *phase = "fresh-enrollment";
     enrollment::start_pool(&registration.enrollment)?;
-    Ok("registered-storage-offline")
+    Ok(if registration.enrollment.storage_bytes > 0 {
+        "registered-awaiting-boot"
+    } else {
+        "registered-storage-offline"
+    })
 }
 
 pub(super) fn report(state: &str, network: &str) -> Result<()> {
@@ -107,9 +122,9 @@ pub fn execute() -> ExitCode {
                 .status()
                 .is_ok_and(|s| s.success())
         };
-        if fs::read("/run/actrium/provision.state")
-            .is_ok_and(|s| s == b"registered-storage-offline\n")
-        {
+        if fs::read("/run/actrium/provision.state").is_ok_and(|s| {
+            s == b"registered-storage-offline\n" || s == b"registered-awaiting-boot\n"
+        }) {
             return if active("actr-asp-agent.service") && active("systemd-networkd.service") {
                 ExitCode::SUCCESS
             } else {

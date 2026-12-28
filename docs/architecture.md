@@ -74,7 +74,7 @@ Nahwa builds the Agent, Launcher and slim Hyper Runtime as mutually exclusive pr
 | `crates/nahwa-evidence` and `crates/nahwa-collector` | Bounded framing, exact report bytes, CCEL replay and privileged collection in an isolated child |
 | `crates/nahwa-appraiser` | Typed vendor checks inside Loran Verifier. Vendor executables run with bounded inputs, time and output. |
 | `crates/nahwa-gpu` and `crates/nahwa-integrity` | Local device planning and fencing, model inventory and runtime checks |
-| `crates/nahwa-provision` | Check the measured profile, register the Agent, verify ASP volume approval and prepare volatile service units. |
+| `crates/nahwa-provision` | Check the measured profile, mount local storage, enroll the Agent and confirm the ASP boot assignment. |
 | `bins/actr` with `agent` | Run the unprivileged ASP Agent, verify placement and resolve the Service artifact by digest. |
 | `crates/nahwa-launcher` and `bins/actr` with `launcher` | Run `actr confidential broker` and `actr confidential workload` in separate processes. Check admission, filesystem views, supervisor identity, lifecycle and cleanup. |
 | `nahwa-loran` | Inject the Rust appraiser into the live verifier. Keep Realm signing and appraisal inside the verifier trust domain. |
@@ -147,7 +147,7 @@ the following conditions can be enforced.
 
 ## Bootstrap and steady state
 
-[Fresh ASP](../images/actrium-os/PROVISIONING.md) uses one measured image across ASPs. Trusted User Data selects the ASP HTTPS URL, public server CA and invitation. ASP enrollment supplies the client certificate and its issuer. Missing input leaves the machine unenrolled. The Agent keeps its state on the unencrypted `actrium-state` partition and detects the guest architecture. It advertises `backend="vm"` and `profiles=["actr.container/1"]` with `storage_bytes=0` until activation. Explicit activation of the approved business volume starts the Broker. The same Agent process reports the authorized capacity on its next poll. Reuse of an existing placement requires independent ASP boot reauthorization.
+[Fresh ASP](../images/actrium-os/PROVISIONING.md) uses one image across ASPs. Trusted User Data selects the HTTPS endpoint, CA, invitation and optional external partition. The OS mounts `/data` locally and probes CPU, memory, architecture and storage before Agent startup. Missing User Data leaves the guest unenrolled. Unavailable storage means zero bytes and no Broker. The Agent reports `backend="vm"` and `profiles=["actr.container/1"]`. Boot confirmation over mTLS lets the guest prepare the workload and start the Broker. ASP never authorizes a mount.
 
 The ASP direct approval binds the archive, policy, references and workload specification. The Broker and Launcher check the current operation and revision. The Launcher measures the live execution before claiming readiness. Neither registration nor a package check authorizes RPC.
 

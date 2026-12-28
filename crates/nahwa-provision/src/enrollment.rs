@@ -135,7 +135,7 @@ impl Enrollment {
 
     pub(super) fn validate(&self) -> Result<()> {
         let valid_phase = if self.service.is_nil() {
-            self.storage_bytes == 0 && self.invitation.as_deref().is_none_or(pin)
+            self.invitation.as_deref().is_none_or(pin)
         } else {
             !self.service.is_max() && self.storage_bytes > 0 && self.invitation.is_none()
         };
@@ -172,7 +172,7 @@ impl Enrollment {
     }
 
     fn config(&self) -> Result<String> {
-        use vm_capacity::{BACKEND, OCI_TEMPLATE, PROFILE, STORAGE_CEILING};
+        use vm_capacity::{BACKEND, OCI_TEMPLATE, PROFILE};
         let architecture = vm_capacity::architecture()?;
         Ok(format!(
             r#"asp_url = "https://{}:{}/"
@@ -187,14 +187,14 @@ architecture = "{architecture}"
 profiles = ["{PROFILE}"]
 cpu_millis = {}
 memory_bytes = {}
-storage_bytes = {STORAGE_CEILING}
+storage_bytes = {}
 "#,
-            self.provider, self.port, self.cpu_millis, self.memory_bytes
+            self.provider, self.port, self.cpu_millis, self.memory_bytes, self.storage_bytes
         ))
     }
 
     // The SDK parses the OCI template on startup. The root-owned link is
-    // installed only after the service volume is approved and mounted.
+    // installed only after ASP confirms the deployment boot and the Broker is ready.
     fn oci() -> String {
         let root = vm_capacity::WORKLOAD;
         format!(
@@ -274,7 +274,7 @@ fn lock(e: &Enrollment) -> Result<File> {
     authority(e)?;
     ensure!(
         !e.service.is_nil() && e.storage_bytes > 0,
-        "workload storage not authorized"
+        "workload storage unavailable"
     );
     let volume = File::options()
         .read(true)
@@ -331,6 +331,15 @@ pub(super) fn start_pool(e: &Enrollment) -> Result<()> {
         &[],
     )?;
     let _lock = install::pool(e, false)?;
+    let agent = install::identity("asp-agent")?;
+    install::directory(&volatile_root()?.join("agent"), (0, agent.1), 0o710, true)?;
+    install::exact(
+        Path::new(vm_capacity::CONFIG),
+        e.config()?.as_bytes(),
+        0o640,
+        agent.1,
+        true,
+    )?;
     agent::start(e)
 }
 
@@ -338,7 +347,7 @@ pub(super) fn start_pool(e: &Enrollment) -> Result<()> {
 pub(super) fn registered_pool() -> Result<(Uuid, [u8; 32])> {
     let root = Path::new(POOL);
     ensure!(
-        fs::read("/run/actrium/provision.state")? == b"registered-storage-offline\n",
+        fs::read("/run/actrium/provision.state")? == b"registered-awaiting-boot\n",
         "pool registration required"
     );
     checked(
@@ -355,8 +364,18 @@ pub(super) fn fresh_tls_identity(root: &Path) -> Result<(Uuid, [u8; 32], reqwest
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn read_fresh_volume_binding(root: &Path) -> Result<Vec<u8>> {
-    install::read(&root.join("control/fresh-volume.json"), (0, 0), 0o600, 8192)
+pub(super) fn read_disk_pin(path: &Path) -> Result<Vec<u8>> {
+    install::read(path, (0, 0), 0o600, 1024)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn save_disk_pin(path: &Path, raw: &[u8]) -> Result<()> {
+    install::exact(path, raw, 0o600, 0, true)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn read_boot_binding(root: &Path) -> Result<Vec<u8>> {
+    install::read(&root.join("control/boot-binding.json"), (0, 0), 0o600, 8192)
 }
 
 #[cfg(target_os = "linux")]
@@ -365,7 +384,7 @@ pub(super) fn read_fresh_endpoint(root: &Path) -> Result<(String, u16, String)> 
     let raw = install::read(&root.join("agent/provider"), (0, agent.1), 0o640, 255)?;
     let provider = String::from_utf8(raw)?.trim().to_owned();
     ensure!(!provider.is_empty(), "missing enrolled ASP provider");
-    let config_raw = install::read(&root.join("agent/config.toml"), (0, agent.1), 0o640, 65536)?;
+    let config_raw = install::read(Path::new(vm_capacity::CONFIG), (0, agent.1), 0o640, 65536)?;
     let config: toml::Value = toml::from_str(std::str::from_utf8(&config_raw)?)?;
     vm_capacity::validate(&config)?;
     let asp_url = config
@@ -389,9 +408,8 @@ pub(super) fn read_fresh_endpoint(root: &Path) -> Result<(String, u16, String)> 
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn promote_fresh_storage(
+pub(super) fn prepare_service(
     e: &Enrollment,
-    volume: &crate::volume::Volume,
     pool: Uuid,
     spki: &[u8; 32],
     binding: &[u8],
@@ -399,7 +417,7 @@ pub(super) fn promote_fresh_storage(
     authority(e)?;
     ensure!(
         !e.service.is_nil() && e.registration_profile == crate::fresh::placement_digest(binding)?,
-        "missing volume approval"
+        "missing boot approval"
     );
     let enrollment_lock = File::open(POOL)?;
     enrollment_lock.try_lock().context("pool enrollment busy")?;
@@ -410,26 +428,29 @@ pub(super) fn promote_fresh_storage(
     for unit in ["actrium-check.service", "actrium-h20.service"] {
         checked("/usr/bin/systemctl", &["is-active", "--quiet", unit], &[])?;
     }
-    let scope = format!("nahwa-{}", e.service.simple());
+    let (device, free) = vm_capacity::mounted_data()?;
+    ensure!(
+        free > 0 && fs::metadata(DATA)?.dev() == device,
+        "local storage unavailable"
+    );
     let placement = e.binding()?;
-    let pin = Path::new(POOL).join("control/volume.sha256");
+    let pin = Path::new(POOL).join("control/placement.sha256");
     let resume = install::exists(&pin)?;
     if resume {
         install::exact(&pin, &placement, 0o600, 0, false)?;
     }
-    crate::volume::mount_approved(volume, &scope, &placement, resume)?;
     let _volume = lock(e)?;
     install::prepare_workload(e, resume)?;
-    let current = e.root().join("control/fresh-volume.json");
+    let current = e.root().join("control/boot-binding.json");
     if resume {
-        let previous = read_fresh_volume_binding(&e.root())?;
+        let previous = read_boot_binding(&e.root())?;
         ensure!(
             crate::fresh::placement_digest(&previous)? == e.registration_profile,
-            "different stored volume placement"
+            "different stored service placement"
         );
         crate::boot::store(
             &e.root().join("control"),
-            "fresh-volume.json",
+            "boot-binding.json",
             binding,
             0o600,
         )?;

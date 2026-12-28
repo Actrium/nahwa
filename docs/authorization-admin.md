@@ -5,9 +5,9 @@
 1. Use the [measured Fresh ASP profile](../images/actrium-os/PROVISIONING.md)
    for the fleet. Supply the endpoint, invitation and public ASP server CA
    through trusted per-instance User Data. ASP returns the Agent issuer.
-2. Register the Agent. Authenticate the pool, boot identity and proposed
-   service volume before approving it through ASP. Activate the fresh
-   volume explicitly. The Agent PID and mTLS identity must remain stable.
+2. Select [local storage](../images/actrium-os/PROVISIONING.md#local-data-storage)
+   through User Data. Authenticate the registered pool and independently
+   appraise the current boot. The Agent remains online during approval.
    Follow [boot reauthorization](../images/actrium-os/PROVISIONING.md#reboot-with-the-same-pool)
    when reusing the same system and workload disks.
 3. Authorize the exact [Service assignment](serving-sessions.md#service-approval)
@@ -65,7 +65,7 @@ operation snapshot. The Launcher stores `cleanup-approval.json` beside
 the snapshot before requesting a GPU. It identifies the original assignment
 for cleanup only. A local file cannot grant access or confirm a release.
 
-Recovery checks the operation, revision, volume, launcher key and lease.
+Recovery checks the operation, revision, boot binding, launcher key and lease.
 ASP must confirm the generation fence over mTLS for that deployment,
 device and owner. The host must independently establish drained cgroups,
 removed private nodes and mounts, and an idle engine. ASP must acknowledge

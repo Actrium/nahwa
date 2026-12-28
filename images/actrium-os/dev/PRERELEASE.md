@@ -109,8 +109,7 @@ jobs = 4
   Only the Hyper relay enters the embedded Runtime filesystem.
   `actrium` supplies the approved system account definitions. The image
   includes a first-boot service and inactive unit templates. Only
-  authenticated enrollment can start the Agent. Without an approved,
-  usable data volume the guest keeps the broker stopped and reports
+  authenticated enrollment can start the Agent. Without usable local storage the guest keeps the broker stopped and reports
   zero storage.
 * `modules` and `driver_root` supply kernel-matched modules and the
   reviewed driver tree including the matching persistence daemon. Pin those inputs independently. No device

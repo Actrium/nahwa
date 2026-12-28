@@ -186,13 +186,15 @@ fn request(
     request_with_options(ca_pem, provider, port, identity, path, query, true)
 }
 
-pub(crate) fn activate_volume() -> Result<()> {
+pub(crate) fn sync_boot() -> Result<()> {
+    let (_, free_bytes) = crate::vm_capacity::mounted_data()?;
+    ensure!(free_bytes > 0, "no local storage capacity");
     let profile = load()?.context("missing measured fresh ASP profile")?;
     let registration = Path::new(POOL);
     let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(registration)?;
     let identity = local_identity(registration)?;
     let query = json!({"rootfs_sha256":identity.rootfs,"host_identity_sha256":identity.host,"nonce":nonce()?});
-    let approval = request(&ca_pem, &provider, port, &identity, "fresh-volume", &query)?;
+    let approval = request(&ca_pem, &provider, port, &identity, "boot-binding", &query)?;
     let binding: Binding = serde_json::from_value(approval["binding"].clone())?;
     ensure!(
         binding.pool_id == identity.pool
@@ -200,16 +202,9 @@ pub(crate) fn activate_volume() -> Result<()> {
             && binding.rootfs_sha256 == identity.rootfs
             && binding.host_identity_sha256 == identity.host
             && !binding.service_id.is_nil(),
-        "ASP volume approval does not match this boot"
+        "ASP confirmation does not match this boot"
     );
     let record = serde_json::to_vec(&binding)?;
-    let free_bytes = binding.free_bytes;
-    let volume = crate::volume::Volume::fresh_partition(
-        binding.filesystem_uuid,
-        binding.partition_uuid,
-        binding.bytes,
-        free_bytes,
-    )?;
     let (cpu_millis, memory_bytes) = profile.capacity()?;
     let enrollment = Enrollment {
         service: binding.service_id,
@@ -223,21 +218,16 @@ pub(crate) fn activate_volume() -> Result<()> {
         storage_bytes: free_bytes,
         tools: profile.tools,
     };
-    enrollment::promote_fresh_storage(
-        &enrollment,
-        &volume,
-        binding.pool_id,
-        &identity.agent,
-        &record,
-    )
+    enrollment::prepare_service(&enrollment, binding.pool_id, &identity.agent, &record)
 }
 
 pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64) -> Result<Value> {
     load()?.context("missing measured fresh ASP profile")?;
+    crate::vm_capacity::mounted_data()?;
     let root = PathBuf::from(format!("/data/nahwa-{}", service.simple()));
     let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(Path::new(POOL))?;
     let identity = local_identity(Path::new(POOL))?;
-    let raw = enrollment::read_fresh_volume_binding(&root)?;
+    let raw = enrollment::read_boot_binding(&root)?;
     let local: Binding = serde_json::from_slice(&raw)?;
     ensure!(
         local.service_id == service
@@ -245,7 +235,7 @@ pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64)
             && local.agent_spki_sha256 == identity.agent
             && local.host_identity_sha256 == identity.host
             && local.rootfs_sha256 == identity.rootfs,
-        "workload volume belongs to another boot"
+        "workload belongs to another boot"
     );
     let query =
         json!({"service_id":service,"operation_id":operation,"revision":revision,"nonce":nonce()?});
@@ -258,10 +248,10 @@ pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64)
         &query,
     )?;
     let approval = &result["approval"];
-    let binding: Binding = serde_json::from_value(approval["volume"].clone())?;
+    let binding: Binding = serde_json::from_value(approval["boot"].clone())?;
     ensure!(
         binding == local,
-        "deployment approval selected a different volume"
+        "deployment approval selected a different boot"
     );
     Ok(approval.clone())
 }
@@ -275,10 +265,11 @@ pub(crate) fn accelerator_slot(op: &str, service: Uuid, request_raw: &[u8]) -> R
         "invalid accelerator transition"
     );
     load()?.context("missing measured fresh ASP profile")?;
+    crate::vm_capacity::mounted_data()?;
     let root = PathBuf::from(format!("/data/nahwa-{}", service.simple()));
     let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(Path::new(POOL))?;
     let identity = local_identity(Path::new(POOL))?;
-    let raw = enrollment::read_fresh_volume_binding(&root)?;
+    let raw = enrollment::read_boot_binding(&root)?;
     let local: Binding = serde_json::from_slice(&raw)?;
     ensure!(
         local.service_id == service
@@ -286,7 +277,7 @@ pub(crate) fn accelerator_slot(op: &str, service: Uuid, request_raw: &[u8]) -> R
             && local.agent_spki_sha256 == identity.agent
             && local.host_identity_sha256 == identity.host
             && local.rootfs_sha256 == identity.rootfs,
-        "workload volume belongs to another boot"
+        "workload belongs to another boot"
     );
     let payload: Value = serde_json::from_slice(request_raw)?;
     ensure!(

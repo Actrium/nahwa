@@ -22,6 +22,8 @@ BASE_PACKAGES = {
     "libseccomp2",
     "libcap2",
     "bubblewrap",
+    "fdisk",
+    "e2fsprogs",
     "umoci",
 }
 TOOLS = {"cpio", "cryptsetup-bin", "gdisk", "pax-utils", "squashfs-tools"}

@@ -169,9 +169,9 @@ impl Approval {
     fn check_local(&self, root: &Path, service: Uuid) -> Result<()> {
         ensure!(
             root == Path::new("/data").join(format!("nahwa-{}", service.simple()))
-                && hash_bytes(&read(&root.join("control/fresh-volume.json"), 8192, true)?)
+                && hash_bytes(&read(&root.join("control/boot-binding.json"), 8192, true)?)
                     == self.marker,
-            "fresh volume binding changed"
+            "boot binding changed"
         );
         Ok(())
     }
@@ -229,7 +229,7 @@ fn authorize(
     let control = root.join("control");
     let accounts: Accounts = decode(&control.join("accounts.json"))?;
     accounts.validate()?;
-    let marker = hash_bytes(&read(&control.join("fresh-volume.json"), 8192, true)?);
+    let marker = hash_bytes(&read(&control.join("boot-binding.json"), 8192, true)?);
     let approval = direct_approval(service, operation, revision)?;
     let deployment = approval.deployment.clone();
     ensure!(

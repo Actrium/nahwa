@@ -1,4 +1,4 @@
-//! Authorize a single attached service volume. No result grants workload admission.
+//! Mount local storage, enroll the Agent and independently confirm its boot.
 #[cfg(any(test, target_os = "linux"))]
 mod asp_endpoint;
 #[cfg(target_os = "linux")]
@@ -104,11 +104,11 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    if cmd == "activate-fresh-volume" && rustix::process::geteuid().is_root() {
-        return match fresh::activate_volume() {
+    if cmd == "sync-boot" && rustix::process::geteuid().is_root() {
+        return match fresh::sync_boot() {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(_) => {
-                eprintln!("ACTRIUM_FRESH_VOLUME_REJECTED");
+                eprintln!("ACTRIUM_BOOT_BINDING_UNAVAILABLE");
                 std::process::ExitCode::FAILURE
             }
         };

@@ -139,7 +139,7 @@ class PrereleaseTests(unittest.TestCase):
                 units = dest / "etc/systemd/system"
                 self.assertEqual(
                     {p.name for p in units.iterdir()},
-                    {"actrium-check.service", "actrium-h20.service", "actrium-gpu-nodes.service", preview.PROVISION_UNIT},
+                    {"actrium-check.service", "actrium-h20.service", "actrium-gpu-nodes.service", "actrium-asp-sync.service", preview.PROVISION_UNIT},
                 )
                 self.assertEqual(list((dest / "etc/actrium").iterdir()), [])
                 self.assertFalse((dest / "etc/systemd/network/20-uplink.network").exists())
@@ -293,10 +293,24 @@ class PrereleaseTests(unittest.TestCase):
             self.assertIn(rel, binaries)
             self.assertEqual((extra / rel).read_text(), name)
 
+    def test_broker_sync_depends_on_enrollment_and_local_storage(self):
+        guest = Path(__file__).parent / "guest"
+        provision = (guest / "actrium-provision.service").read_text()
+        sync = (guest / "actrium-asp-sync.service").read_text()
+        self.assertIn("Wants=actrium-asp-sync.service", provision)
+        self.assertIn("After=actrium-provision.service", sync)
+        self.assertIn("Requires=actrium-provision.service", sync)
+        self.assertIn("ConditionPathExists=/run/actrium/data-device", sync)
+        self.assertIn("ExecStart=/usr/local/libexec/nahwa-provision sync-boot", sync)
+        self.assertIn("Restart=on-failure", sync)
+        self.assertTrue({"/usr/sbin/mke2fs", "/usr/sbin/sfdisk", "/usr/bin/partx"}
+                        <= set(SPEC["base"]["mounts"]["commands"]))
+
     def test_unenrolled_templates_limit_roles_and_bind_the_service_root(self):
         folder = Path(__file__).parent / "guest"
         agent, broker = [(folder / name).read_text() for name in SPEC["asp"]["unit_templates"]]
-        self.assertNotIn("/data", agent)
+        self.assertIn("ReadWritePaths=-/data\n", agent)
+        self.assertNotIn("ConditionPathIsMountPoint=/data", agent)
         self.assertNotIn("broker", agent)
         self.assertFalse((folder / "actr-enroll.service.in").exists())
         self.assertIn("User=asp-agent\n", agent)
@@ -306,7 +320,7 @@ class PrereleaseTests(unittest.TestCase):
         self.assertIn("ConditionPathIsMountPoint=/var/lib/actrium\n", agent)
         self.assertIn("ConditionPathIsMountPoint=/data\n", broker)
         self.assertIn("ExecStart=/opt/actr/agent/actr asp-agent run --root /var/lib/actrium/pool "
-                      "--config /var/lib/actrium/pool/agent/config.toml\n", agent)
+                      "--config /run/actrium/agent/config.toml\n", agent)
         self.assertIn("ExecStart=@ROOT@/tools/launcher/actr confidential broker --root @ROOT@ "
                       "--service @SERVICE_UUID@\n", broker)
         for unit in (agent, broker):

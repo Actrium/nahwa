@@ -17,7 +17,7 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 | 组件 | 职责 |
 | --- | --- |
-| `nahwa-provision` | 校验镜像中的共享信任配置，通过元数据注册 Agent，按 ASP 批准显式激活新卷 |
+| `nahwa-provision` | 验证启动配置，在注册 Agent 前挂载本地业务存储并探测资源，确认启动身份后启动 Broker |
 | ASP Agent | 通过 `actr asp-agent run` 注册资源池、接收认证部署并获取签名服务包 |
 | 可信启动器 | 分别用 `actr confidential broker` 和 `actr confidential workload` 处理特权请求和进程生命周期，核对租约与签名，启动 rootless Syd OCI、隔离设备并回收资源 |
 | Nahwa Collector | 在受限子进程中采集经挑战绑定的 CPU 和加速卡证据 |
@@ -31,7 +31,7 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 启动器通过 `runtime-admission` 授权只读模型视图。经过度量和验证的 Service Hyper 属于可信计算基。调用双方使用标准加密 RPC 通道，分别向 Verifier 请求有效期不超过 5 秒的签名授权。授权绑定本次调用、双方身份、握手摘要、连接代次、运行实例、签名部署和 GPU 租约。旧授权在到期、撤销或连接替换后失效。
 
-[审批与调用协议](serving-sessions.md) 通过 `actrium/asp-direct-deployment/1` 绑定数据卷、发行信息和部署，准入回执使用 `actrium/compute-ticket/2`。目标 Service 必须在签名 App Profile 中声明 `measured_rpc=true` 并使用可信 Verifier。核对 Service ID、完整 Profile 摘要与序列号、依赖锁和资源池。命中本地归档后仍须验签，验证模型和运行环境。旧版 Guest 需要重新构建和签名，浏览器无需分发单独的业务会话凭据。
+[审批与调用协议](serving-sessions.md) 通过 `actrium/asp-direct-deployment/2` 绑定启动身份、发行信息和部署，准入回执使用 `actrium/compute-ticket/2`。目标 Service 必须在签名 App Profile 中声明 `measured_rpc=true` 并使用可信 Verifier。核对 Service ID、完整 Profile 摘要与序列号、依赖锁和资源池。命中本地归档后仍须验签，验证模型和运行环境。旧版 Guest 需要重新构建和签名，浏览器无需分发单独的业务会话凭据。
 
 `default-v1` 对每次挑战产生一个决策。满足其他必要检查时，适用以下四种组合。[完整策略](loran-verifier.md#default-v1-admission)
 
@@ -46,11 +46,11 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 ## 资源池注册和存储
 
-[Fresh ASP](../images/actrium-os/PROVISIONING.md) 是唯一的初始化路径。同一镜像可加入不同 ASP。可信 User Data 提供 ASP 地址、服务端 CA 公共证书和一次性邀请。Agent 验证 HTTPS 证书链和域名后提交注册，ASP 返回客户端证书和签发它的 Agent CA 公共证书。没有输入时系统保持离线，旧配置盘和旧授权会被拒绝。Agent 在系统盘独立的未加密 ext4 分区 `actrium-state` 中保留身份和日志。Agent 自动识别来宾架构，后端固定为 `vm`，只支持 `actr.container/1`。注册时上报零存储，ASP 批准业务卷并完成显式激活后，系统启动 Broker，同一个 Agent 进程动态更新容量。冷启动可在旧任务和 GPU 租约清理完成后，由 ASP 管理员重新授权同一资源池。
+[Fresh ASP](../images/actrium-os/PROVISIONING.md) 是唯一的初始化路径。同一镜像可加入不同 ASP。可信 User Data 提供 ASP 地址、服务端 CA 公共证书和一次性邀请。Agent 验证 HTTPS 证书链和域名后提交注册，ASP 返回客户端证书和签发它的 Agent CA 公共证书。没有输入时系统保持离线，旧配置盘和旧授权会被拒绝。Agent 在系统盘独立的未加密 ext4 分区 `actrium-state` 中保留身份和日志。Agent 自动识别来宾架构，后端固定为 `vm`，只支持 `actr.container/1`。系统在 Agent 启动前挂载 `/data`，通过双 UUID 选择独立盘，未指定时使用系统盘剩余空间。Agent 注册时上报实测容量，没有可用存储时上报零。ASP 确认启动身份和服务归属后，系统自动启动 Broker。冷启动可在旧任务和 GPU 租约清理完成后，由 ASP 管理员重新授权同一资源池。
 
 ## 镜像和模型
 
-部署要求 ASP 在线确认本次启动绑定的数据卷、服务、操作和修订号。Agent 按摘要查找服务包。当前注册流程不配置下载源，缓存缺失且没有独立可信来源时会拒绝启动。启动器仍会校验包签名、依赖和主机清单，模型读取另需 Loran 准入。
+部署要求 ASP 在线确认本次启动身份、服务、操作和修订号。Agent 按摘要查找服务包。当前注册流程不配置下载源，缓存缺失且没有独立可信来源时会拒绝启动。启动器仍会校验包签名、依赖和主机清单，模型读取另需 Loran 准入。
 
 工作负载使用签名 ZIP64 `.actr` 包。Actrium 对完整归档和 OCI 层解包分别设置 128 GiB 和 256 GiB 的上限。Nahwa 还对代码、模型和运行时分别设置更低的限额。包内包含 OCI 层、工作负载用户空间、模型索引和每份模型资源。启动器校验归档后经 FUSE 从原归档按范围只读提供获准的模型。工作负载自身携带 Python 或其他推理依赖。宿主只提供授权设备和批准的驱动库。[归档和启动契约](rust-migration.md#large-artifacts-and-protected-launch)
 

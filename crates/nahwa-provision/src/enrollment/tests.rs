@@ -114,7 +114,7 @@ fn no_follow_no_clobber_and_no_permission_repair() -> Result<()> {
 }
 
 #[test]
-fn registration_and_volume_activation_are_distinct() -> Result<()> {
+fn local_capacity_is_measured_independently_of_service_assignment() -> Result<()> {
     let mut e = enrollment();
     e.validate()?;
     let binding = e.binding()?;
@@ -125,7 +125,14 @@ fn registration_and_volume_activation_are_distinct() -> Result<()> {
     assert_ne!(binding, e.binding()?);
     e.port = 8443;
     e.storage_bytes = 4096;
-    assert!(e.validate().is_err());
+    e.validate()?;
+    let measured: toml::Value = toml::from_str(&e.config()?)?;
+    vm_capacity::validate(&measured)?;
+    assert_eq!(
+        measured["capacity"]["storage_bytes"].as_integer(),
+        Some(4096)
+    );
+    assert_eq!(e.binding()?, binding);
     e.service = Uuid::from_u128(1);
     assert!(e.validate().is_err());
     e.invitation = None;
@@ -213,14 +220,11 @@ fn registration_declares_only_the_confidential_vm_profile() -> Result<()> {
             cfg["capacity"]["profiles"].as_array().unwrap(),
             &[toml::Value::from("actr.container/1")]
         );
-        assert_eq!(
-            cfg["capacity"]["storage_bytes"].as_integer(),
-            Some(vm_capacity::STORAGE_CEILING)
-        );
+        assert_eq!(cfg["capacity"]["storage_bytes"].as_integer(), Some(0));
         assert_eq!(e.storage_bytes, 0);
     }
     let unit = format!(
-        "ExecStart={AGENT_BIN} asp-agent run --root {POOL} --config {POOL}/agent/config.toml\nBindPaths={POOL}/agent/state:/var/lib/asp-agent\n"
+        "ExecStart={AGENT_BIN} asp-agent run --root {POOL} --config /run/actrium/agent/config.toml\nBindPaths={POOL}/agent/state:/var/lib/asp-agent\nReadWritePaths=-/data\n"
     );
     agent::agent_template(&unit)?;
     for bad in [
@@ -240,7 +244,7 @@ fn rejects_mismatched_vm_capacity_and_missing_oci_template() -> Result<()> {
     for (name, value) in [
         ("backend", toml::Value::from("kubernetes")),
         ("architecture", "unexpected_arch".into()),
-        ("storage_bytes", 0_i64.into()),
+        ("storage_bytes", (-1_i64).into()),
         ("profiles", toml::Value::Array(vec![])),
         (
             "profiles",

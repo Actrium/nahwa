@@ -10,11 +10,11 @@ use uuid::Uuid;
 mod control;
 #[cfg(target_os = "linux")]
 pub(super) use control::{
-    accelerator_slot, activate_volume, confirm_agent, deployment_approval, is_transient_asp_error,
-    public_boot_identity,
+    accelerator_slot, confirm_agent, deployment_approval, is_transient_asp_error,
+    public_boot_identity, sync_boot,
 };
 
-pub(super) const INPUT_FORMAT: &str = "actrium.fresh-asp-bootstrap/2";
+pub(super) const INPUT_FORMAT: &str = "actrium.fresh-asp-bootstrap/3";
 const PROFILE_FORMAT: &str = "actrium.fresh-asp-profile/2";
 const PROFILE_FILE: &str = "fresh-asp-profile.json";
 
@@ -41,6 +41,16 @@ struct Input {
     #[serde(default, deserialize_with = "present_invitation")]
     invitation: Option<String>,
     ca_pem: String,
+    #[serde(default, deserialize_with = "present_volume")]
+    data_volume: Option<crate::volume::Volume>,
+}
+
+// Only omission chooses system disk storage. Null or incomplete selectors
+// must never accidentally request creation of a partition.
+fn present_volume<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<crate::volume::Volume>, D::Error> {
+    crate::volume::Volume::deserialize(de).map(Some)
 }
 
 // A returning instance can omit the invitation. An explicit null or an
@@ -57,31 +67,25 @@ struct Binding {
     agent_spki_sha256: [u8; 32],
     host_identity_sha256: [u8; 32],
     rootfs_sha256: [u8; 32],
-    filesystem_uuid: Uuid,
-    partition_uuid: Uuid,
-    bytes: u64,
-    free_bytes: u64,
 }
 
-// Retain only the placement across boots. Every live request separately
-// checks the current boot nonce, measured host and ASP capacity approval.
+// The boot digest changes on every restart. Service state remains tied to
+// the authenticated pool key, approved OS and Service, independent of disks.
 pub(super) fn placement_digest(raw: &[u8]) -> Result<[u8; 32]> {
     let b: Binding = serde_json::from_slice(raw)?;
     Ok(Sha256::digest(serde_json::to_vec(&(
-        "nahwa.placement/1",
+        "nahwa.placement/2",
         b.pool_id,
         b.service_id,
         b.agent_spki_sha256,
         b.rootfs_sha256,
-        b.filesystem_uuid,
-        b.partition_uuid,
-        b.bytes,
     ))?)
     .into())
 }
 
 pub(super) struct Registration {
     pub enrollment: Enrollment,
+    pub data_volume: Option<crate::volume::Volume>,
     pub network: Network,
 }
 
@@ -114,19 +118,24 @@ pub(super) fn load() -> Result<Option<Profile>> {
 }
 
 impl Profile {
-    // A generic image discovers the guest budget. A measured custom profile
-    // may instead fix these limits explicitly.
+    // Measured profile values are ceilings, including on the first enrollment.
     fn capacity(&self) -> Result<(u64, u64)> {
-        let cpu = match self.cpu_millis {
-            Some(value) => value,
-            None => u64::try_from(std::thread::available_parallelism()?.get())?
-                .checked_mul(1000)
-                .ok_or_else(|| anyhow::anyhow!("invalid CPU capacity"))?,
-        };
-        let memory = match self.memory_bytes {
-            Some(value) => value,
-            None => memory_bytes(&std::fs::read_to_string("/proc/meminfo")?)?,
-        };
+        let cpus = u64::try_from(std::thread::available_parallelism()?.get())?;
+        #[cfg(target_os = "linux")]
+        let memory = memory_bytes(&std::fs::read_to_string("/proc/meminfo")?)?;
+        #[cfg(not(target_os = "linux"))]
+        let memory = self
+            .memory_bytes
+            .ok_or_else(|| anyhow::anyhow!("guest memory required"))?;
+        self.budget(cpus, memory)
+    }
+
+    fn budget(&self, cpus: u64, memory: u64) -> Result<(u64, u64)> {
+        let cpu = cpus
+            .checked_mul(1000)
+            .ok_or_else(|| anyhow::anyhow!("invalid CPU capacity"))?;
+        let cpu = cpu.min(self.cpu_millis.unwrap_or(cpu));
+        let memory = memory.min(self.memory_bytes.unwrap_or(memory));
         ensure!(
             [cpu, memory]
                 .into_iter()
@@ -146,6 +155,9 @@ impl Profile {
         ensure!(input.format == INPUT_FORMAT, "invalid fresh registration");
         let (provider, port) =
             crate::asp_endpoint::parse_asp_url(&input.asp_url).map_err(anyhow::Error::msg)?;
+        if let Some(volume) = &input.data_volume {
+            volume.validate()?;
+        }
         let (cpu_millis, memory_bytes) = self.capacity()?;
         let enrollment = Enrollment {
             service: Uuid::nil(),
@@ -162,6 +174,7 @@ impl Profile {
         enrollment.validate()?;
         Ok(Registration {
             enrollment,
+            data_volume: input.data_volume,
             network: self.network,
         })
     }
@@ -197,22 +210,17 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
-    fn placement_keeps_disk_and_principal_across_boot_and_free_space_changes() -> Result<()> {
+    fn placement_keeps_the_authenticated_principal_across_boot_changes() -> Result<()> {
         let prior = Binding {
             pool_id: Uuid::new_v4(),
             service_id: Uuid::new_v4(),
             agent_spki_sha256: [1; 32],
             host_identity_sha256: [2; 32],
             rootfs_sha256: [3; 32],
-            filesystem_uuid: Uuid::new_v4(),
-            partition_uuid: Uuid::new_v4(),
-            bytes: 2048,
-            free_bytes: 1024,
         };
         let digest = |b: &Binding| placement_digest(&serde_json::to_vec(b)?);
         let mut next = prior.clone();
         next.host_identity_sha256 = [4; 32];
-        next.free_bytes = 512;
         assert_eq!(digest(&prior)?, digest(&next)?);
         for invalid in [
             Binding {
@@ -229,18 +237,6 @@ mod tests {
             },
             Binding {
                 rootfs_sha256: [6; 32],
-                ..next.clone()
-            },
-            Binding {
-                partition_uuid: Uuid::new_v4(),
-                ..next.clone()
-            },
-            Binding {
-                filesystem_uuid: Uuid::new_v4(),
-                ..next.clone()
-            },
-            Binding {
-                bytes: 4096,
                 ..next.clone()
             },
         ] {
@@ -306,9 +302,38 @@ mod tests {
     }
 
     #[test]
+    fn only_absent_volume_selects_the_system_disk() -> Result<()> {
+        let parse = |data: &Value| test_profile().registration(&serde_json::to_vec(data)?);
+        let mut data = input();
+        assert!(parse(&data)?.data_volume.is_none());
+        let partition = Uuid::new_v4();
+        let filesystem = Uuid::new_v4();
+        data["data_volume"] = json!({"filesystem_uuid":filesystem,"partition_uuid":partition});
+        let selected = parse(&data)?.data_volume.unwrap();
+        assert_eq!(
+            (selected.filesystem_uuid, selected.partition_uuid),
+            (filesystem, partition)
+        );
+        for invalid in [
+            Value::Null,
+            json!({}),
+            json!({"filesystem_uuid":filesystem}),
+            json!({"partition_uuid":partition}),
+            json!({"filesystem_uuid":filesystem,"partition_uuid":filesystem}),
+            json!({"filesystem_uuid":filesystem,"partition_uuid":Uuid::nil()}),
+            json!({"filesystem_uuid":filesystem,"partition_uuid":partition,"path":"/tmp"}),
+        ] {
+            data["data_volume"] = invalid;
+            assert!(parse(&data).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reject_obsolete_inputs_and_malformed_invitations() {
         for (key, value) in [
             ("format", json!("actrium.fresh-asp-bootstrap/1")),
+            ("format", json!("actrium.fresh-asp-bootstrap/2")),
             ("format", json!("actrium.bootstrap/1")),
             ("format", json!("actrium.pool-registration/1")),
             ("format", json!("actrium.pool-resume/1")),
@@ -363,6 +388,21 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn enrollment_cannot_report_more_cpu_or_memory_than_the_guest() -> Result<()> {
+        let mut profile = test_profile();
+        profile.cpu_millis = Some(16_000);
+        profile.memory_bytes = Some(32 << 30);
+        assert_eq!(profile.budget(4, 8 << 30)?, (4_000, 8 << 30));
+        assert_eq!(profile.budget(32, 64 << 30)?, (16_000, 32 << 30));
+        profile.cpu_millis = None;
+        profile.memory_bytes = None;
+        assert_eq!(profile.budget(8, 12 << 30)?, (8_000, 12 << 30));
+        assert!(profile.budget(0, 1024).is_err());
+        assert!(profile.budget(u64::MAX, 1024).is_err());
+        Ok(())
     }
 
     #[test]

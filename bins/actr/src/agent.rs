@@ -37,7 +37,6 @@ struct Control {
 struct Activation {
     service: Uuid,
     device: u64,
-    storage_bytes: u64,
 }
 
 struct Workload<'a> {
@@ -46,13 +45,9 @@ struct Workload<'a> {
 }
 
 impl Activation {
-    fn available_storage(&self, free: Option<u64>) -> u64 {
-        self.storage_bytes.min(free.unwrap_or(0))
-    }
-
     fn root(&self) -> Result<PathBuf> {
         ensure!(
-            !self.service.is_nil() && !self.service.is_max() && self.storage_bytes > 0,
+            !self.service.is_nil() && !self.service.is_max(),
             "invalid workload activation"
         );
         Ok(Path::new("/data").join(format!("nahwa-{}", self.service.simple())))
@@ -60,17 +55,16 @@ impl Activation {
 }
 
 // Read only the privileged provisioner's boot-local publication. Merely
-// attaching a disk or finding an old service directory grants no capacity.
+// attaching a disk or finding an old service directory grants no deployment.
 fn activation() -> Result<Activation> {
     use std::os::unix::fs::FileTypeExt;
     let current: Activation =
         serde_json::from_str(&packages::root_text(Path::new(ACTIVATION), 1024)?)?;
     let root = current.root()?;
-    let volume = Path::new("/data").symlink_metadata()?;
+    let (device, _) = vm_capacity::mounted_data()?;
     let socket = root.join("agent/control.sock").symlink_metadata()?;
     ensure!(
-        volume.is_dir()
-            && volume.dev() == current.device
+        device == current.device
             && std::fs::read_link(vm_capacity::WORKLOAD)? == root
             && root.canonicalize()? == root
             && socket.file_type().is_socket()
@@ -130,20 +124,19 @@ impl Workload<'_> {
 
 impl VmControl for Control {
     fn accepts_direct_deployments(&self) -> bool {
+        true
+    }
+
+    fn ready_for_tasks(&self) -> bool {
         activation().is_ok()
     }
 
+    fn uses_live_storage(&self) -> bool {
+        true
+    }
+
     fn storage_bytes(&self) -> Option<u64> {
-        // Always return a measurement. None would let the SDK advertise the
-        // static protocol ceiling when no workload volume is available.
-        Some(activation().ok().map_or(0, |active| {
-            active.available_storage(
-                active
-                    .root()
-                    .ok()
-                    .and_then(|root| packages::available(&root)),
-            )
-        }))
+        Some(vm_capacity::mounted_data().map_or(0, |(_, free)| free))
     }
 
     fn invoke(&self, req: VmRequest) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
@@ -218,7 +211,7 @@ pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
         "Fresh ASP profile required"
     );
     ensure!(
-        !geteuid().is_root() && config.as_os_str() == root.join("agent/config.toml").as_os_str(),
+        !geteuid().is_root() && config == Path::new(vm_capacity::CONFIG),
         "invalid Agent principal or config"
     );
     let pin = root.join("agent/provider");
@@ -265,10 +258,11 @@ mod tests {
             asp_origin: String::new(),
         };
         assert_eq!(control.storage_bytes(), Some(0));
-        assert!(!control.accepts_direct_deployments());
+        assert!(control.accepts_direct_deployments());
+        assert!(!control.ready_for_tasks());
         assert!(!control.accepts_authorizations());
         assert!(control.stage_authorizations(None).await.is_err());
-        assert!(control.activated_oci_storage_bytes().is_none());
+        assert!(control.uses_live_storage());
         for req in [
             VmRequest::List,
             VmRequest::Start {
@@ -287,21 +281,15 @@ mod tests {
     fn activation_only_selects_a_service_below_data() {
         let mut activation = Activation {
             service: Uuid::from_u128(8),
-            storage_bytes: 100,
             device: 4,
         };
         assert_eq!(
             activation.root().unwrap(),
             Path::new("/data/nahwa-00000000000000000000000000000008")
         );
-        assert_eq!(activation.available_storage(None), 0);
-        assert_eq!(activation.available_storage(Some(0)), 0);
-        assert_eq!(activation.available_storage(Some(50)), 50);
-        assert_eq!(activation.available_storage(Some(200)), 100);
         activation.service = Uuid::nil();
         assert!(activation.root().is_err());
-        activation.service = Uuid::from_u128(8);
-        activation.storage_bytes = 0;
+        activation.service = Uuid::max();
         assert!(activation.root().is_err());
     }
 

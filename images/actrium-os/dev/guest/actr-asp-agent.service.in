@@ -9,10 +9,11 @@ Type=exec
 User=asp-agent
 Group=asp-agent
 WorkingDirectory=/var/lib/actrium/pool/agent
-ExecStart=/opt/actr/agent/actr asp-agent run --root /var/lib/actrium/pool --config /var/lib/actrium/pool/agent/config.toml
+ExecStart=/opt/actr/agent/actr asp-agent run --root /var/lib/actrium/pool --config /run/actrium/agent/config.toml
 Environment=HOME=/var/lib/asp-agent
 BindPaths=/var/lib/actrium/pool/agent/state:/var/lib/asp-agent
 ReadWritePaths=/var/lib/asp-agent
+ReadWritePaths=-/data
 NoNewPrivileges=yes
 PrivateDevices=yes
 ProtectSystem=strict

@@ -242,7 +242,7 @@ pub(super) fn remove_credential(root: &Path, ticket: &Ticket) -> Result<()> {
 
 pub(super) fn asp_origin(root: &Path) -> Result<String> {
     let agent = root.join("agent");
-    let config = read_root(&agent.join("config.toml"), false, 65536)?;
+    let config = read_root(Path::new("/run/actrium/agent/config.toml"), false, 65536)?;
     let config: toml::Value = toml::from_str(std::str::from_utf8(&config)?)?;
     let url = config
         .get("asp_url")
@@ -409,13 +409,13 @@ pub(super) fn cleanup_input(root: &Path, t: &Ticket) -> Result<DirectDeploymentA
         actr_protocol::signed_json::parse(&read_root(&path, true, 144 * 1024)?)?,
     )?;
     let binding = actr_protocol::signed_json::parse(&read_root(
-        &root.join("control/fresh-volume.json"),
+        &root.join("control/boot-binding.json"),
         true,
         8192,
     )?)?;
     ensure!(
-        serde_json::to_value(&approval.volume)? == binding,
-        "different Fresh ASP volume"
+        serde_json::to_value(&approval.boot)? == binding,
+        "different Fresh ASP boot"
     );
     Ok(approval)
 }

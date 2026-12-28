@@ -9,7 +9,7 @@ its original disks intact during evaluation.
 The fifth partition stores the unencrypted pool identity. A whole-disk
 replacement also replaces this state. Treat an OS upgrade as a new
 enrollment. Rebinding an existing pool requires an unchanged OS root,
-Agent key and workload volume. Never distribute a used state partition.
+Agent key and Service. Local storage must still match the disk pins. Never distribute a used state partition.
 
 ## What is measured
 
@@ -23,7 +23,7 @@ archive support independent readback of that boot selection.
 The Agent, Launcher and Hyper use separate builds of the same `actr`
 entry point. The first two live on the immutable OS. Only the managed
 Hyper role comes from `/opt/actr/runtime/bin/actr`. Provisioning verifies
-the approved installed digests on a dedicated service volume. Replacing
+the approved installed digests on a local service volume. Replacing
 `tools/actr` manually would break that inventory. Keep the workstation
 operator build outside the guest.
 
@@ -53,7 +53,7 @@ cannot change the measured host software.
 4. Verify the new firmware chain, event-log replay, CPU and accelerator
    evidence and independently approved reference set. Confirm that an
    Agent with unavailable storage reports zero bytes and only the
-   `actr.container/1` profile. Workload qualification requires user-authorized service
+   `actr.container/1` profile. Workload qualification requires usable local service
    storage, the broker, active device grants and fresh Loran decisions.
 
 ## 2. Retire the previous placement

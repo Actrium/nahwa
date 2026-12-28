@@ -8,7 +8,7 @@ target = "x86_64-unknown-linux-gnu"
 workload_profile = "actr.container/1"
 host_profile = "actr.oci-host/1"
 ipc = "actr.oci-ipc/1"
-actrium_revision = "64db2819171344ceb13efdeae24a7f82580463fa"
+actrium_revision = "f6db8a9efc80885be45ab1f81cb2f041ff541902"
 dstack_revision = "5c93a28b3ee73f0da5c74686d4d80425afcf78bf"
 
 [build]
@@ -52,6 +52,7 @@ commands = [
   "/usr/bin/bwrap", "/usr/bin/umoci", "/usr/bin/openssl", "/usr/sbin/blkid",
   "/usr/bin/timedatectl", "/usr/bin/systemd-analyze", "/usr/bin/networkctl",
   "/usr/bin/lsblk", "/usr/bin/setpriv", "/usr/sbin/veritysetup",
+  "/usr/sbin/sfdisk", "/usr/bin/partx", "/usr/sbin/mke2fs",
   "/usr/lib/systemd/systemd-networkd", "/usr/lib/systemd/systemd-resolved",
   "/usr/lib/systemd/systemd-timesyncd",
 ]

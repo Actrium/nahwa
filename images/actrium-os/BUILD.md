@@ -164,12 +164,14 @@ profile without provider credentials. Trusted instance User Data supplies
 the ASP HTTPS endpoint, public server CA and invitation. Enrollment and
 renewal return the Agent certificate and public issuer.
 
-The Agent uses the persistent state partition and detects the guest
-architecture at startup. It advertises the `vm` backend and only
-`actr.container/1`. Available storage stays at zero until ASP approval
-and explicit volume activation start the Broker. A reboot
-requires independent [boot reauthorization](PROVISIONING.md#reboot-with-the-same-pool).
-The guest never formats disks or grants model access at boot.
+The provisioner mounts `/data` before Agent startup and measures available
+space. [User Data](PROVISIONING.md#local-data-storage) can select an existing
+external ext4 partition by both UUIDs. Omission selects the unused tail of
+the system disk. The factory image still has five partitions. The guest
+can append a sixth on first boot using `sfdisk`, `partx` and `mke2fs`.
+Only the newly verified sixth partition can be formatted. The Agent reports
+`vm`, the guest architecture and only `actr.container/1`. The Broker waits
+for the independent ASP boot assignment. No mount grants model access.
 
 ### Boot contract
 

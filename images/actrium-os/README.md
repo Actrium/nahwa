@@ -91,7 +91,7 @@ in `/usr/local/libexec`. The nine [pinned components](dev/README.md#prepared-com
 include the root-only `/usr/local/libexec/nahwa-provision`. Systemd runs
 its `boot` command after the local OS check. The disk carries measured
 [service templates](PROVISIONING.md#service-units). Authorized enrollment
-starts the Agent. The broker requires a usable, approved service volume.
+starts the Agent. The Broker requires local storage and an ASP-confirmed boot.
 There is no SSH server, interactive console login or preinstalled network
 authorization.
 
@@ -99,11 +99,12 @@ authorization.
 | --- | --- |
 | `unenrolled` | No user data. The guest stays offline and the service volume is untouched. |
 | `registered-storage-offline` | The Agent uses the dedicated system state partition. It reports only `actr.container/1` and zero available storage. |
-| `registered` | Explicit activation enabled the Broker without restarting the Agent. |
+| `registered-awaiting-boot` | Local storage is mounted. The Agent reports capacity while waiting for the verified boot assignment. |
+| `registered` | The Broker started without restarting the Agent. |
 | `denied` | Inspect the rejection phase privately and confirm network shutdown. |
 
 Follow [Fresh ASP provisioning](PROVISIONING.md) for the measured profile,
-metadata, dedicated volume and signed Service requirements. Reusing the same pool requires [boot reauthorization](PROVISIONING.md#reboot-with-the-same-pool). Deployment requires a current ASP approval for
+metadata, local disk options and signed Service requirements. Reusing the same pool requires [boot reauthorization](PROVISIONING.md#reboot-with-the-same-pool). Deployment requires a current ASP approval for
 the exact operation and revision. The Service package, workload policy
 and launcher key require separate delivery. Loran checks the measured
 release and hardware evidence before model publication. See

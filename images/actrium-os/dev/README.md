@@ -189,7 +189,7 @@ forwarded port or option for a host data disk.
 Both paths run **11 baseline boots**. The [metadata suite](metadata_probe.py)
 uses a restricted virtual NIC and an isolated synthetic HTTP endpoint.
 No signing key, usable invitation, writable data disk or ASP enters these
-cases. Native checks must cover real enrollment, volume authorization,
+cases. Native checks must cover real enrollment, local storage setup,
 pool reauthorization and deployment.
 
 Timeouts, missing markers and unrelated emulator failures cannot pass the
@@ -241,10 +241,11 @@ library and issues the sole live decision.
    state and grants no access.
 3. Follow the [Fresh ASP procedure](../PROVISIONING.md). Confirm the
    Agent registers with the guest architecture, `vm` backend, only the
-   `actr.container/1` profile and zero available storage. Check
-   the pool and fresh boot identity before approving the dedicated
-   volume. Activate it explicitly. Confirm that the Agent PID and key
-   stay unchanged and that advertised storage comes from `/data`.
+   `actr.container/1` profile and the actual writable bytes on `/data`.
+   Check both an expanded factory disk and a dedicated external partition.
+   Confirm a missing requested disk leaves zero storage and never creates P6.
+   Verify the Agent reports capacity before boot approval, then confirm
+   that its PID and key remain unchanged when the Broker starts.
    After a clean shutdown, reauthorize the new boot with the same pool
    and check that a stale boot or deployment cannot be reused.
    Verify the CPU boot measurements against independent references.

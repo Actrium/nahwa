@@ -45,7 +45,7 @@ if grep -q '^registered' /run/actrium/provision.state; then
     [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef /opt/actr/agent/actr &&
        /proc/$pid/root/var/lib/asp-agent -ef /var/lib/actrium/pool/agent/state ]] || fail "Agent state binding"
 fi
-[[ -x /usr/sbin/blkid && -x /usr/sbin/veritysetup ]] || fail "block device tools"
+[[ -x /usr/sbin/blkid && -x /usr/sbin/veritysetup && -x /usr/sbin/sfdisk && -x /usr/sbin/mke2fs && -x /usr/bin/partx ]] || fail "block device tools"
 for tool in systemctl systemd-run nsenter timeout udevadm ip mount umount unshare findmnt mktemp \
     bwrap umoci nvidia-smi timedatectl networkctl lsblk systemd-analyze openssl setpriv; do
     [[ -x /usr/bin/$tool ]] || fail "missing launcher tool"

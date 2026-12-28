@@ -1,0 +1,18 @@
+[Unit]
+Description=Confirm the ASP boot assignment and start the workload broker
+After=actrium-provision.service
+Requires=actrium-provision.service
+ConditionPathExists=/run/actrium/data-device
+ConditionPathExists=/dev/tdx_guest
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+LimitCORE=0
+TimeoutStartSec=3min
+ExecStart=/usr/local/libexec/nahwa-provision sync-boot
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=15s
