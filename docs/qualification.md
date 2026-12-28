@@ -10,9 +10,9 @@ Qualify signed Service delivery, protected launch, managed Service registration,
 
 | Check | Pass condition |
 | --- | --- |
-| Supply chain | Bind the operator approval, signed direct dependency, measured RPC declaration, complete Profile, target reference and archive digests, signed RPC file digest, OCI and runtime layers, model index, approved workload, caller ACL and platform references. Reject any substitution. |
-| Artifact delivery | Check an approved ACTR Package cache miss, zero Service bytes fetched on a local hit, and the complete digest and signature on both paths. Deny origin, CA or artifact link substitution. |
-| Placement and isolation | Match the reserved Service UUID across provisioning, signed release, ASP and deployment. Reject collisions. Verify the externally provisioned Service credential. Match ASP operation, deployment revision and slot. Verify the measured Guest, private device nodes, cgroup controls, filesystem views and allowed egress. |
+| Supply chain | Bind the ASP direct approval, signed direct dependency, measured RPC declaration, complete Profile, target reference and archive digests, signed RPC file digest, OCI and runtime layers, model index, approved workload, caller ACL and platform references. Reject any substitution. |
+| Artifact delivery | Verify the selected cached Service and reject altered metadata or signature. Refuse a miss without an independently approved source. |
+| Placement and isolation | Match the reserved Service UUID across volume approval, release, ASP and deployment. Reject collisions. Verify the externally provisioned Service credential. Match ASP operation, deployment revision and slot. Verify the measured Guest, private device nodes, cgroup controls, filesystem views and allowed egress. |
 | Registration and challenge | Check the registered Actor credential and the appropriate role-specific proofs. Consume a fresh challenge and verify the original bound reports. |
 | `runtime-admission` | Verify the Realm signature and exact scope of a current `default-v1` grant. Keep model reads unavailable until admission, then check engine identity against the live placement. |
 | Guest IPC | Check the socket peer and complete OCI initialization. Deny model access and application calls at this point. |
@@ -34,8 +34,8 @@ Actrium OS `0.1.0-alpha.34` uses Ubuntu 24.04 and mkosi 26 for offline assembly.
 | --- | --- |
 | G0 · Inputs | Verify the pinned Ubuntu Noble packages, mkosi tools, build configuration, independently approved signing anchors and complete component inventory. |
 | G1 · Assembly | Rebuild the root offline and verify users, units, libraries, policy, signed Runtime and release boundary. Inspect files and read back the signed disk independently. |
-| G2 · QEMU | Require the 11 baseline boot checks. A new build adds 12 offline provisioning boots across 11 scenarios. Verify preparation, same-volume restart, unavailable storage, invalid authorizations and unchanged protected volumes. QEMU makes no registration or hardware claim. |
-| G3 · Native CVM | Boot the exact image on a fresh canary. Verify trusted boot, quote references, signed provisioning, fresh enrollment and rejection of prior keys and references. Check registration without storage separately from workload-capable enrollment. |
+| G2 · QEMU | Require 11 baseline boots. Builds with metadata constants exercise five additional absent, empty and rejected user-data cases. QEMU makes no registration or hardware claim. |
+| G3 · Native CVM | Boot the exact image on a fresh canary. Verify trusted boot, quote references, the measured Fresh ASP profile, enrollment and explicit volume activation and rejection of prior keys and references. Check registration without storage separately from workload-capable enrollment. |
 | G4 · Native accelerator | Qualify direct device grants, attributed inference, real evidence, encrypted RPC and cleanup on that natively booted image. |
 | G5 · Release | Repeat approved clean builds, pin signed artifacts and references, check whole-image recovery and rollback without reviving stale authority. Complete privacy and redistribution reviews before distributing binaries. |
 
@@ -53,7 +53,8 @@ Collect the exact product, memory and firmware versions, CPU TEE kind, kernel an
 
 | Condition | Expected outcome |
 | --- | --- |
-| Invalid signature, expired delegation or mismatched OS root on the configuration disk | Refuse authorization before service-volume writes or registration. |
+| Obsolete configuration disk, legacy envelope, broken trust pair or invalid invitation | Deny provisioning before workload activation. Confirm no active Broker. |
+| Missing, mismatched or retired ASP approval | Reject the launch and cold spool check. Permit cleanup only after the ASP accelerator authority confirms the exact operation and generation. |
 | No storage authorization, missing, occupied, substituted, unformatted or undersized volume | Preserve existing data. With valid enrollment credentials, expect `registered-storage-offline`, zero storage and an empty profile list. Reject placement and keep the broker stopped. Cold restart needs new credentials. |
 | An authorized cache miss without a trusted source, changed link, wrong CA or corrupt cached object | Reject delivery. Never select another origin or serve unchecked bytes. |
 | Wrong archive, publisher, package selection, OCI or runtime layer, model file or signed resource range | Reject launch or fence the active grant. |

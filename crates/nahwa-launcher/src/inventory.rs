@@ -174,7 +174,7 @@ fn identity(row: &str) -> Result<(String, String)> {
     Ok((hex::encode(hash_bytes(id.as_bytes())), driver.into()))
 }
 
-/// Bind both the exact operator document and the bytes dispatched to Syd.
+/// Bind both the exact workload document and the bytes dispatched to Syd.
 /// No attribute of an untrusted task can extend this policy.
 fn measure_policy(control: &Path) -> Result<(String, String)> {
     let file = |name: &str, limit: u64| -> Result<(Vec<u8>, String)> {

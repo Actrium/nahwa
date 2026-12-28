@@ -1,6 +1,5 @@
 //! Report framing, diagnostic appraisal and historical receipt verification.
 //! None of these operations is an online freshness or admission check.
-use super::release::read;
 use actr_protocol::{
     app_profile::jcs,
     signed_json,
@@ -16,11 +15,13 @@ use actr_protocol::{
     },
 };
 use anyhow::{Context, Result, ensure};
+use asp_protocol::authorization::DirectDeploymentApproval;
 use ed25519_dalek::VerifyingKey;
 use nahwa_appraiser::{Appraiser, Config, PinnedFile};
 use nahwa_evidence::{MAX_INPUT, hex_bytes, profile::H20Evidence};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fs::{self, File};
 use std::{
     collections::BTreeSet,
     io::{self, BufRead, Read},
@@ -28,6 +29,27 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let md = fs::symlink_metadata(path)?;
+    ensure!(
+        md.is_file() && md.len() <= limit,
+        "unexpected approval input"
+    );
+    let file = File::open(path)?;
+    let open = file.metadata()?;
+    ensure!(
+        open.ino() == md.ino() && open.dev() == md.dev(),
+        "changed input"
+    );
+    file.take(limit + 1).read_to_end(&mut raw)?;
+    ensure!(
+        raw.len() as u64 == md.len(),
+        "changed approval input length"
+    );
+    Ok(raw)
+}
 
 fn input(reader: impl Read) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -218,7 +240,12 @@ impl Record {
         Ok(ctx)
     }
 
-    fn verify(&self, d: &Deployment, allow_missing_expiry: bool) -> Result<Transcript> {
+    fn verify(
+        &self,
+        d: &Deployment,
+        approval_digest: [u8; 32],
+        allow_missing_expiry: bool,
+    ) -> Result<Transcript> {
         let g = &self.grant;
         let claims = &g.claims;
         let a = &g.assessment;
@@ -287,6 +314,7 @@ impl Record {
         }
         ensure!(
             authority != [0; 32]
+                && authority == approval_digest
                 && signed["reporter_bound"].is_boolean()
                 && signed.get("previous").is_none()
                 && signed.get("expires").is_none()
@@ -354,13 +382,17 @@ impl History {
     }
 }
 
-pub(super) fn audit(operator: &str, dir: &Path) -> Result<Value> {
-    let key = VerifyingKey::from_bytes(&hex_bytes(operator)?)?;
-    let deployment: Deployment = serde_json::from_value(signed_json::parse(&read(
-        &dir.join("deployment.json"),
-        65536,
+pub(super) fn audit(approval_digest_hex: &str, dir: &Path) -> Result<Value> {
+    let pin = hex_bytes::<32>(approval_digest_hex)?;
+    let approval: DirectDeploymentApproval = serde_json::from_value(signed_json::parse(&read(
+        &dir.join("direct-approval.json"),
+        144 * 1024,
     )?)?)?;
-    let signature = read(&dir.join("deployment.sig"), 64)?;
+    ensure!(
+        approval.digest().map_err(anyhow::Error::msg)? == pin,
+        "unexpected ASP approval digest"
+    );
+    let deployment = approval.deployment;
     let scope = hex::encode(deployment.digest().map_err(anyhow::Error::msg)?);
     let pins = dir.join("endorsements.json");
     let allow_missing_expiry = if pins.try_exists()? {
@@ -387,10 +419,11 @@ pub(super) fn audit(operator: &str, dir: &Path) -> Result<Value> {
         );
         let row: Record = serde_json::from_value(signed_json::parse(&line)?)?;
         let g = &row.grant;
-        deployment
-            .verify(&key, &signature, g.claims.issued_at_ms)
-            .map_err(anyhow::Error::msg)?;
-        let ctx = row.verify(&deployment, allow_missing_expiry)?;
+        ensure!(
+            approval.release.issued_ms <= g.claims.issued_at_ms,
+            "receipt predates ASP approval"
+        );
+        let ctx = row.verify(&deployment, pin, allow_missing_expiry)?;
         history.push(&row, &ctx)?;
         let a = &g.assessment;
         let signed = &g.ticket["claims"];
@@ -650,35 +683,38 @@ mod tests {
         let mut history = History::default();
         let first = fixture(&d, 1);
         history
-            .push(&first, &first.verify(&d, true).unwrap())
+            .push(&first, &first.verify(&d, [17; 32], true).unwrap())
             .unwrap();
         // Duplicate or second admission in same generation is rejected.
         assert!(
             history
-                .push(&first, &first.verify(&d, true).unwrap())
+                .push(&first, &first.verify(&d, [17; 32], true).unwrap())
                 .is_err()
         );
         let second = fixture(&d, 2);
         assert!(
             history
-                .push(&second, &second.verify(&d, true).unwrap())
+                .push(&second, &second.verify(&d, [17; 32], true).unwrap())
                 .is_err()
         );
         let replacement = fixture_for(&d, 3, 8, Uuid::from_u128(6));
         assert!(
             history
-                .push(&replacement, &replacement.verify(&d, true).unwrap())
+                .push(
+                    &replacement,
+                    &replacement.verify(&d, [17; 32], true).unwrap()
+                )
                 .is_err()
         );
         // Newer generation starts fresh.
         let next = fixture_for(&d, 4, 9, Uuid::from_u128(6));
         history
-            .push(&next, &next.verify(&d, true).unwrap())
+            .push(&next, &next.verify(&d, [17; 32], true).unwrap())
             .unwrap();
         let stale = fixture(&d, 5);
         assert!(
             history
-                .push(&stale, &stale.verify(&d, true).unwrap())
+                .push(&stale, &stale.verify(&d, [17; 32], true).unwrap())
                 .is_err()
         );
     }
@@ -686,7 +722,8 @@ mod tests {
     #[test]
     fn reject_mixed_signed_versions_facts_and_unapproved_expiry() {
         let d = deployment();
-        assert!(fixture(&d, 1).verify(&d, false).is_err());
+        assert!(fixture(&d, 1).verify(&d, [18; 32], true).is_err());
+        assert!(fixture(&d, 1).verify(&d, [17; 32], false).is_err());
         for (name, value) in [
             ("policy_version", json!("v0")),
             ("decision", json!("DENY")),
@@ -720,7 +757,7 @@ mod tests {
             let mut row = fixture(&d, 1);
             row.grant.ticket["claims"][name] = value;
             row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
-            assert!(row.verify(&d, true).is_err(), "{name}");
+            assert!(row.verify(&d, [17; 32], true).is_err(), "{name}");
         }
         // Non-null GPU collateral must be valid after issued_at_ms.
         let mut row = fixture(&d, 1);
@@ -728,10 +765,10 @@ mod tests {
         row.grant.ticket["claims"]["gpu_collateral_expires"] =
             json!(row.grant.claims.issued_at_ms + 1);
         row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
-        assert!(row.verify(&d, true).is_ok());
+        assert!(row.verify(&d, [17; 32], true).is_ok());
         row.grant.ticket["claims"]["gpu_collateral_expires"] = json!(row.grant.claims.issued_at_ms);
         row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
-        assert!(row.verify(&d, true).is_err());
+        assert!(row.verify(&d, [17; 32], true).is_err());
     }
 
     #[test]
@@ -750,13 +787,13 @@ mod tests {
         }
         row.grant.ticket["claims"]["reporter_bound"] = json!(false);
         row.grant.ticket["signature"] = json!(sign(&row.grant.ticket["claims"]));
-        assert!(row.verify(&d, true).is_ok());
+        assert!(row.verify(&d, [17; 32], true).is_ok());
         row.grant.ticket["signature"] = json!(hex::encode(
             key(9)
                 .sign(jcs(&row.grant.ticket["claims"]).as_bytes())
                 .to_bytes()
         ));
-        assert!(row.verify(&d, true).is_err());
+        assert!(row.verify(&d, [17; 32], true).is_err());
     }
 
     #[test]
@@ -772,7 +809,7 @@ mod tests {
         ] {
             let mut row = fixture(&d, 1);
             change(&mut row);
-            assert!(row.verify(&d, true).is_err());
+            assert!(row.verify(&d, [17; 32], true).is_err());
         }
         assert!(input([0; 0].as_slice()).is_err());
         assert!(input(io::repeat(1)).is_err());

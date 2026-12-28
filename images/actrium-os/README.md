@@ -49,7 +49,7 @@ covers the wider rollout plan.
 
 The repository builds an unenrolled image. No login key, administrator access,
 preconfigured ASP endpoint or local package override is included. Provision
-through [signed configuration](PROVISIONING.md). A separate development
+through [Fresh ASP metadata](PROVISIONING.md). A separate development
 environment with operator access has different measurements and must never
 inherit a release approval. Rebuild the exact reviewed revision with the
 external inputs in the [operator guide](dev/PRERELEASE.md).
@@ -95,34 +95,28 @@ starts the Agent. The broker requires a usable, approved service volume.
 There is no SSH server, interactive console login or preinstalled network
 authorization.
 
-| Attached authorization | Result |
+| State | Result |
 | --- | --- |
-| None | The guest stays offline and unenrolled. The service volume is untouched. |
-| Signed `prepare` | The provisioner checks optional storage offline. It prepares an approved ext4 volume when available and leaves unrelated data untouched. |
-| Signed `enroll` | Registration needs an approved NIC, synchronized time and valid credentials. The workload-capable path also requires an approved volume, TDX and accelerator readiness. |
-| Rejected | Inspect the reported phase privately. Keep the canary isolated until the failure is resolved. |
+| `unenrolled` | No user data. The guest stays offline and the service volume is untouched. |
+| `registered-storage-offline` | An invitation registered the Agent in volatile storage. It reports zero storage and no workload profiles. |
+| `registered` | Explicit ASP volume activation migrated the Agent identity and enabled the Broker. |
+| `denied` | Inspect the rejection phase privately and confirm network shutdown. |
 
-See [provisioning a separate canary](PROVISIONING.md) for the two signatures,
-the read-only configuration disk and safe volume handling. Without usable
-storage the Agent uses volatile state, reports `storage_bytes=0` and
-`profiles=[]` and cannot start workloads. A cold restart needs fresh
-enrollment material.
-
-Deployment requires a user-authorized volume, an approved boot reference,
-authenticated networking, trusted time, release approval and a fresh
-device grant. ASP supplies authenticated deployment metadata. The Agent
-can fetch a missing `.actr` from [ACTR Package](PROVISIONING.md#deploy-a-signed-service)
-on demand using the approved origin and CA. Every use,
-including a cache hit, must match the deployment SHA-256 and pass package
-signature checks. The [standalone Service integration](../../docs/serving-sessions.md) separates Service readiness from caller and session authentication. It requires a matching SDK and fresh qualification. See [Loran verification](../../docs/loran-verifier.md).
+Follow [Fresh ASP provisioning](PROVISIONING.md) for the measured profile,
+metadata, dedicated volume and signed Service requirements. A new boot
+needs fresh enrollment. Deployment requires a current ASP approval for
+the exact operation and revision. The Service package, workload policy
+and launcher key require separate delivery. Loran checks the measured
+release and hardware evidence before model publication. See
+[Service integration](../../docs/serving-sessions.md) and
+[Loran verification](../../docs/loran-verifier.md).
 
 ## Image acceptance
 
 * **QEMU** covers boot mechanics, signatures, disk layout, both integrity
-  mappings and damaged inputs in 11 baseline cases. A new build adds 12
-  offline provisioning boots, including two on the same synthetic volume
-  and six without usable storage. Public-key verification repeats the
-  baseline only. QEMU never registers a pool or serves a workload.
+  mappings and damaged inputs in 11 baseline cases. Builds with metadata
+  protocol constants also exercise five isolated metadata cases. Public
+  verification repeats the baseline. No QEMU case registers a pool.
 * **Extracted userland** tests reuse the running host kernel and devices.
   Evidence collected there describes that existing boot.
 * **Native qualification** requires a new confidential VM, new boot

@@ -2,6 +2,7 @@
 //! from the untrusted Agent and are independently authenticated by the launcher.
 use super::{Cursor, Ready, RecoveryRecord, Ticket, check_recovery};
 use anyhow::{Context, Result, ensure};
+use asp_protocol::authorization::DirectDeploymentApproval;
 use rustix::fs::{Mode, OFlags, openat};
 use serde::Serialize;
 use std::{
@@ -269,7 +270,7 @@ fn realm_endpoint(value: &str, scheme: &str, domain: &str) -> bool {
 }
 
 // The root-owned enrollment pins the ASP. The launcher separately checks the
-// operator-approved Realm and its selection before accessing the archive.
+// ASP-approved Realm and its selection before accessing the archive.
 pub(super) fn ticket(bytes: &[u8], service: Uuid, origin: &str) -> Result<Ticket> {
     ensure!(
         !service.is_nil() && bytes.len() as u64 <= MAX_DEPLOYMENT,
@@ -378,6 +379,42 @@ fn save(path: &Path, record: &impl Serialize) -> Result<()> {
     tmp.persist(path)?;
     File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+pub(super) fn save_cleanup_input(
+    root: &Path,
+    t: &Ticket,
+    approval: &DirectDeploymentApproval,
+) -> Result<()> {
+    let path = snapshot_path(root, t).with_file_name("cleanup-approval.json");
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => save(&path, approval),
+        Err(e) => Err(e.into()),
+        Ok(_) => {
+            ensure!(
+                &cleanup_input(root, t)? == approval,
+                "changed cleanup approval"
+            );
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn cleanup_input(root: &Path, t: &Ticket) -> Result<DirectDeploymentApproval> {
+    let path = snapshot_path(root, t).with_file_name("cleanup-approval.json");
+    let approval: DirectDeploymentApproval = serde_json::from_value(
+        actr_protocol::signed_json::parse(&read_root(&path, true, 144 * 1024)?)?,
+    )?;
+    let binding = actr_protocol::signed_json::parse(&read_root(
+        &root.join("control/fresh-volume.json"),
+        true,
+        8192,
+    )?)?;
+    ensure!(
+        serde_json::to_value(&approval.volume)? == binding,
+        "different Fresh ASP volume"
+    );
+    Ok(approval)
 }
 
 pub(super) fn current(root: &Path) -> Result<Option<Cursor>> {

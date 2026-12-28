@@ -18,15 +18,15 @@ The context is exactly this ordered array. The table identifies authoritative va
 | 10–12 | Service ID, deployment revision, lease generation | Authenticated live ASP assignment |
 | 13–14 | Profile sequence and policy digest | Accepted signed Realm Profile and verifier policy |
 | 15–17 | Deployment digest, approved reference-set digest, launch facts digest | Approved assignment, verifier configuration and measured runtime |
-| 18–20 | Audience, purpose, object scope digest | Verifier-authorized challenge purpose and signed deployment object |
+| 18–20 | Audience, purpose, object scope digest | Verifier-authorized challenge purpose and ASP-approved deployment object |
 | 21–22 | Recipient public key fingerprint and channel binding digest | Approved key protocol, proof of possession and current authenticated session |
 | 23 | Challenge expiry in Unix milliseconds | Verifier clock |
 
-Digests are 32 bytes before hex encoding. The versioned launch digest at index 17 commits to the live Actor, ASP operation, revision and generation, instance, signed deployment digest, inventory, Guest entry, applied configuration and Guest keys. The signed deployment and verifier policy separately bind approved releases and references. Use the typed, domain-separated public implementations in `actr-protocol`.
+Digests are 32 bytes before hex encoding. The versioned launch digest at index 17 commits to the live Actor, ASP operation, revision and generation, instance, ASP-approved deployment digest, inventory, Guest entry, applied configuration and Guest keys. The ASP-approved deployment and verifier policy separately bind approved releases and references. Use the typed, domain-separated public implementations in `actr-protocol`.
 
 The trusted launcher assembles facts from its verified snapshot and the supervisor's live record. Loran reconstructs the context from its approved deployment and registered Actor. The launcher proves possession over the challenge and original evidence frame. Hyper proves possession using the current Actor key. The Guest proves possession over the launch, challenge, purpose and model. [RPC authorization](serving-sessions.md)
 
-Indices 21–22 select the launcher key and its control channel. The signed object scope binds the public model selection and complete archive. The compute protocol accepts only `runtime-admission`; its Guest-facing projection uses `actrium/compute-ticket/2`, and the signed deployment uses `actrium/compute-deployment/4`. Serving authorization is a separate short-lived RPC grant tied to the authenticated Hyper channel, not a compute challenge with a peer–Guest transcript.
+Indices 21–22 select the launcher key and its control channel. The signed object scope binds the public model selection and complete archive. The compute protocol accepts only `runtime-admission`; its Guest-facing projection uses `actrium/compute-ticket/2`, and the ASP-approved deployment uses `actrium/compute-deployment/4`. Serving authorization is a separate short-lived RPC grant tied to the authenticated Hyper channel, not a compute challenge with a peer–Guest transcript.
 
 ## Binding procedure
 

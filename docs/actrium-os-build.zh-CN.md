@@ -21,8 +21,8 @@ Actrium OS Alpha.34 内置的 Runtime 为 `0.1.0-alpha.34`。Runtime 保留单�
 | 用途 | 子命令 |
 | --- | --- |
 | 审核平台和主机材料 | `profile`、`inventory` |
-| 审批和检查部署 | `approve`、`sign-deployment`、`check-spool` |
-| 执行受控恢复 | `recover` |
+| 检查当前部署的本地服务包 | `check-spool`，要求 ASP 在线确认当前操作 |
+| 回收已停止任务的 GPU | `recover`，要求 ASP 确认原租约和代次 |
 | 检查证据和回执 | `evidence inspect`、`evidence verify`、`evidence audit` |
 
 ## 构建和重新核验
@@ -35,15 +35,15 @@ Actrium OS Alpha.34 内置的 Runtime 为 `0.1.0-alpha.34`。Runtime 保留单�
 ./actrium-os verify --config "$VERIFY_CONFIG"
 ```
 
-本地候选产物包括 QCOW2、`verification.tar.gz` 和 `SHA256SUMS`。独立核对交付摘要、签名发布清单和 Runtime 清单、UKI、分区和两棵完整性树。构建与重验都执行 11 次 QEMU 基础启动检查。构建阶段另用临时合成材料执行 11 个首启场景，共 12 次启动，覆盖同卷重启、存储不可用和授权无效。重验不需要签名私钥。合成输入、输出和诊断资料留在受控环境中。二进制仅供私下开发使用，再分发前须完成许可审查并取得批准。[候选产物与重验](../images/actrium-os/dev/PRERELEASE.md#release-assets)
+本地候选产物包括 QCOW2、`verification.tar.gz` 和 `SHA256SUMS`。独立核对签名发布清单、Runtime 清单、UKI、分区和两棵完整性树。构建与重验都执行 11 项基础启动检查。配置元数据协议的构建还会模拟 5 种场景，检查输入缺失、空内容、旧格式、无效邀请和令牌请求被拒绝时的行为。重验不需要签名私钥。合成输入和诊断资料留在受控环境中。二进制再分发前须完成许可审查并取得批准。[候选产物与重验](../images/actrium-os/dev/PRERELEASE.md#release-assets)
 
 ## 首启和资源池注册
 
-镜像没有交互式控制台登录和 SSH 服务。没有配置盘时，系统离线启动。按[签名配置盘说明](../images/actrium-os/PROVISIONING.md)准备独立的只读 GPT 配置盘。发布方委托操作员为指定 OS 根摘要、服务、模式和有效期签名，操作员再签署配置。使用 `prepare` 离线准备，使用 `enroll` 按授权接入网络、同步时间并向 ASP 注册。配置盘可能包含明文一次性邀请，必须保密。
+同一份镜像可供使用相同信任配置的多台 CVM 复用。构建时按 [Fresh ASP 说明](../images/actrium-os/PROVISIONING.md)提供 `fresh-asp-profile.json`，固定服务端与 Agent 的 CA、网络、资源上限和工具摘要。镜像不预置实例的 ASP 地址、邀请、数据卷或部署批准。没有这份受度量的配置时，镜像只能离线启动。
 
-服务数据盘可选。`volume` 可以省略或为 null。未挂盘、分区未初始化、存在无关数据、标识不匹配或容量不足时，保留原盘内容。凭据有效时，Agent 在 `/run/actrium/registration` 中使用临时状态完成注册，上报 `storage_bytes=0`、`profiles=[]`。此时不启动 Broker，不能调度工作负载，冷启动后需要新的一次性凭据。
+每台实例通过启动元数据提供 ASP 地址和一次性邀请。没有输入时状态为 `unenrolled`，旧配置盘和无效输入会被拒绝。注册成功后，Agent 在 `/run/actrium/registration` 中使用临时身份，上报 `storage_bytes=0` 和 `profiles=[]`。此时 Broker 尚未启动。
 
-部署需要用户批准的专用 GPT 数据盘、单一 ext4 分区、匹配的双 UUID、足够空间和通过验证的硬件。完整服务包可以提前放入缓存，也可由 Agent 从签名配置指定的 ACTR Package 源按需拉取。缓存命中仍须重验完整归档 SHA-256 和签名。切换配置盘或数据盘前应停止新任务、撤销授权、确认资源回收并正常关闭独立验收实例，保留原有实例和文件。
+先通过 `nahwa-provision pool-identity` 核对本次启动身份，再由 ASP 批准专用 GPT 数据盘上的全新 ext4 分区。显式执行 `nahwa-provision activate-fresh-volume` 后，系统检查分区与文件系统 UUID、容量和硬件状态，迁移身份并启动 Broker。部署仍要由 ASP 在线批准，服务包、启动器密钥和工作负载配置需单独提供。冷启动需要重新注册。
 
 ## 原生 CVM 验收
 

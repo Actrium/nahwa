@@ -1,13 +1,10 @@
 //! Unprivileged enrollment and authenticated VM control transport.
 use anyhow::{Result, ensure};
 use asp_agent::{VmControl, VmRequest};
-use asp_protocol::authorization::PoolAuthorization;
 use serde::Deserialize;
 use std::{
-    fs::{self, OpenOptions},
     future::Future,
-    io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -26,7 +23,6 @@ mod packages;
 mod asp_endpoint;
 
 const LIMITED: &str = "/run/actrium/registration";
-const SPLIT_PROFILE: &str = "/run/actrium/registration-profile.json";
 const FRESH_PROFILE: &str = "/etc/actrium/fresh-asp-profile.json";
 
 struct Control {
@@ -82,55 +78,8 @@ impl Control {
 }
 
 impl VmControl for Control {
-    fn accepts_authorizations(&self) -> bool {
-        !Path::new(FRESH_PROFILE).exists()
-            && (self.root == Path::new(LIMITED) || Path::new(SPLIT_PROFILE).exists())
-    }
-
     fn accepts_direct_deployments(&self) -> bool {
-        self.root != Path::new(LIMITED) && Path::new(FRESH_PROFILE).exists()
-    }
-
-    fn stage_authorizations(
-        &self,
-        delivery: Option<PoolAuthorization>,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(async move {
-            ensure!(
-                self.accepts_authorizations(),
-                "unexpected pool authorization delivery"
-            );
-            // The systemd unit bind-mounts this private Agent state into the
-            // volatile registration root. It is still untrusted to Provisioner.
-            let state = Path::new("/var/lib/asp-agent");
-            let target = state.join("pool-authorization.json");
-            let Some(delivery) = delivery else {
-                return match fs::remove_file(target) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(error.into()),
-                };
-            };
-            ensure!(
-                delivery.valid_transport(),
-                "invalid pool authorization delivery"
-            );
-            let pending = state.join(format!(".authorization-{}", uuid::Uuid::new_v4()));
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&pending)?;
-            let result = (|| -> Result<()> {
-                file.write_all(&serde_json::to_vec(&delivery)?)?;
-                fs::rename(&pending, target)?;
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = fs::remove_file(&pending);
-            }
-            result
-        })
+        self.root != Path::new(LIMITED)
     }
 
     fn storage_bytes(&self) -> Option<u64> {
@@ -221,6 +170,10 @@ pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
     use rustix::process::geteuid;
     validate_root(&root)?;
     ensure!(
+        Path::new(FRESH_PROFILE).symlink_metadata()?.is_file(),
+        "Fresh ASP profile required"
+    );
+    ensure!(
         !geteuid().is_root() && config.as_os_str() == root.join("agent/config.toml").as_os_str(),
         "invalid Agent principal or config"
     );
@@ -266,6 +219,16 @@ mod tests {
             asp_origin: String::new(),
         };
         assert_eq!(control.storage_bytes(), Some(0));
+        assert!(!control.accepts_direct_deployments());
+        assert!(!control.accepts_authorizations());
+        assert!(control.stage_authorizations(None).await.is_err());
+        let activated = Control {
+            root: "/data/nahwa-test".into(),
+            asp_origin: String::new(),
+        };
+        assert!(activated.accepts_direct_deployments());
+        assert!(!activated.accepts_authorizations());
+        assert!(activated.stage_authorizations(None).await.is_err());
         for req in [
             VmRequest::List,
             VmRequest::Start {

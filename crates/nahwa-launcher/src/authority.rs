@@ -20,7 +20,7 @@ use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use nahwa_gpu::{Assignment, VerifiedSlot};
 use reqwest::{StatusCode, header};
 use ring::rand::{SecureRandom, SystemRandom};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -41,7 +41,8 @@ impl std::fmt::Display for TransientVerifierError {
 impl std::error::Error for TransientVerifierError {}
 
 pub(crate) fn is_transient_verifier_error(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| cause.is::<TransientVerifierError>())
+    err.chain()
+        .any(|cause| cause.is::<TransientVerifierError>())
 }
 
 #[derive(Clone)]
@@ -70,13 +71,6 @@ pub(crate) enum AcceleratorAction {
     FenceGeneration(Lease),
     Quarantine(Lease),
     Release(Lease, Cleanup),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SlotReply {
-    observation: Observation,
-    signature: String,
 }
 
 impl Client {
@@ -304,6 +298,48 @@ impl Client {
         a: &Assignment,
         action: AcceleratorAction,
     ) -> Result<(VerifiedSlot, Lease)> {
+        self.accelerator_via(a, action, |op, payload| async move {
+            let encoded = serde_json::to_vec(&payload)?;
+            let mut child = tokio::process::Command::new("/usr/local/libexec/nahwa-provision")
+                .args(["accelerator-slot", op, &a.owner.service_id.to_string()])
+                .env_clear()
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .context("ASP accelerator authority unavailable")?;
+            {
+                use tokio::io::AsyncWriteExt;
+                let mut stdin = child.stdin.take().context("missing request pipe")?;
+                stdin.write_all(&encoded).await?;
+                stdin.shutdown().await?;
+            }
+            let output = tokio::time::timeout(NORMAL, child.wait_with_output())
+                .await
+                .map_err(|_| {
+                    anyhow::Error::new(TransientVerifierError("ASP accelerator request timed out"))
+                })??;
+            if output.status.code() == Some(75) {
+                return Err(anyhow::Error::new(TransientVerifierError(
+                    "ASP accelerator temporarily unavailable",
+                )));
+            }
+            ensure!(
+                output.status.success() && (1..=16 * 1024).contains(&output.stdout.len()),
+                "ASP refused accelerator transition"
+            );
+            signed_json::parse(&output.stdout).map_err(|_| anyhow!("invalid ASP accelerator reply"))
+        })
+        .await
+    }
+
+    async fn accelerator_via<F: std::future::Future<Output = Result<Value>>>(
+        &self,
+        a: &Assignment,
+        action: AcceleratorAction,
+        send: impl FnOnce(&'static str, Value) -> F,
+    ) -> Result<(VerifiedSlot, Lease)> {
         use AcceleratorAction::*;
         let (op, previous, cleanup) = match action {
             Reserve => ("acquire", None, None),
@@ -337,74 +373,14 @@ impl Client {
         if let Some(witness) = cleanup {
             payload["cleanup"] = json!(witness);
         }
-        let fresh = match std::path::Path::new("/etc/actrium/fresh-asp-profile.json")
-            .symlink_metadata()
-        {
-            Ok(_) => true,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => return Err(err.into()),
-        };
-        let (slot, observation) = if fresh {
-            let encoded = serde_json::to_vec(&payload)?;
-            let mut child = tokio::process::Command::new("/usr/local/libexec/nahwa-provision")
-                .args(["accelerator-slot", op, &a.owner.service_id.to_string()])
-                .env_clear()
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .context("ASP accelerator authority unavailable")?;
-            {
-                use tokio::io::AsyncWriteExt;
-                let mut stdin = child.stdin.take().context("missing request pipe")?;
-                stdin.write_all(&encoded).await?;
-                stdin.shutdown().await?;
-            }
-            let output = tokio::time::timeout(NORMAL, child.wait_with_output())
-                .await
-                .map_err(|_| {
-                    anyhow::Error::new(TransientVerifierError("ASP accelerator request timed out"))
-                })??;
-            if output.status.code() == Some(75) {
-                return Err(anyhow::Error::new(TransientVerifierError(
-                    "ASP accelerator temporarily unavailable",
-                )));
-            }
-            ensure!(
-                output.status.success() && (1..=16 * 1024).contains(&output.stdout.len()),
-                "ASP refused accelerator transition"
-            );
-            let value: Value = serde_json::from_value(
-                actr_protocol::signed_json::parse(&output.stdout)
-                    .map_err(|_| anyhow!("invalid ASP accelerator reply"))?,
-            )?;
-            ensure!(
-                value["observation"]["lease"]["owner"].is_object(),
-                "invalid accelerator observation"
-            );
-            let observation: asp_protocol::accelerator::Observation =
-                serde_json::from_value(value["observation"].clone())
-                    .map_err(|_| anyhow!("invalid ASP accelerator observation"))?;
-            let slot = lookup.verify_authenticated(&observation)?;
-            (slot, observation)
-        } else {
-            let value = self.exchange(op, payload, NORMAL).await?;
-            // Serde also accepts positional arrays for structs. Require named
-            // objects throughout, as in the authority's signed schema.
-            ensure!(
-                value["observation"]["lease"]["owner"].is_object(),
-                "invalid accelerator observation"
-            );
-            let reply: SlotReply =
-                serde_json::from_value(value).map_err(|_| anyhow!("invalid accelerator reply"))?;
-            let mut signature = [0; 64];
-            hex::decode_to_slice(&reply.signature, &mut signature)
-                .map_err(|_| anyhow!("invalid observation signature"))?;
-            let observation = reply.observation;
-            let slot = lookup.verify(&observation, &signature)?;
-            (slot, observation)
-        };
+        let value = send(op, payload).await?;
+        ensure!(
+            value["observation"]["lease"]["owner"].is_object(),
+            "invalid accelerator observation"
+        );
+        let observation: Observation = serde_json::from_value(value["observation"].clone())
+            .map_err(|_| anyhow!("invalid ASP accelerator observation"))?;
+        let slot = lookup.verify_authenticated(&observation)?;
         let lease = observation.lease;
         ensure!(
             observation.revoked == !matches!(action, Reserve),
@@ -613,7 +589,7 @@ mod tests {
         (assignment, lease)
     }
 
-    fn slot_reply(req: &Request, lease: Lease, revoked: bool, fresh: bool) -> Vec<u8> {
+    fn slot_reply(req: Value, lease: Lease, revoked: bool, fresh: bool) -> Result<Value> {
         let observation = Observation {
             lease,
             device_digest: [8; 32],
@@ -621,17 +597,12 @@ mod tests {
             revoked,
             observed_at_ms: now_ms(),
             challenge: if fresh {
-                serde_json::from_value(req.payload()["challenge"].clone()).unwrap()
+                serde_json::from_value(req["challenge"].clone()).unwrap()
             } else {
                 [1; 32]
             },
         };
-        let signature =
-            SigningKey::from_bytes(&[7; 32]).sign(&observation.signing_input().unwrap());
-        reply(
-            req,
-            json!({"observation":observation,"signature":hex::encode(signature.to_bytes())}),
-        )
+        Ok(json!({"observation": observation}))
     }
 
     #[tokio::test]
@@ -698,14 +669,16 @@ mod tests {
             ),
         ] {
             let previous = (op != "acquire").then_some(lease);
-            let (c, server) = mock(op, move |req| {
-                assert_eq!(req.payload()["lease"], json!(previous));
-                assert!(req.payload().get("cleanup").is_none());
-                slot_reply(req, result, revoked, true)
-            })
-            .await;
-            assert_eq!(c.accelerator(&assignment, action).await.is_ok(), ok, "{op}");
-            server.await.unwrap();
+            let c = client("example@example.invalid").unwrap();
+            let response = c
+                .accelerator_via(&assignment, action, |sent, req| async move {
+                    assert_eq!(sent, op);
+                    assert_eq!(req["lease"], json!(previous));
+                    assert!(req.get("cleanup").is_none());
+                    slot_reply(req, result, revoked, true)
+                })
+                .await;
+            assert_eq!(response.is_ok(), ok, "{op}");
         }
     }
 
@@ -717,35 +690,43 @@ mod tests {
             (false, true, false),
             (true, false, false),
         ] {
-            let (c, server) = mock("release", move |req| {
-                assert_eq!(req.payload()["lease"], json!(lease));
+            let c = client("example@example.invalid").unwrap();
+            let send = |op, req: Value| async move {
+                assert_eq!(op, "release");
+                assert_eq!(req["lease"], json!(lease));
                 assert_eq!(
-                    req.payload()["cleanup"],
+                    req["cleanup"],
                     json!({
                         "engine_idle":true, "nodes_removed":true, "cgroup_drained":true
                     })
                 );
                 slot_reply(req, lease, revoked, fresh)
-            })
-            .await;
+            };
             let mut cleanup = Cleanup {
                 cgroup_drained: true,
                 nodes_removed: true,
                 engine_idle: false,
             };
             assert!(
-                c.accelerator(&assignment, AcceleratorAction::Release(lease, cleanup))
-                    .await
-                    .is_err()
+                c.accelerator_via(
+                    &assignment,
+                    AcceleratorAction::Release(lease, cleanup),
+                    send
+                )
+                .await
+                .is_err()
             );
             cleanup.engine_idle = true;
             assert_eq!(
-                c.accelerator(&assignment, AcceleratorAction::Release(lease, cleanup))
-                    .await
-                    .is_ok(),
+                c.accelerator_via(
+                    &assignment,
+                    AcceleratorAction::Release(lease, cleanup),
+                    send
+                )
+                .await
+                .is_ok(),
                 ok
             );
-            server.await.unwrap();
         }
     }
 

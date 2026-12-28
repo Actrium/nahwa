@@ -1,6 +1,7 @@
 """Stage the trusted, public-only development inputs in a fresh Ubuntu 24.04 tree."""
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -322,8 +323,7 @@ def guest_assets():
     assets = {PROBE: (role_probe(), 0o755)}
     for script in ("actrium-check", "actrium-h20", "actrium-nodes", "gpu-health"):
         assets[f"usr/local/libexec/{script}"] = ((guest / script).read_text(), 0o755)
-    for name in ("actrium-check.service", "actrium-h20.service", "actrium-gpu-nodes.service", preview.PROVISION_UNIT,
-                 "actrium-storage-authorize.service", "actrium-storage-authorize.timer"):
+    for name in ("actrium-check.service", "actrium-h20.service", "actrium-gpu-nodes.service", preview.PROVISION_UNIT):
         assets[f"etc/systemd/system/{name}"] = ((guest / name).read_text(), 0o644)
     for name in preview.TEMPLATES:
         assets[f"usr/lib/actrium/{name}"] = ((guest / name).read_text(), 0o644)
@@ -381,8 +381,27 @@ def read_fresh_asp_profile(path, *, allowed_uids=None, required_mode=None):
         allowed_uids=uids,
         required_mode=required_mode,
     )
-    require(value.get("format") == FRESH_ASP_PROFILE_FORMAT
-            and "provider" not in value, "invalid fresh ASP profile")
+    require(set(value) == {"format", "port", "network", "tools", "ca_pem",
+                           "agent_ca_pem", "cpu_millis", "memory_bytes"}
+            and value["format"] == FRESH_ASP_PROFILE_FORMAT
+            and type(value["port"]) is int and 1 <= value["port"] <= 65535
+            and all(type(value[k]) is int and 0 < value[k] < 2**63
+                    for k in ("cpu_millis", "memory_bytes"))
+            and all(isinstance(value[k], str) and re.fullmatch(
+                r"-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/=]{1,128}\n)+-----END CERTIFICATE-----\n?",
+                value[k]) for k in ("ca_pem", "agent_ca_pem")), "invalid fresh ASP profile")
+    network = value["network"]
+    require(isinstance(network, dict) and set(network) == {"mac", "dns", "ntp"},
+            "invalid fresh ASP profile network")
+    mac = network["mac"]
+    require(mac == "auto" or (isinstance(mac, str) and re.fullmatch(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}", mac)
+            and mac != "00:00:00:00:00:00" and not int(mac[:2], 16) & 1), "invalid fresh ASP profile NIC")
+    for field in ("dns", "ntp"):
+        address = network[field]
+        require(isinstance(address, str), "invalid fresh ASP profile address")
+        ip = ipaddress.IPv4Address(address)
+        require(1 <= ip.packed[0] < 224 and not ip.is_loopback and not ip.is_link_local,
+                "invalid fresh ASP profile address")
     _check_provision_tool_map(value.get("tools"), "fresh ASP profile")
     return raw, value
 
@@ -437,19 +456,15 @@ def installed_provision_tools(tree, runtime):
 
 def stage_provision_trust(tree, runtime, keys):
     """Commit the reviewed trust input and installed tool bytes into the OS root."""
-    from provision_media import public
-
     target = tree / PROVISION_TRUST
     fresh_target = tree / FRESH_ASP_PROFILE
-    key = keys / "provision-operator.pub"
+    require(not any(os.path.lexists(keys / name) for name in (
+        "provision-operator.pub", "provision-operator-fixture.pem")),
+        "legacy provisioning keys are no longer supported")
     fresh_input = keys / FRESH_ASP_PROFILE_INPUT
     require(not os.path.lexists(target) and not os.path.lexists(fresh_target),
             "unexpected provisioning trust manifest")
-    has_operator = os.path.lexists(key)
-    has_fresh = os.path.lexists(fresh_input)
-    require(not (has_operator and has_fresh),
-            "cannot combine operator key and fresh ASP profile")
-    if has_fresh:
+    if os.path.lexists(fresh_input):
         raw_profile, profile = read_fresh_asp_profile(
             fresh_input, allowed_uids=(0, os.geteuid())
         )
@@ -468,9 +483,7 @@ def stage_provision_trust(tree, runtime, keys):
             "tools": tools,
         })
         return check_provision_trust(tree, runtime)
-    if not has_operator:
-        return None
-    raise ValueError("legacy provision-operator.pub is no longer supported; use fresh-asp-profile.json")
+    return None
 
 
 def check_provision_trust(tree, runtime):

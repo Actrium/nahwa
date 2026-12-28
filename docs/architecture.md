@@ -8,8 +8,8 @@ Nahwa uses selected Rust libraries from dstack and preserves Actrium's own workl
 flowchart TB
   ASP["Loran ASP · assignment and lease"]
   I["Realm Issuer"]
-  C["Signed read-only configuration"]
-  P["Approved ACTR Package origin"]
+  C["Measured Fresh ASP profile and instance metadata"]
+  P["Independently staged signed Service"]
   subgraph V["Verifier trust domain"]
     L["Loran Verifier · default-v1 decision"]
     A["Injected Nahwa Rust appraiser"]
@@ -27,7 +27,7 @@ flowchart TB
     G["OCI Guest · bundled userspace"]
     M["Verified local ZIP64 archive"]
     N -->|"storage enabled and assignment authenticated"| W
-    N -->|"verify cached or fetched archive"| M
+    N -->|"check local availability"| M
     M --> W
     W -->|"read-only admitted model view"| G
     W --> O
@@ -39,7 +39,7 @@ flowchart TB
   D["Exclusive accelerator"]
   C --> B
   ASP --> N
-  P -->|"authorized cache miss"| N
+  P -->|"approved archive"| M
   W <-->|"signed challenges and evidence"| L
   H <--> I
   H -->|"current Actor proof"| W
@@ -58,9 +58,9 @@ The platform may stop the VM, change presented devices or supply stale storage. 
 
 | Responsibility | Nahwa composition | Public Actrium APIs |
 | --- | --- | --- |
-| Deployment | Signed first-boot authorization, broker, protected launcher, verified artifact cache and observed launch checks | `actr-cli`, `asp-agent`, `asp-protocol` and `loran-asp` provide a shared parser, enrollment, placement and lifecycle operations |
+| Deployment | Fresh ASP enrollment and direct approval, broker, protected launcher, verified artifact cache and observed launch checks | `actr-cli`, `asp-agent`, `asp-protocol` and `loran-asp` provide a shared parser, enrollment, placement and lifecycle operations |
 | Package and model | Approved workload manifest, bundled runtime, exact resource selection and read-only publication after admission | `actr-pack` for streaming ZIP64 verification, bounded OCI staging and verified resource ranges |
-| Device | CDI normalization, GPU inventory, private device nodes, signed observation and host-wide lease guard | ASP slot state and fencing generation |
+| Device | CDI normalization, GPU inventory, private device nodes, authenticated ASP observation and host-wide lease guard | ASP slot state and fencing generation |
 | Evidence | TDX and accelerator collection, reference checks and vendor-specific appraisal | `actr-protocol` for canonical binding, evidence framing, possession and signed receipts |
 | Policy | Select the approved provider, roots, references and operating bounds in `nahwa-loran` | Loran's optional compute verifier owns `default-v1`, current state, single-use challenges and signing |
 | Identity and transport | Measured Hyper, runtime admission and controlled Guest IPC | Realm Issuer, Hyper Actor identity and ACLs, authenticated Relay/WebRTC channels and Verifier RPC grants |
@@ -74,12 +74,12 @@ Nahwa builds the Agent, Launcher and slim Hyper Runtime as mutually exclusive pr
 | `crates/nahwa-evidence` and `crates/nahwa-collector` | Bounded framing, exact report bytes, CCEL replay and privileged collection in an isolated child |
 | `crates/nahwa-appraiser` | Typed vendor checks inside Loran Verifier. Vendor executables run with bounded inputs, time and output. |
 | `crates/nahwa-gpu` and `crates/nahwa-integrity` | Local device planning and fencing, model inventory and runtime checks |
-| `crates/nahwa-provision` | Verify the release delegation and signed first-boot seed, authorize optional storage and prepare volatile service units. |
+| `crates/nahwa-provision` | Check the measured profile, register the Agent, verify ASP volume approval and prepare volatile service units. |
 | `bins/actr` with `agent` | Run the unprivileged ASP Agent, verify placement and resolve the Service artifact by digest. |
 | `crates/nahwa-launcher` and `bins/actr` with `launcher` | Run `actr confidential broker` and `actr confidential workload` in separate processes. Check admission, filesystem views, supervisor identity, lifecycle and cleanup. |
 | `nahwa-loran` | Inject the Rust appraiser into the live verifier. Keep Realm signing and appraisal inside the verifier trust domain. |
 | `bins/actr` with `runtime` | The managed Hyper host runs `actr oci managed-relay`. Hyper verifies admission and authorizes each physical RPC channel. |
-| `bins/actr` with `operator` | Workstation-only evidence diagnostics, inventory, approval and recovery. |
+| `bins/actr` with `operator` | Separate evidence diagnostics, inventory, cold spool checks and GPU recovery. |
 | [Actrium OS](../images/actrium-os/README.md) | Ubuntu 24.04, declarative mkosi assembly, [unsigned measured UKI](measured-boot.md), separate OS and Runtime dm-verity, and release qualification |
 
 ## Upstream library boundary
@@ -139,7 +139,7 @@ the following conditions can be enforced.
 
 ## Direct GPU and artifact path
 
-1. The Agent authenticates the assignment and looks up the complete archive SHA-256 in the service cache. On a miss it can fetch the Service from the approved ACTR Package origin with the enrolled CA. The assignment, Loran profile and independent approval must agree on the exact artifact link. Verify the full digest and signature for both paths. The launcher verifies the signed manifest, OCI descriptor, bundled runtime and model inventory. Actrium limits the complete archive to 128 GiB and expanded OCI layers to 256 GiB. The launcher also checks the approved file size and the tighter [resource budgets](rust-migration.md#resource-contract).
+1. The Agent identifies the selected Service artifact by digest. Fresh enrollment does not configure package download credentials. Without a cached artifact or a trusted source, startup fails. The Launcher checks the direct ASP approval, signed manifest, selected dependency lock, OCI descriptor, bundled runtime and model inventory. Actrium limits the complete archive to 128 GiB and expanded OCI layers to 256 GiB. The Launcher also enforces the tighter [resource budgets](rust-migration.md#resource-contract).
 2. The launcher acquires the ASP slot and host-wide device lock. It checks the approved device selection, mode, driver and CDI plan. The supervisor validates effective confinement and exposes the selected private device nodes, cgroup access and authorized driver libraries. Secure ELF execution ignores loader environment overrides. The launcher constructs a read-only, lower-only view of the signed library directory and one root-owned link to the measured cryptographic helper in `/run/driver`. It rejects shadowing, extra entries, unknown layers and writable mounts. The signed image is left untouched. The JIT guard runs before the supervisor with no new privileges and restricts executable mappings. A write-then-execute transition remains possible for compiler output. This per-mapping restriction does not protect against writable aliases of the same storage.
 3. The launcher stages the signed code and userspace, starts the measured Guest and keeps the model view hidden pending `runtime-admission`. FUSE serves only verified archive ranges in a read-only view. Normal publication avoids an extracted duplicate model tree.
 4. Hyper proves possession of the live Service identity. Loran checks the registered state, exact evidence, lease and applicable policy. After admission and an independently checked model and engine, the launcher reports readiness. Each RPC requires current signed authorization bound to the actual channel and admission.
@@ -147,9 +147,9 @@ the following conditions can be enforced.
 
 ## Bootstrap and steady state
 
-The [configuration disk](../images/actrium-os/PROVISIONING.md) is distinct from the OS and optional writable data disk. Without an authorized seed the guest stays offline. `prepare` initializes the approved volume or records storage unavailability offline. `enroll` permits network setup and Agent registration with valid credentials. A missing or unusable volume leaves the Agent with transient state under `/run/actrium/registration`, `storage_bytes=0` and `profiles=[]`. No broker or workload may run. A cold restart needs fresh enrollment material. A user-authorized volume and hardware checks are prerequisites for workload-capable enrollment.
+[Fresh ASP](../images/actrium-os/PROVISIONING.md) uses one measured image and per-instance metadata. Missing input leaves the machine unenrolled. A valid invitation starts the Agent under `/run/actrium/registration` with `storage_bytes=0` and `profiles=[]`. The Broker remains stopped until ASP approves a fresh volume for this pool, boot and Service and activation migrates the Agent's mTLS identity.
 
-Provision independently approved boot and launch references, keys and artifact metadata for the current CVM. The signed deployment pins the archive, policy, references and workload specification. The trusted launcher measures the live execution before claiming readiness. A bootstrap or package check does not authorize RPC.
+The ASP direct approval binds the archive, policy, references and workload specification. The Broker and Launcher check the current operation and revision. The Launcher measures the live execution before claiming readiness. Neither registration nor a package check authorizes RPC.
 
 The launch path has no client placement mode. The Service can complete proof, startup-once admission, and readiness without an online caller. Use the [approval and RPC authorization protocol](serving-sessions.md). The signed AppProfile binds the package graph and explicitly marks the protected target with `measured_rpc: true`. Only the Service archive enters the VM. Hyper authenticates each caller over Noise-encrypted channels and enforces the same-Realm Actor type ACL, approved route, and Tab topology. After startup hardware admission succeeds, live communication and streams are decoupled from Verifier availability or report expiry; the Verifier continues collecting evidence and projecting Discovery assurance (`actr-state`, runtime admission, and baseline status). Standard FFI and RPC replace the separate gateway, peer key, and business-encryption layer. Run any client fixture outside the protected host composition. [Qualification status](qualification.md)
 

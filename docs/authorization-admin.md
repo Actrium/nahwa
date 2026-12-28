@@ -1,81 +1,72 @@
-# Versioned authorization for a dedicated Service
+# Fresh ASP authorization and maintenance
 
-Keep the control authority on storage independent of every Guest, application
-database, deployment and baseline snapshot. Mount the same authority read-only
-inside the ASP and Verifier namespaces at `/var/lib/nahwa-verifier/authority`.
-Only the administrator on the control host may update it. Use a single writer,
-a root-owned, non-symlink directory per canonical Service UUID and no group
-or other write permission anywhere in the path. Protect this volume against
-rollback using the control host's independent recovery policy. Restoring this
-volume together with a Guest or deployment invalidates the rollback guarantee.
+## Establish authority
 
-## Publish and rotate
+1. Use the [measured Fresh ASP profile](../images/actrium-os/PROVISIONING.md)
+   for the fleet. Keep the endpoint and invitation in per-instance metadata.
+2. Register the Agent. Authenticate the pool, boot identity and proposed
+   service volume before approving it through ASP. Activate the fresh
+   volume explicitly. The Agent's mTLS identity must survive the migration.
+3. Authorize the exact [Service assignment](serving-sessions.md#service-approval)
+   through ASP. Each launch needs a matching current start or restart
+   operation. Independently approve the [OS and Runtime baseline](measured-boot.md#provisioning-capable-release-baselines).
+4. Run the compute verifier with the authenticated ASP inputs, measured
+   profile digest, baseline directory and minimum generation. Retain
+   revocation state and generation floors outside the guest rollback domain.
+   Drain the old instance before replacing the assignment. Recheck the
+   deployment and baseline when starting a new verifier.
 
-1. Authenticate the exact Service and pool UUIDs, publisher identity, operator,
-   signed release and deployment, storage identity, app selection and measurements.
-   For each changed document allocate a strictly increasing `generation` between
-   1 and 9007199254740991. Keep `issued_ms` on grants, releases and baseline
-   approvals. It rejects future issuance. Omit `expires_ms` on these five inputs.
-2. Use `provision_media.py issue-grant` for `actrium.storage-grant/2` and
-   `actrium.workload-grant/2`. Bind storage to the SHA-256 of the exact profile
-   bytes in `profile_sha256`, along with rootfs, original service_scope, service,
-   pool, Agent public key, volume and quota. The workload binds the storage
-   envelope, complete signed deployment document bytes and package digest.
-   Use `bundle-grants` with a strictly increasing transport sequence.
-3. Supply canonical ASCII JSON with lexicographically sorted keys, compact
-   separators and one trailing LF. Every pin has fields `generation`, `sha256`
-   and `state` (`active` or `revoked`). In `authority.json` provide `service`,
-   `pool`, `storage`, `workload`, `release` and `deployment`. The last four
-   fields are pins. For storage-only preparation set the last three to null.
-   Use SHA-256 of the complete signed grant envelope bytes for each grant,
-   and the operator commands' `approved_release` and `deployment_sha256` values
-   for release and deployment. The latter are domain-separated signing input
-   digests. The workload grant's `deployment_sha256` instead hashes the raw
-   deployment file. Never derive approval from untrusted staged material.
-4. In a separate `baseline.json` use one pin for the independently approved
-   [baseline](measured-boot.md), including the final LF in the approval digest.
-   Install the two decisions with `scripts/authorization_admin.py SERVICE authority
-   approved-pins.json --initialize` and `scripts/authorization_admin.py SERVICE
-   baseline approved-baseline-pin.json --initialize`. The first installation
-   creates a durable marker. Omit `--initialize` on every update. A missing
-   record is an incident. Recover from an independently verified current
-   checkpoint before permitting any launch.
-5. Stage the corresponding delivery through authenticated ASP management at
-   `PUT /pools/{id}/authorizations`. The provisioning tool performs a new
-   nonce-bound HTTPS check against the signed profile's ASP using only its CA
-   before mounting storage, before activating it and before protected work.
-   For a disk-preserving recovery pass `actrium.pool-resume/1` with
-   `reset_data` false and base64 fields `profile` and `storage`. No invitation,
-   client private key or old workload ticket belongs in that document.
-6. Refresh a stopped, drained placement with a higher generation signed by the
-   same operator. Stage the new baseline independently. Restart the Compute Verifier after replacing its pinned deployment or
-   baseline generation. Its existing guard cannot authorize a replacement.
-   Start only after
-   checking that the controller, worker, application and verifier agree.
+## Maintain the independent OS baseline
+
+On the verifier administration host, prepare root-owned Service UUID
+directories on separate persistent devices under
+`/var/lib/nahwa-verifier/authority` and `/var/lib/nahwa-verifier/floors`.
+Use the [reviewed baseline record](measured-boot.md#provisioning-capable-release-baselines)
+with `generation`, `sha256` and `state` in canonical JSON with a trailing LF.
+
+```sh
+scripts/authorization_admin.py "$SERVICE" baseline "$RECORD" --initialize
+```
+
+Initialize once. For updates, omit `--initialize`. The tool advances the
+independent witness first and rejects rollback or reactivation of a
+revoked generation. After an interrupted update, retry the same record.
+It cannot publish storage, workload, release or deployment grants.
+
+## Maintenance commands
+
+Build the separate [operator executable](evidence-cli.md). Its commands
+cannot issue deployments or compute grants. The Linux commands require an
+authorized host environment with the protected service root available.
+
+| Command under `actr confidential` | Scope |
+| --- | --- |
+| `profile REFERENCE` | Calculate the H20 hardware profile digest. |
+| `evidence inspect`, `evidence verify`, `evidence audit` | Inspect framing, appraise evidence or verify historical signed receipts. |
+| `inventory ROOT` | Measure the installed workload and host and check the launch plan. |
+| `check-spool ROOT POLICY` | Check the selected archive and perform a rootless cold unpack. No launch or model publication. |
+| `recover ROOT LEASE` | Reconcile a stopped, retired GPU operation with ASP. No enrollment or deployment. |
+
+`check-spool` requires a current Broker snapshot and a matching online
+direct approval. Actrium 0.16.0 does not supply this approval before a
+current start or restart or after retirement. The command refuses those
+cases. Keep the root-owned policy JSON private. It pins `pool`, `audience`,
+`policy`, `hardware`, `guest`, `bwrap`, `umoci`, `uid` and `gid`.
+A final online check must still confirm the same operation and revision.
 
 ## Revoke and recover
 
-Submit the full approved pins with the selected state changed to `revoked`.
-Keep that generation and digest for immediate revocation. Restoring authority
-requires a new generation. The control tool serializes changes with a directory
-lock and durably replaces a complete record. The worker caches a successful
-check for at most five seconds. A failed check, inaccessible authority or
-mismatched generation stops new work and triggers teardown. Discovery checks
-fresh authority before signing and limits signed status to 15 seconds.
-GPU leases, challenges, session keys, runtime admission and vendor endorsements
-retain independent expiry and revocation checks. Signed cleanup and reconciliation
-remain available after an authorization is retired. If the device cannot be
-proved idle, leave it quarantined until reconciliation succeeds.
+Retire the deployment through ASP. Stop the workload and Broker before
+manual recovery. Preserve the original private lease file and root-owned
+operation snapshot. The Launcher stores `cleanup-approval.json` beside
+the snapshot before requesting a GPU. It identifies the original assignment
+for cleanup only. A local file cannot grant access or confirm a release.
 
-### Independent version witness
-
-Provision the Service UUID directory in both
-`/var/lib/nahwa-verifier/authority` and `/var/lib/nahwa-verifier/floors`.
-The administrator must place these directories on distinct persistent devices
-in independent recovery domains. Bind both read-only into the ASP and Verifier
-with root ownership, search permission on parent directories and readable
-records. The publication tool locks the witness and advances it first.
-A mismatch, missing record, shared device or interrupted update denies access.
-After an interrupted rotation, rerun the same approved update. Never initialize
-from a Guest or an ASP database. A simultaneous rollback of both devices is
-outside the trust model and requires independent recovery evidence.
+Recovery checks the operation, revision, volume, launcher key and lease.
+ASP must confirm the generation fence over mTLS for that deployment,
+device and owner. The host must independently establish drained cgroups,
+removed private nodes and mounts, and an idle engine. ASP must acknowledge
+release before the Broker records success. Missing state, stale credentials
+or a refused transition leave recovery unconfirmed. Keep the device
+quarantined. The automated Guest-exit path can reconcile only an already
+recorded, locally released candidate. Neither path restores a prior boot.

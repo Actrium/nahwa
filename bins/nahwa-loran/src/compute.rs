@@ -6,11 +6,7 @@ use issuer::{
     signer_client_wrapper::SignerClientWrapper,
 };
 use signer::GrpcClientConfig;
-use std::{
-    fs,
-    os::unix::fs::DirBuilderExt,
-    path::{Path, PathBuf},
-};
+use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 
 pub(super) async fn authority(
     config: &Path,
@@ -67,8 +63,7 @@ use actr_protocol::{
     signed_json,
     verifier::{compute::execution::Deployment, hash_bytes},
 };
-use asp_protocol::{authorization::DirectDeploymentApproval, local::SignedRelease};
-use ed25519_dalek::VerifyingKey;
+use asp_protocol::authorization::DirectDeploymentApproval;
 use loran_asp::store::Store;
 use loran_server::service::http::attestation::{
     live::{self, DeploymentAuthorization, Settings},
@@ -81,7 +76,6 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::{sync::Arc, time::Duration};
 
 mod approved_release;
-use crate::release_baseline::TrustBinding;
 
 #[derive(Deserialize, Serialize)]
 struct Reference {
@@ -148,49 +142,24 @@ fn json<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> Result<T> {
     )?)?)?)
 }
 
-pub(super) async fn serve(
-    config: &Path,
-    dir: &Path,
-    vendor: &Path,
-    operator: Option<&str>,
-    fresh_asp_profile_sha256: Option<&str>,
-    asp_audience: &str,
-    release_baseline: Option<(PathBuf, u64)>,
-    signer_endpoint: &str,
-    asp_store: Option<&Path>,
-    listen_port: u16,
-) -> Result<()> {
+pub(super) async fn serve(args: super::ComputeArgs) -> Result<()> {
+    let dir = &args.approval;
     let root = std::env::current_dir()?;
     let authority_dir = root.parent().context("missing Test service")?;
     ensure!(dir.is_dir(), "unexpected Test service layout");
     let deployment: Deployment = json(dir, "deployment.json")?;
-    let (authorization, trust) = match (operator, fresh_asp_profile_sha256) {
-        (Some(operator), None) => {
-            let operator = VerifyingKey::from_bytes(&hex_bytes(operator)?)?;
-            let signature = read(dir, "deployment.sig")?;
-            deployment.verify(&operator, &signature, actr_protocol::verifier::now_ms())
-                .map_err(anyhow::Error::msg)?;
-            let trust = TrustBinding::Operator(operator);
-            let authorization = DeploymentAuthorization::Operator {
-                operator: Box::new(operator), deployment_signature: signature.as_slice().try_into()?,
-                release: Box::new(json::<SignedRelease>(dir, "approval.json")?),
-            };
-            (authorization, trust)
-        }
-        (None, Some(profile_digest)) => {
-            let profile_sha256 = hex_bytes(profile_digest)?;
-            let approval: DirectDeploymentApproval = json(dir, "direct-approval.json")?;
-            ensure!(
-                approval.deployment == deployment
-                    && profile_sha256 != [0; 32]
-                    && release_baseline.is_some()
-                    && approval.release.audience == asp_audience,
-                "unapproved direct Test deployment"
-            );
-            (DeploymentAuthorization::DirectTest { approval: Box::new(approval), bootstrap_profile_sha256: profile_sha256 },
-             TrustBinding::FreshAsp { profile_sha256 })
-        }
-        _ => anyhow::bail!("select exactly one deployment authority"),
+    let profile_sha256 = hex_bytes(&args.fresh_asp_profile_sha256)?;
+    let approval: DirectDeploymentApproval = json(dir, "direct-approval.json")?;
+    approval.digest().map_err(anyhow::Error::msg)?;
+    ensure!(
+        approval.deployment == deployment
+            && profile_sha256 != [0; 32]
+            && approval.release.audience == args.asp_audience,
+        "unapproved direct Test deployment"
+    );
+    let authorization = DeploymentAuthorization::DirectTest {
+        approval: Box::new(approval),
+        bootstrap_profile_sha256: profile_sha256,
     };
     let reference: Reference = json(dir, "reference.json")?;
     let endorsements: Endorsements = json(dir, "endorsements.json")?;
@@ -199,7 +168,8 @@ pub(super) async fn serve(
         "different measured reference"
     );
     let profile = read(dir, "profile.json")?;
-    let (profiles, public) = authority(config, &deployment.realm, signer_endpoint).await?;
+    let (profiles, public) =
+        authority(&args.config, &deployment.realm, &args.signer_endpoint).await?;
     ensure!(
         deployment.verifier == public,
         "unexpected verifier identity"
@@ -228,23 +198,21 @@ pub(super) async fn serve(
         // NVAT authenticates all three chains, but exposes no OCSP nextUpdate.
         allow_unknown_accelerator_expiry,
     };
-    let baseline = release_baseline
-        .map(|(directory, minimum)| {
-            ensure!(
-                !directory.canonicalize()?.starts_with(dir.canonicalize()?),
-                "the verifier baseline must be independent of the operator deployment"
-            );
-            approved_release::Authority::new(
-                &directory,
-                minimum,
-                trust,
-                &deployment,
-                &reference,
-                &policy,
-            )
-            .map(Arc::new)
-        })
-        .transpose()?;
+    ensure!(
+        !args
+            .release_baseline
+            .canonicalize()?
+            .starts_with(dir.canonicalize()?),
+        "the verifier baseline must be independent of the deployment"
+    );
+    let baseline = Arc::new(approved_release::Authority::new(
+        &args.release_baseline,
+        args.minimum_baseline_generation,
+        profile_sha256,
+        &deployment,
+        &reference,
+        &policy,
+    )?);
     let appraisal = root.join("appraisal");
     match fs::DirBuilder::new().mode(0o700).create(&appraisal) {
         Ok(()) => {}
@@ -254,11 +222,11 @@ pub(super) async fn serve(
     let provider = Arc::new(Hardware::new(
         Config {
             nvattest: PinnedFile {
-                path: vendor.join("bin/nvattest"),
+                path: args.vendor.join("bin/nvattest"),
                 sha256: hex_bytes(&endorsements.cli_sha256)?,
             },
             libnvat: PinnedFile {
-                path: vendor.join("lib/x86_64-linux-gnu/libnvat.so.2"),
+                path: args.vendor.join("lib/x86_64-linux-gnu/libnvat.so.2"),
                 sha256: hex_bytes(&endorsements.lib_sha256)?,
             },
             service_td: Some(hex_bytes(&reference.service_td)?),
@@ -286,13 +254,13 @@ pub(super) async fn serve(
     let identities = pool()
         .connect_with(conn(&authority_dir.join("state/loran.db")).read_only(true))
         .await?;
-    let asp_path = asp_store
-        .map(Path::to_path_buf)
+    let asp_path = args
+        .asp_store
         .unwrap_or_else(|| authority_dir.join("state/asp/asp.sqlite3"));
     ensure!(fs::metadata(&asp_path)?.is_file(), "missing ASP state");
     let asp = Arc::new(Store::open_existing(&asp_path)?);
     let settings = Settings {
-        asp_audience: asp_audience.to_owned(),
+        asp_audience: args.asp_audience,
         deployment,
         authorization,
         profile,
@@ -303,11 +271,8 @@ pub(super) async fn serve(
         identities,
         allow_development_credentials: development,
     };
-    let router = match baseline {
-        Some(authority) => live::router_with_baseline(settings, authority).await?,
-        None => live::router(settings).await?,
-    };
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", listen_port)).await?;
+    let router = live::router_with_baseline(settings, baseline).await?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.listen_port)).await?;
     eprintln!("Test compute authority listening");
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     axum::serve(listener, router)
@@ -321,6 +286,7 @@ pub(super) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn endorsements_accepts_unknown_fields_and_decouples_expiry_from_development() -> Result<()> {

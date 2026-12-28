@@ -2,7 +2,7 @@ use super::*;
 use std::os::unix::fs::symlink;
 use tempfile::tempdir;
 
-fn seed() -> Enrollment {
+pub(super) fn enrollment() -> Enrollment {
     let certificate = [
         "-----BEGIN CERTIFICATE-----",
         "YQ==",
@@ -11,24 +11,16 @@ fn seed() -> Enrollment {
     ]
     .join("\n");
     Enrollment {
-        registration_profile: None,
-        fresh_asp: false,
-        service: Uuid::from_u128(1),
+        registration_profile: [1; 32],
+        service: Uuid::nil(),
         provider: "pool.example".into(),
         port: 8443,
-        ca_pem: certificate,
-        agent_ca_pem: None,
-        package_origin: None,
-        package_ca_pem: None,
-        operator: hex::encode(
-            ed25519_dalek::SigningKey::from_bytes(&Sha256::digest(b"synthetic operator").into())
-                .verifying_key()
-                .to_bytes(),
-        ),
+        ca_pem: certificate.clone(),
+        agent_ca_pem: certificate,
         invitation: Some("cd".repeat(32)),
         cpu_millis: 1000,
         memory_bytes: 1 << 30,
-        storage_bytes: 2 << 30,
+        storage_bytes: 0,
         tools: TOOLS
             .iter()
             .enumerate()
@@ -39,24 +31,27 @@ fn seed() -> Enrollment {
 
 #[test]
 fn config_is_scoped_and_contains_no_invitation() -> Result<()> {
-    let seed = seed();
-    seed.validate()?;
-    let config = seed.config(&seed.root());
+    let mut binding = enrollment();
+    let invitation = binding.invitation.take().unwrap();
+    binding.service = Uuid::from_u128(1);
+    binding.storage_bytes = 2 << 30;
+    binding.validate()?;
+    let config = binding.config(&binding.root());
     let cfg: toml::Value = toml::from_str(&config)?;
     assert_eq!(cfg["state"].as_str(), Some("/var/lib/asp-agent"));
     assert_eq!(cfg["capacity"]["backend"].as_str(), Some("vm"));
     assert_eq!(cfg["asp_url"].as_str(), Some("https://pool.example:8443/"));
     assert_eq!(cfg["invitation_file"].as_str(), Some(INVITE));
-    assert!(!config.contains(seed.invitation.as_ref().unwrap()));
-    let socket = seed.root().join(format!(
+    assert!(!config.contains(&invitation));
+    let socket = binding.root().join(format!(
         "run-{}/hyper/state/control.sock",
-        seed.service.simple()
+        binding.service.simple()
     ));
     assert!(socket.as_os_str().len() < 108);
-    let oci: toml::Value = toml::from_str(&seed.oci())?;
+    let oci: toml::Value = toml::from_str(&binding.oci())?;
     assert_eq!(
         oci["bubblewrap"].as_str(),
-        Some(seed.root().join("tools/bwrap").to_str().unwrap())
+        Some(binding.root().join("tools/bwrap").to_str().unwrap())
     );
     Ok(())
 }
@@ -75,23 +70,23 @@ fn refuses_redirects_duplicate_roles_and_unreviewed_tools() {
         "123.456",
         "123.0x7f",
     ] {
-        let mut s = seed();
+        let mut s = enrollment();
         s.provider = host.into();
         assert!(s.validate().is_err());
     }
-    let mut s = seed();
+    let mut s = enrollment();
     s.invitation = Some("0".repeat(64));
     assert!(s.validate().is_err());
-    let mut s = seed();
+    let mut s = enrollment();
     s.tools.remove("agent/actr");
     assert!(s.validate().is_err());
     s.tools.insert("../actr".into(), "ab".repeat(32));
     assert!(s.validate().is_err());
-    let mut s = seed();
+    let mut s = enrollment();
     s.tools
         .insert("launcher/actr".into(), s.tools["agent/actr"].clone());
     assert!(s.validate().is_err());
-    let mut s = seed();
+    let mut s = enrollment();
     s.ca_pem.push_str("unexpected\n");
     assert!(s.validate().is_err());
 }
@@ -116,52 +111,31 @@ fn no_follow_no_clobber_and_no_permission_repair() -> Result<()> {
 }
 
 #[test]
-fn recovery_preserves_only_the_approved_identity() -> Result<()> {
-    let mut e = seed();
+fn registration_and_volume_activation_are_distinct() -> Result<()> {
+    let mut e = enrollment();
+    e.validate()?;
     let binding = e.binding()?;
-    e.invitation = None;
-    e.tools.insert("actr".to_string(), "df".repeat(32));
-    assert_eq!(e.binding()?, binding);
-    e.validate()?;
-    e.port = 18443;
-    assert_ne!(e.binding()?, binding);
-    e.validate()?;
     e.port = 18453;
-    assert_ne!(e.binding()?, binding);
-    e.validate()?;
+    assert_ne!(binding, e.binding()?);
     e.port = 8443;
-    e.service = Uuid::from_u128(2);
-    assert_ne!(e.binding()?, binding);
-    e.service = Uuid::nil();
+    e.storage_bytes = 4096;
     assert!(e.validate().is_err());
-    // The authenticated input gate must reject this before inspecting host
-    // state, including when the test runner happens to have elevated access.
-    let volume = serde_json::from_value(serde_json::json!({
-        "filesystem_uuid": Uuid::from_u128(1),
-        "partition_uuid": Uuid::from_u128(2),
-        "minimum_bytes": 8192,
-        "free_bytes": 4096,
-    }))?;
-    for result in [
-        prepare(&e, &volume),
-        activate(&e, &volume),
-        prepare_limited(&e),
-        activate_limited(&e),
-    ] {
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "invalid enrollment material"
-        );
-    }
     e.service = Uuid::from_u128(1);
-    e.operator = format!("01{}", "00".repeat(31));
+    assert!(e.validate().is_err());
+    e.invitation = None;
+    e.registration_profile = [2; 32];
+    e.validate()?;
+    assert_ne!(binding, e.binding()?);
+    assert!(prepare_limited(&e).is_err());
+    e.registration_profile = [0; 32];
     assert!(e.validate().is_err());
     Ok(())
 }
 
 #[test]
 fn no_unresolved_directives_or_duplicate_pins() -> Result<()> {
-    let e = seed();
+    let mut e = enrollment();
+    e.service = Uuid::from_u128(1);
     let template = "ExecStart=@ROOT@/linux/actr --service @SERVICE_UUID@";
     assert_eq!(
         agent::render(template, &e)?,
@@ -176,8 +150,6 @@ fn no_unresolved_directives_or_duplicate_pins() -> Result<()> {
     }
     let mut de = serde_json::Deserializer::from_str(r#"{"x":"A","x":"B"}"#);
     assert!(tool_pins(&mut de).is_err());
-    let mut de = serde_json::Deserializer::from_str(r#""00000000000000000000000000000001""#);
-    assert!(service_id(&mut de).is_err());
     Ok(())
 }
 
@@ -209,12 +181,9 @@ fn rejects_untrusted_or_redirected_state_before_loading_credentials() -> Result<
 
 #[test]
 fn registration_only_never_advertises_a_workload_or_data_volume() -> Result<()> {
-    let mut e = seed();
-    e.package_origin = Some("https://packages.example".into());
-    e.package_ca_pem = Some(e.ca_pem.clone());
-    for budget in [0, 1 << 32] {
-        e.storage_bytes = budget;
-        e.validate()?;
+    let e = enrollment();
+    e.validate()?;
+    {
         let raw = e.config(Path::new(LIMITED));
         let cfg: toml::Value = toml::from_str(&raw)?;
         assert!(!raw.contains("/data"));
@@ -240,52 +209,5 @@ fn registration_only_never_advertises_a_workload_or_data_volume() -> Result<()> 
     ] {
         assert!(agent::registration_template(&bad).is_err());
     }
-    Ok(())
-}
-
-#[test]
-fn source_is_an_explicit_origin_and_single_paired_ca() -> Result<()> {
-    let mut e = seed();
-    e.validate()?;
-    e.package_ca_pem = Some(e.ca_pem.clone());
-    assert!(e.validate().is_err());
-    for origin in [
-        "https://packages.example",
-        "https://packages.example:65535",
-        "https://mirror-1.pool.example:1",
-    ] {
-        e.package_origin = Some(origin.into());
-        e.validate()?;
-    }
-    e.package_ca_pem = None;
-    assert!(e.validate().is_err());
-    e.package_ca_pem = Some(e.ca_pem.repeat(2));
-    assert!(e.validate().is_err());
-    e.package_ca_pem = Some(e.ca_pem.clone());
-    for origin in [
-        "",
-        "http://pool.example",
-        "https://credentials@pool.example",
-        "https://pool.example/",
-        "https://pool.example:443",
-        "https://pool.example:+42",
-        "https://pool.example:00",
-        "https://pool.example:044",
-        "https://pool.example:65536",
-        "https://pool.example#frag",
-        "https://pool.example?q",
-        "https://POOL.example",
-        "https://a..b",
-        "https://host",
-        "https://[::1]",
-        "https://123.0x12",
-        "https://pool.example:",
-        "https://pool.example\n",
-    ] {
-        e.package_origin = Some(origin.into());
-        assert!(e.validate().is_err());
-    }
-    let mut de = serde_json::Deserializer::from_str("null");
-    assert!(present(&mut de).is_err());
     Ok(())
 }

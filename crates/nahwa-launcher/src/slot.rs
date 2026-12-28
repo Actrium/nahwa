@@ -1,4 +1,4 @@
-//! Keep the signed ASP grant and host lock together through teardown.
+//! Keep the authenticated ASP lease and host lock together through teardown.
 //! Dropping a live slot leaves durable quarantine until explicit cleanup.
 use crate::authority::{AcceleratorAction, Cleanup, Client};
 use anyhow::{Context, Result, anyhow, ensure};

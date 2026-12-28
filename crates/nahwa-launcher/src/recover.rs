@@ -4,14 +4,10 @@ use crate::{
     authority::{AcceleratorAction, Cleanup, Client},
     control, slot,
 };
-use actr_protocol::{
-    signed_json,
-    verifier::{compute::execution::Deployment, now_ms},
-};
+use actr_protocol::{signed_json, verifier::compute::execution::Deployment};
 use anyhow::{Context, Result, ensure};
 use asp_protocol::accelerator::Lease;
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use nahwa_evidence::hex_bytes;
 use nahwa_gpu::Assignment;
 use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt, path::Path};
 
@@ -81,25 +77,10 @@ fn drained(root: &Path, lease: &Lease) -> Result<()> {
     slot::idle().map(drop)
 }
 
-fn approved(root: &Path, service: uuid::Uuid, lease: &Lease) -> Result<Deployment> {
+fn recovery_scope(root: &Path, service: uuid::Uuid, lease: &Lease) -> Result<(Deployment, Client)> {
     lease.validate()?;
-    let ctrl = root.join("control");
-    let folder = ctrl.join("release");
-    let account = signed_json::parse(&private(&ctrl.join("accounts.json"), 4096)?)?;
-    let key = VerifyingKey::from_bytes(&hex_bytes(
-        account["operator"].as_str().context("operator pin")?,
-    )?)?;
-    let approved: Deployment = serde_json::from_value(signed_json::parse(&private(
-        &folder.join("deployment.json"),
-        65536,
-    )?)?)?;
-    approved
-        .verify(
-            &key,
-            &private(&folder.join("deployment.sig"), 64)?,
-            now_ms(),
-        )
-        .map_err(anyhow::Error::msg)?;
+    let (approval, asp) = control::cleanup_input(root, &lease.owner)?;
+    let approved = approval.deployment;
     ensure!(
         approved.service == service
             && lease.owner.service_id == service
@@ -107,7 +88,20 @@ fn approved(root: &Path, service: uuid::Uuid, lease: &Lease) -> Result<Deploymen
             && lease.owner.release_digest == approved.archive,
         "unrelated assignment"
     );
-    Ok(approved)
+    let secret = SigningKey::from_bytes(
+        private(&root.join("control/launcher.key"), 32)?
+            .as_slice()
+            .try_into()?,
+    );
+    ensure!(
+        secret.verifying_key().as_bytes() == &approved.launcher,
+        "wrong principal"
+    );
+    let profile = asp
+        .realm_profile
+        .context("missing ASP deployment profile")?;
+    let client = Client::from_profile(&approved, profile.as_bytes(), secret)?;
+    Ok((approved, client))
 }
 
 fn assignment(approved: &Deployment, lease: &Lease) -> Result<Assignment> {
@@ -119,46 +113,12 @@ fn assignment(approved: &Deployment, lease: &Lease) -> Result<Assignment> {
     })
 }
 
-/// Lock the stopped broker and the matching, already drained device. This
-/// never performs reconciliation or converts a quarantine into a release.
-pub async fn maintenance(root: &Path, lease: &Lease) -> Result<impl Send + use<>> {
-    lease.validate()?;
-    let broker = control::maintenance_lock(root, &lease.owner).await?;
-    let old = approved(root, lease.owner.service_id, lease)?;
-    let slot = assignment(&old, lease)?;
-    let worker = root.to_owned();
-    let retired = *lease;
-    let device = tokio::task::spawn_blocking(move || -> Result<_> {
-        let guard = slot.maintenance(retired.generation)?;
-        drained(&worker, &retired)?;
-        Ok(guard)
-    })
-    .await??;
-    ensure!(
-        control::offline_service(root).await? == old.service,
-        "service changed during maintenance"
-    );
-    Ok((device, broker))
-}
-
 pub async fn reconcile(root: &Path, lease_file: &Path) -> Result<()> {
     let service = control::offline_service(root).await?;
     let lease: Lease = serde_json::from_value(signed_json::parse(&private(lease_file, 16384)?)?)?;
     let _broker = control::maintenance_lock(root, &lease.owner).await?;
-    let approved = approved(root, service, &lease)?;
-    let ctrl = root.join("control");
-    let secret = SigningKey::from_bytes(
-        private(&ctrl.join("launcher.key"), 32)?
-            .as_slice()
-            .try_into()?,
-    );
-    ensure!(
-        secret.verifying_key().as_bytes() == &approved.launcher,
-        "wrong principal"
-    );
+    let (approved, client) = recovery_scope(root, service, &lease)?;
     let assignment = assignment(&approved, &lease)?;
-    let profile = private(&ctrl.join("release/profile.json"), 512 * 1024)?;
-    let client = Client::from_profile(&approved, &profile, secret)?;
     let (revoked, lease) = client
         .accelerator(&assignment, AcceleratorAction::FenceGeneration(lease))
         .await?;
@@ -191,20 +151,8 @@ pub async fn reconcile(root: &Path, lease_file: &Path) -> Result<()> {
 pub(crate) async fn reconcile_automatic(root: &Path, lease: Lease) -> Result<()> {
     control::require_pending_recovery(root, &lease)?;
     let service = control::offline_service(root).await?;
-    let approved = approved(root, service, &lease)?;
-    let ctrl = root.join("control");
-    let secret = SigningKey::from_bytes(
-        private(&ctrl.join("launcher.key"), 32)?
-            .as_slice()
-            .try_into()?,
-    );
-    ensure!(
-        secret.verifying_key().as_bytes() == &approved.launcher,
-        "wrong principal"
-    );
+    let (approved, client) = recovery_scope(root, service, &lease)?;
     let assignment = assignment(&approved, &lease)?;
-    let profile = private(&ctrl.join("release/profile.json"), 512 * 1024)?;
-    let client = Client::from_profile(&approved, &profile, secret)?;
     client
         .accelerator(&assignment, AcceleratorAction::Revoke(lease))
         .await?;

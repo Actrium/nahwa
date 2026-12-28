@@ -35,7 +35,7 @@ for unit in actrium-check.service actrium-h20.service actrium-provision.service;
 done
 [[ -s /run/actrium/provision.state && ! -L /run/actrium/provision.state ]] || fail "provisioning status"
 [[ -x /usr/sbin/blkid && -x /usr/sbin/veritysetup ]] || fail "block device tools"
-for tool in systemctl systemd-run nsenter timeout ip mount umount unshare findmnt mktemp \
+for tool in systemctl systemd-run nsenter timeout udevadm ip mount umount unshare findmnt mktemp \
     bwrap umoci nvidia-smi timedatectl networkctl lsblk systemd-analyze openssl setpriv; do
     [[ -x /usr/bin/$tool ]] || fail "missing launcher tool"
 done

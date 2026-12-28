@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish operator-approved version floors on the independent authority host."""
+"""Publish OS baseline version floors on the independent authority host."""
 import argparse
 import fcntl
 import json
@@ -12,7 +12,6 @@ from pathlib import Path
 
 ROOT = Path("/var/lib/nahwa-verifier/authority")
 FLOORS = ROOT.parent / "floors"
-PARTS = ("storage", "workload", "release", "deployment")
 
 
 def require(ok):
@@ -33,22 +32,12 @@ def version(record):
             and int(record["sha256"], 16) != 0 and record["state"] in ("active", "revoked"))
 
 
-def validate(service, name, doc):
-    if name == "baseline":
-        version(doc)
-        return
-    require(name == "authority" and type(doc) is dict and set(doc) == {"service", "pool", *PARTS})
-    require(doc["service"] == service and doc["storage"] is not None)
-    identifier(doc["pool"])
-    for key in PARTS:
-        if doc[key] is not None:
-            version(doc[key])
+def validate(name, doc):
+    require(name == "baseline")
+    version(doc)
 
 
 def advance(old, new):
-    if old is None:
-        return
-    require(new is not None)
     if new["generation"] == old["generation"]:
         require(new["sha256"] == old["sha256"]
                 and (old["state"] == "active" or new["state"] == "revoked"))
@@ -69,7 +58,7 @@ def canonical(document):
 
 def apply(root, service, name, document, *, initialize=False):
     identifier(service)
-    validate(service, name, document)
+    validate(name, document)
     root = Path(root)
     folder = root / service
     require(root.is_absolute() and folder.resolve(strict=True) == folder)
@@ -91,14 +80,9 @@ def apply(root, service, name, document, *, initialize=False):
             secure(target, False)
             raw = target.read_bytes()
             previous = json.loads(raw)
-            validate(service, name, previous)
+            validate(name, previous)
             require(raw == canonical(previous))
-            if name == "baseline":
-                advance(previous, document)
-            else:
-                require(previous["pool"] == document["pool"])
-                for key in PARTS:
-                    advance(previous[key], document[key])
+            advance(previous, document)
             if previous == document:
                 return
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
@@ -115,7 +99,7 @@ def apply(root, service, name, document, *, initialize=False):
 def publish(root, floors, service, name, document, *, initialize=False):
     """Update the independent witness first. An interrupted update denies use."""
     identifier(service)
-    validate(service, name, document)
+    validate(name, document)
     for base in (root, floors):
         secure(base, True)
         secure(base / service, True)
@@ -141,7 +125,7 @@ def publish(root, floors, service, name, document, *, initialize=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("service")
-    parser.add_argument("name", choices=["authority", "baseline"])
+    parser.add_argument("name", choices=["baseline"])
     parser.add_argument("document", type=Path)
     parser.add_argument("--initialize", action="store_true")
     args = parser.parse_args()

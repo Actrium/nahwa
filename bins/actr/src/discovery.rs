@@ -1,4 +1,4 @@
-//! Restrict runtime endpoints to the operator-approved application origin.
+//! Restrict runtime endpoints to the approved application origin.
 //! Hyper performs discovery and signature verification.
 use anyhow::{Result, ensure};
 use reqwest::Url;

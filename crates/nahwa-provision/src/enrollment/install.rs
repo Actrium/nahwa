@@ -245,23 +245,6 @@ pub(super) fn identity(name: &str) -> Result<Owner> {
     Ok((uid, gid))
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn refresh_tools(e: &Enrollment) -> Result<()> {
-    let root = e.root();
-    let base = root.join("tools");
-    let backup = root.join(format!("tools-before-{}", crate::boot::root_hash()?));
-    if !exists(&backup)? {
-        directory(&base, ROOT, 0o755, false)?;
-        fs::rename(&base, &backup)?;
-        File::open(&root)?.sync_all()?;
-    }
-    directory(&backup, ROOT, 0o755, false)?;
-    directory(&base, ROOT, 0o755, true)?;
-    tools(e, identity("asp-agent")?, identity("asp-launcher")?, true)?;
-    let cdi = read(&backup.join("cdi.json"), ROOT, 0o600, 65536)?;
-    exact(&base.join("cdi.json"), &cdi, 0o600, 0, true)
-}
-
 fn tools(e: &Enrollment, agent: Owner, unpack: Owner, create: bool) -> Result<()> {
     let root = e.root();
     let base = root.join("tools");
@@ -281,7 +264,7 @@ fn tools(e: &Enrollment, agent: Owner, unpack: Owner, create: bool) -> Result<()
     }
 
     // Always compare both copies with the signed pin, even on re-entry.
-    // A new seed alone cannot authorize an executable absent from this OS.
+    // The registration input cannot authorize an executable absent from this OS.
     for (name, source) in TOOLS {
         let dst = if name == NVAT {
             base.join(name).with_file_name("libnvat.so.2.1.0")
@@ -380,43 +363,13 @@ fn unbound(root: &Path, owner: Owner) -> Result<bool> {
     Ok(true)
 }
 
-fn check_initial_leases(leases: &Path, verified_external_leases: bool) -> Result<()> {
-    ensure!(
-        exists(leases)? == verified_external_leases,
-        "first enrollment lease directory differs from the approved volume layout"
-    );
-    Ok(())
-}
-
-pub(super) fn materialize(
-    e: &Enrollment,
-    initialize: bool,
-    verified_external_leases: bool,
-) -> Result<()> {
-    materialize_inner(e, initialize, verified_external_leases, false)
-}
-
-// This creates only the fixed Service root after the caller has authorized
-// the actual volume. It does not move credentials, start the Agent, or seal
-// an enrollment. Promotion must validate the complete identity first.
-pub(super) fn prepare_promotion(e: &Enrollment, verified_external_leases: bool) -> Result<()> {
+// The caller verified this boot's ASP approval and mounted the dedicated partition.
+pub(super) fn prepare_promotion(e: &Enrollment) -> Result<()> {
     e.validate()?;
     ensure!(
-        e.invitation.is_none()
-            && (e.registration_profile.is_none() || e.fresh_asp)
-            && !e.service.is_nil()
-            && e.storage_bytes > 0,
+        !e.service.is_nil() && e.storage_bytes > 0 && e.invitation.is_none(),
         "invalid promotion enrollment"
     );
-    materialize_inner(e, true, verified_external_leases, true)
-}
-
-fn materialize_inner(
-    e: &Enrollment,
-    initialize: bool,
-    verified_external_leases: bool,
-    promotion: bool,
-) -> Result<()> {
     let root = e.root();
     let agent = identity("asp-agent")?;
     let hyper = identity("asp-service")?;
@@ -442,23 +395,16 @@ fn materialize_inner(
     let leases = Path::new("/data/nahwa-device-leases");
     let fresh = unbound(&root, ROOT)?;
     if fresh {
-        ensure!(
-            initialize && (e.invitation.is_some() || promotion),
-            "missing first enrollment"
-        );
-        check_initial_leases(leases, verified_external_leases)?;
+        ensure!(!exists(leases)?, "unexpected existing lease directory");
     }
     directory(&root, ROOT, 0o711, fresh)?;
     let identity = e.binding()?;
     exact(&root.join(".enrollment"), &identity, 0o600, 0, fresh)?;
     let seal = root.join(".prepared");
-    let create = initialize && (e.invitation.is_some() || promotion) && !exists(&seal)?;
-    // The signed whole-device mount already pinned the host lease inode.
-    // Keep it intact, including durable generations and quarantine state.
-    directory(leases, ROOT, 0o700, create && !verified_external_leases)?;
+    let create = !exists(&seal)?;
+    directory(leases, ROOT, 0o700, create)?;
     for d in [
         "control",
-        "control/release",
         "control/service-client",
         "home",
         "server-tmp",
@@ -470,7 +416,6 @@ fn materialize_inner(
     directory(&root.join("tools"), ROOT, 0o755, create)?;
     directory(&root.join("actor-state"), hyper, 0o700, create)?;
     let ids = serde_json::to_vec(&serde_json::json!({
-        "operator":e.operator,
         "guest_uid":guest.0,"guest_gid":guest.1,
         "hyper_uid":hyper.0,"hyper_gid":hyper.1,
         "unpack_uid":unpack.0,"unpack_gid":unpack.1,
@@ -492,12 +437,8 @@ fn materialize_inner(
         create,
     )?;
     tools(e, agent, unpack, create)?;
-    agent_files(e, &root, agent, create, !promotion || !create)?;
-    if promotion && create {
-        Ok(())
-    } else {
-        exact(&seal, &identity, 0o600, 0, create)
-    }
+    // Credential migration writes the seal only after verifying the issued identity.
+    agent_files(e, &root, agent, create, !create)
 }
 
 fn agent_files(
@@ -511,14 +452,7 @@ fn agent_files(
     for (name, bytes) in [
         ("agent/provider", e.provider.as_bytes().to_vec()),
         ("agent/asp-ca.pem", e.ca_pem.as_bytes().to_vec()),
-        (
-            "control/agent-ca.pem",
-            e.agent_ca_pem
-                .as_ref()
-                .unwrap_or(&e.ca_pem)
-                .as_bytes()
-                .to_vec(),
-        ),
+        ("control/agent-ca.pem", e.agent_ca_pem.as_bytes().to_vec()),
         ("agent/config.toml", e.config(root).into_bytes()),
     ] {
         let (mode, gid) = if name.starts_with("agent/") {
@@ -528,18 +462,8 @@ fn agent_files(
         };
         exact(&root.join(name), &bytes, mode, gid, create)?;
     }
-    for (name, value) in [
-        ("agent/package-origin", &e.package_origin),
-        ("agent/package-ca.pem", &e.package_ca_pem),
-    ] {
-        let path = root.join(name);
-        if root != Path::new(LIMITED)
-            && let Some(value) = value
-        {
-            exact(&path, value.as_bytes(), 0o640, agent.1, create)?;
-        } else {
-            ensure!(!exists(&path)?, "unapproved package source");
-        }
+    for name in ["agent/package-origin", "agent/package-ca.pem"] {
+        ensure!(!exists(&root.join(name))?, "unapproved package source");
     }
     if verify_credentials {
         agent::credentials(root, agent, e.invitation.is_some())?;
@@ -595,57 +519,11 @@ mod tests {
 
     #[test]
     fn promotion_rejects_registration_invitations_and_zero_storage_before_io() -> Result<()> {
-        let tools: BTreeMap<String, String> = TOOLS
-            .iter()
-            .enumerate()
-            .map(|(index, (name, _))| (name.to_string(), format!("{:064x}", index + 1)))
-            .collect();
-        let mut enrollment: Enrollment = serde_json::from_value(serde_json::json!({
-            "service": Uuid::from_u128(1).to_string(),
-            "operator": hex::encode(
-                ed25519_dalek::SigningKey::from_bytes(&[7; 32])
-                    .verifying_key()
-                    .to_bytes()
-            ),
-            "invitation": "ab".repeat(32),
-            "provider": "pool.example",
-            "port": 8443,
-            "ca_pem": "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n",
-            "agent_ca_pem": null,
-            "cpu_millis": 1,
-            "memory_bytes": 1,
-            "storage_bytes": 1,
-            "tools": tools
-        }))?;
-        assert_eq!(
-            prepare_promotion(&enrollment, false)
-                .unwrap_err()
-                .to_string(),
-            "invalid promotion enrollment"
-        );
-        enrollment.invitation = None;
-        enrollment.storage_bytes = 0;
-        assert_eq!(
-            prepare_promotion(&enrollment, false)
-                .unwrap_err()
-                .to_string(),
-            "invalid promotion enrollment"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn first_enrollment_preserves_only_the_authorized_external_lease_directory() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let leases = temp.path().join("leases");
-        check_initial_leases(&leases, false)?;
-        assert!(check_initial_leases(&leases, true).is_err());
-        fs::create_dir(&leases)?;
-        let previous = leases.join("generation");
-        fs::write(&previous, b"preserve generation")?;
-        check_initial_leases(&leases, true)?;
-        assert!(check_initial_leases(&leases, false).is_err());
-        assert_eq!(fs::read(&previous)?, b"preserve generation");
+        let mut e = super::super::tests::enrollment();
+        assert!(prepare_promotion(&e).is_err());
+        e.invitation = None;
+        e.service = Uuid::from_u128(1);
+        assert!(prepare_promotion(&e).is_err());
         Ok(())
     }
 

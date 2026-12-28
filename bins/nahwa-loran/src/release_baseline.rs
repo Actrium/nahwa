@@ -15,19 +15,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Chosen by independent verifier configuration, never by the release itself.
-#[derive(Clone, Copy)]
-pub(super) enum TrustBinding {
-    Operator(VerifyingKey),
-    FreshAsp { profile_sha256: [u8; 32] },
-}
-
 /// Values obtained from the authenticated deployment and independently
 /// approved reference. The generation floor must survive verifier restarts.
 pub(super) struct Expected {
     pub reference_sha256: [u8; 32],
     pub inventory_sha256: [u8; 32],
-    pub trust: TrustBinding,
+    pub profile_sha256: [u8; 32],
     /// UKI, kernel, load options, and initrd, in this order.
     pub boot_pins: [[u8; 48]; 4],
     pub minimum_generation: u64,
@@ -110,6 +103,7 @@ struct Attestation {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProvisionTrust {
     format: String,
     asp_profile_sha256: String,
@@ -279,7 +273,10 @@ impl BaselinePolicy {
             }
             ensure!(
                 floor_file.canonicalize()?
-                    != self.authority_directory.join("baseline.json").canonicalize()?,
+                    != self
+                        .authority_directory
+                        .join("baseline.json")
+                        .canonicalize()?,
                 "floor baseline file must be distinct from authority baseline file"
             );
             ensure!(
@@ -299,10 +296,7 @@ impl BaselinePolicy {
             expected.minimum_generation > 0
                 && expected.reference_sha256 != [0; 32]
                 && expected.inventory_sha256 != [0; 32]
-                && match expected.trust {
-                    TrustBinding::Operator(operator) => !operator.is_weak(),
-                    TrustBinding::FreshAsp { profile_sha256 } => profile_sha256 != [0; 32],
-                }
+                && expected.profile_sha256 != [0; 32]
                 && expected.boot_pins.iter().all(|pin| *pin != [0; 48]),
             "missing independent approval"
         );
@@ -345,10 +339,6 @@ impl BaselinePolicy {
         let release_key = VerifyingKey::from_bytes(&digest::<32>(encoded)?)?;
         ensure!(
             !release_key.is_weak()
-                && match expected.trust {
-                    TrustBinding::Operator(operator) => release_key != operator,
-                    TrustBinding::FreshAsp { .. } => true,
-                }
                 && hash_bytes(release_key.as_bytes())
                     == digest::<32>(&approval.release_key_sha256)?,
             "unapproved OS release key"
@@ -403,20 +393,13 @@ impl BaselinePolicy {
             hash_bytes(&manifest) == manifest_sha256,
             "unapproved provision trust manifest"
         );
-        let tools = match expected.trust {
-            TrustBinding::Operator(_) => {
-                anyhow::bail!("legacy operator provision trust is no longer supported");
-            }
-            TrustBinding::FreshAsp { profile_sha256 } => {
-                let trust: ProvisionTrust = canonical(&manifest)?;
-                ensure!(
-                    trust.format == "nahwa.provision-trust/1"
-                        && digest::<32>(&trust.asp_profile_sha256)? == profile_sha256,
-                    "unapproved fresh ASP profile"
-                );
-                trust.tools
-            }
-        };
+        let trust: ProvisionTrust = canonical(&manifest)?;
+        ensure!(
+            trust.format == "nahwa.provision-trust/1"
+                && digest::<32>(&trust.asp_profile_sha256)? == expected.profile_sha256,
+            "unapproved fresh ASP profile"
+        );
+        let tools = trust.tools;
         ensure!(
             tools.get("actr") == Some(&att.runtime_binary_sha256),
             "runtime executable differs from the signed OS release"
@@ -620,7 +603,7 @@ mod tests {
                 expected: Expected {
                     reference_sha256: reference,
                     inventory_sha256,
-                    trust: TrustBinding::FreshAsp { profile_sha256 },
+                    profile_sha256,
                     boot_pins: boots,
                     minimum_generation: 1,
                 },
@@ -721,16 +704,20 @@ mod tests {
                 )?,
                 3 => f.expected.boot_pins[2][0] ^= 1,
                 4 => f.expected.reference_sha256[0] ^= 1,
-                5 => {
-                    f.expected.trust = TrustBinding::FreshAsp {
-                        profile_sha256: [25; 32],
-                    }
-                }
+                5 => f.expected.profile_sha256 = [25; 32],
                 6 => f.expected.inventory_sha256[0] ^= 1,
                 _ => unreachable!(),
             }
             assert!(f.check().is_err(), "change {change}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_mixed_provisioning_trust() -> Result<()> {
+        let mut f = Fixture::new()?;
+        f.manifest["operator"] = json!(pin("operator"));
+        assert!(canonical::<ProvisionTrust>(&encoded(&f.manifest)).is_err());
         Ok(())
     }
 

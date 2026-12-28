@@ -15,9 +15,9 @@ and its expected manifest digest before switching to systemd.
 `ACTRIUM_VERITY_OK` identifies this transition. A second marker,
 `ACTRIUM_OS_READY prerelease admission=none`, indicates the image's
 local checks completed. The root-only `nahwa-provision boot` service
-then examines read-only configuration media. With no media, expect
+then queries the configured metadata service. Without input, expect
 `ACTRIUM_PROVISIONED state=unenrolled network=off`. See the
-[configuration disk procedure](../PROVISIONING.md) before first use.
+[Fresh ASP procedure](../PROVISIONING.md) before first use.
 None of the local markers establishes workload admission.
 
 ## Build on a Linux worker
@@ -174,7 +174,7 @@ alone has no effect on Loran policy.
 
 The one-command path drops the host identity with `setpriv` and runs
 QEMU TCG in an isolated namespace with no capabilities, supplementary
-groups or network access. Each boot uses `-nic none`, private firmware
+groups or external network access. Baseline boots use `-nic none`, private firmware
 variables and a disposable OS snapshot. The harness reads serial output
 and uses a private QMP socket for ACPI shutdown. It has no login,
 forwarded port or option for a host data disk.
@@ -184,23 +184,13 @@ forwarded port or option for a host data disk.
 | Build and verify | Two UEFI starts on NVMe and VirtIO | Confirm verity, local readiness and an unenrolled, offline boot. |
 | Build and verify | Five UEFI rejection cases | Reject a damaged root, Runtime or Runtime hash tree, a missing Runtime partition and a duplicate root label. |
 | Build and verify | Four embedded UKI fault cases | Reject an incorrect digest, offset, repeated parameter or invalid Runtime signature at the expected layer. |
-| Build only | One restart scenario spanning two UEFI starts | `prepared` on a new synthetic volume, then `resumed` on the same data and configuration disks. |
-| Build only | Four authorization failures | Reject a changed signature, expired grant, wrong signing authority or wrong OS root. Require `denied` and networking off. |
-| Build only | Six storage cases | A missing disk, a null volume authorization, an unformatted disk, insufficient space, a changed volume identity and unrelated existing data must all yield `prepared-storage-offline`. |
+| Build with metadata constants | Five token-protected metadata cases | Missing and empty data leave the guest unenrolled. Legacy envelopes, invalid invitations and token refusal must produce `denied` at the expected phase with networking off. |
 
-Both paths run **11 baseline boots**. A new build adds **12 UEFI
-starts across 11 scenarios** in [the provisioning suite](provision_probe.py).
-For attached disks that
-must remain untouched, check zero QMP writes and discards, unchanged
-disk bytes and unchanged metadata. The fixture helper
-uses the authenticated disk readback and signed inputs to derive 11 service
-tool digests. On the builder it signs synthetic, offline `prepare` media
-with an ephemeral delegated operator, generates a temporary CA and creates
-single-partition ext4 test disks in ordinary sparse files. No private key
-enters the sandbox. The probe sees read-only configuration media and,
-when a data disk is required, a disposable writable copy of the selected
-test volume. A verification
-run needs no signing authority and skips the build-only cases.
+Both paths run **11 baseline boots**. The [metadata suite](metadata_probe.py)
+uses a restricted virtual NIC and an isolated synthetic HTTP endpoint.
+No signing key, usable invitation, writable data disk or ASP enters these
+cases. Native checks must cover real enrollment, volume authorization,
+identity migration and deployment.
 
 Timeouts, missing markers and unrelated emulator failures cannot pass the
 gate. These cases establish neither ASP registration nor hardware trust.
@@ -249,12 +239,11 @@ library and issues the sole live decision.
    the signed OS root hash, signed Runtime root hash, expected device
    name and expected driver version. The script changes no service
    state and grants no access.
-3. Follow the [signed media procedure](../PROVISIONING.md). Use separate
-   authorizations for offline preparation and online enrollment, plus an
-   independently trusted clock. Confirm registration with unavailable
-   storage reports zero capacity and cannot schedule work. Use fresh
-   credentials and a user-authorized volume for workload qualification.
-   Check the pool identity and approve the new CPU boot measurements.
+3. Follow the [Fresh ASP procedure](../PROVISIONING.md). Confirm the
+   Agent registers with zero storage and no workload profiles. Check
+   the pool and fresh boot identity before approving the dedicated
+   volume. Activate it explicitly and check the migrated identity.
+   Verify the CPU boot measurements against independent references.
 4. Verify fresh CPU evidence, event-log replay and GPU evidence on the
    new host. Require the matching driver, protected device mode and
    exclusive lease. Record hardware observations and warnings exactly.

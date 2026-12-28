@@ -328,7 +328,7 @@ fn driver_dir(name: &str) -> &'static str {
 }
 
 /// These are the only host userland inputs. The launcher measures every
-/// resolved file against its operator-approved inventory prior to launch.
+/// resolved file against its ASP-approved inventory prior to launch.
 pub fn driver_files() -> Result<Vec<(&'static str, PathBuf)>> {
     driver_names()
         .map(|name| {

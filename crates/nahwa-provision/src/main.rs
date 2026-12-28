@@ -12,17 +12,11 @@ mod enrollment;
 #[cfg(any(test, target_os = "linux"))]
 mod fresh;
 #[cfg(any(test, target_os = "linux"))]
-mod grants;
-#[cfg(any(test, target_os = "linux"))]
 mod metadata;
 #[cfg(any(test, target_os = "linux"))]
 mod network;
 #[cfg(any(test, target_os = "linux"))]
-mod registration;
-#[cfg(any(test, target_os = "linux"))]
 mod release_trust;
-#[cfg(any(test, target_os = "linux"))]
-mod seed;
 #[cfg(any(test, target_os = "linux"))]
 mod volume;
 
@@ -41,9 +35,7 @@ fn main() -> std::process::ExitCode {
             .and_then(|value| uuid::Uuid::parse_str(&value).ok());
         if let (Some(op), Some(service), None) = (op, service, args.next()) {
             let mut input = Vec::new();
-            if std::io::stdin().take(4097).read_to_end(&mut input).is_ok()
-                && input.len() <= 4096
-            {
+            if std::io::stdin().take(4097).read_to_end(&mut input).is_ok() && input.len() <= 4096 {
                 match fresh::accelerator_slot(&op, service, &input) {
                     Ok(reply) => {
                         println!("{reply}");
@@ -62,12 +54,18 @@ fn main() -> std::process::ExitCode {
     }
     if cmd == "verify-direct-deployment" && rustix::process::geteuid().is_root() {
         let uuid = |arg: Option<std::ffi::OsString>| {
-            arg.and_then(|value| value.into_string().ok()).and_then(|value| uuid::Uuid::parse_str(&value).ok())
+            arg.and_then(|value| value.into_string().ok())
+                .and_then(|value| uuid::Uuid::parse_str(&value).ok())
         };
         let service = uuid(args.next());
         let operation = uuid(args.next());
-        let revision = args.next().and_then(|value| value.into_string().ok()).and_then(|value| value.parse::<u64>().ok());
-        if let (Some(service), Some(operation), Some(revision), None) = (service, operation, revision, args.next()) {
+        let revision = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        if let (Some(service), Some(operation), Some(revision), None) =
+            (service, operation, revision, args.next())
+        {
             match fresh::deployment_approval(service, operation, revision) {
                 Ok(approval) => {
                     println!("{approval}");
@@ -83,37 +81,6 @@ fn main() -> std::process::ExitCode {
         eprintln!("ACTRIUM_DIRECT_DEPLOYMENT_REJECTED");
         return std::process::ExitCode::FAILURE;
     }
-    if (cmd == "verify-broker" || cmd == "verify-current") && rustix::process::geteuid().is_root() {
-        let service = args
-            .next()
-            .and_then(|v| v.into_string().ok())
-            .and_then(|v| uuid::Uuid::parse_str(&v).ok());
-        let expected = if cmd == "verify-current" {
-            let Some(pin) = args.next().and_then(|v| v.into_string().ok()) else {
-                return std::process::ExitCode::FAILURE;
-            };
-            Some(pin)
-        } else {
-            None
-        };
-        if let Some(service) = service
-            && args.next().is_none()
-        {
-            return match grants::verify_broker(service, expected.as_deref()) {
-                Ok(()) => std::process::ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("ACTRIUM_WORKLOAD_GRANT_REJECTED");
-                    if expected.is_some() {
-                        grants::current_failure_exit(&error)
-                    } else {
-                        std::process::ExitCode::FAILURE
-                    }
-                }
-            };
-        }
-        eprintln!("ACTRIUM_WORKLOAD_GRANT_REJECTED");
-        return std::process::ExitCode::FAILURE;
-    }
     if args.next().is_some() {
         return std::process::ExitCode::FAILURE;
     }
@@ -122,21 +89,9 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     if cmd == "pool-identity" && rustix::process::geteuid().is_root() {
-        if let Ok(Some(_)) = fresh::load() {
-            return match fresh::public_boot_identity() {
-                Ok(identity) => { println!("{identity}"); std::process::ExitCode::SUCCESS }
-                Err(_) => std::process::ExitCode::FAILURE,
-            };
-        }
-        return match enrollment::registered_pool() {
-            Ok((pool, agent)) => {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "pool": pool,
-                        "agent_sha256": hex::encode(agent),
-                    })
-                );
+        return match fresh::public_boot_identity() {
+            Ok(identity) => {
+                println!("{identity}");
                 std::process::ExitCode::SUCCESS
             }
             Err(_) => {
@@ -154,32 +109,8 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    if cmd == "activate-storage" && rustix::process::geteuid().is_root() {
-        return match grants::verify_delivery(true) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(_) => {
-                eprintln!("ACTRIUM_STORAGE_ACTIVATION_REJECTED");
-                std::process::ExitCode::FAILURE
-            }
-        };
-    }
-    if (cmd == "verify-storage" || cmd == "verify-grants" || cmd == "verify-delivery")
-        && rustix::process::geteuid().is_root()
-    {
-        let result = if cmd == "verify-delivery" {
-            grants::verify_delivery(false)
-        } else {
-            grants::verify_local(cmd == "verify-storage")
-        };
-        return match result {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(_) => {
-                eprintln!("ACTRIUM_GRANTS_REJECTED");
-                std::process::ExitCode::FAILURE
-            }
-        };
-    }
     if cmd != "boot" || !rustix::process::geteuid().is_root() {
+        eprintln!("ACTRIUM_PROVISION_COMMAND_REJECTED");
         return std::process::ExitCode::FAILURE;
     }
     boot::execute()

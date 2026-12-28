@@ -12,7 +12,7 @@ Nahwa runs signed Actrium OCI services inside a confidential VM. Its Rust launch
 
 ```mermaid
 flowchart LR
-    ASP["ASP scheduler"] -->|Signed assignment| Agent["ASP Agent"]
+    ASP["ASP scheduler"] -->|Authenticated assignment| Agent["ASP Agent"]
     Agent --> Launcher["Trusted launcher"]
     Package["Local signed .actr"] -->|Verify resources| Launcher
     Launcher -->|Exclusive device lease| Guest["Syd OCI Guest"]
@@ -26,8 +26,8 @@ flowchart LR
     Hyper <-->|Controlled local IPC| Guest
 ```
 
-1. **Place the service.** ASP supplies authenticated deployment metadata and a complete archive digest. A prepositioned Service in the approved cache skips transfer. On a miss, the Agent requires an approved ACTR Package origin. On every launch the worker checks the archive signature and deployment digest, including on cache hits.
-2. **Authenticate the launch.** The launcher checks the operator approval, signed package, resource index, OCI entry, RPC contract and host inventory. It starts a rootless Guest under a device-specific lease. The model view stays hidden.
+1. **Place the service.** ASP supplies authenticated deployment metadata and the archive digest. Fresh ASP requires a separately staged Service package or an independently authorized source. A missing artifact without a trusted source blocks launch.
+2. **Authenticate the launch.** The launcher checks the current ASP direct approval, signed package, resource index, OCI entry, RPC contract and host inventory. It starts a rootless Guest under a device-specific lease. The model view stays hidden.
 3. **Admit the runtime.** The collector binds the CPU quote, boot log and GPU report to a fresh challenge. The appraiser returns verified facts. Loran binds its decision to the Actor, measured launch, policy, deployment and lease. Only a current `runtime-admission` grant exposes read-only model ranges.
 4. **Report Service readiness.** Verify engine health and device ownership under the live admission. ASP can report a ready Service with no active sessions.
 5. **Authorize RPC.** Both endpoints query the Realm Verifier over HTTPS for signed grants valid for at most five seconds. Hyper authenticates the caller, checks the same-Realm ACL and route, and pins the grants to the actual encrypted channel and admitted Service instance. Expiry, replacement or revocation fences the affected work. Teardown must drain the process group and remove private device nodes before reuse. Incomplete cleanup leaves the device quarantined.
@@ -84,7 +84,7 @@ images/actrium-os/actrium-os build --config "$BUILD_CONFIG"
 images/actrium-os/actrium-os verify --config "$VERIFY_CONFIG"
 ```
 
-The [signed first-boot configuration](images/actrium-os/PROVISIONING.md) delegates enrollment to a separate operator. Without usable storage, a valid invitation can register the Agent with zero capacity. It cannot start a workload. Existing disks are never formatted automatically. The image contains no business archives, application weights or SSH credentials. Upgrade the host components by replacing the OS disk. ASP changes only application deployments.
+[Fresh ASP](images/actrium-os/PROVISIONING.md) is the only enrollment path. Reuse one measured image across instances with the same trust profile. Provide the ASP endpoint and invitation through instance metadata. Without input the guest stays offline. Registration starts the Agent with zero storage and no workload profiles. Explicit volume activation and a current ASP direct approval are required for deployment. Existing disks are never formatted automatically. Upgrade host components by replacing the OS disk. See [maintenance commands](docs/authorization-admin.md) for inventory, spool checks and GPU recovery.
 
 The builder checks the disk independently and runs isolated QEMU boots and tamper cases before exporting `actrium-os-0.1.0-alpha.34-x86_64.qcow2`, `verification.tar.gz` and `SHA256SUMS`. These checks cover the image and boot chain. Only a separate [native canary](images/actrium-os/PROVISIONING.md) can establish confidential boot and hardware evidence for that image. Reviewed binaries belong in [GitHub Releases](https://github.com/Actrium/nahwa/releases) after redistribution approval.
 

@@ -53,7 +53,11 @@ struct CredentialSnapshot {
     spki: Vec<u8>,
 }
 
-fn credential_snapshot(root: &Path, owner: (u32, u32), has_invitation: bool) -> Result<Option<CredentialSnapshot>> {
+fn credential_snapshot(
+    root: &Path,
+    owner: (u32, u32),
+    has_invitation: bool,
+) -> Result<Option<CredentialSnapshot>> {
     let pinned = root.join("control/pool.id");
     let dir = root.join("agent/state");
     let record = dir.join("agent-enrollment.json");
@@ -83,7 +87,7 @@ fn credential_snapshot(root: &Path, owner: (u32, u32), has_invitation: bool) -> 
     }
     let ca = root.join("control/agent-ca.pem");
     let cert = issued.certificate.as_bytes();
-    let mut args = vec![
+    let args = [
         "verify",
         "-no-CApath",
         "-no-CAstore",
@@ -92,14 +96,6 @@ fn credential_snapshot(root: &Path, owner: (u32, u32), has_invitation: bool) -> 
         "-CAfile",
         ca.to_str().context("invalid credential path")?,
     ];
-    let expired = !run(SSL, &["x509", "-checkend", "0", "-noout"], cert)?
-        .status
-        .success();
-    if expired && has_invitation {
-        // Prove continuity of the old pool identity for recovery only.
-        // The expired certificate never counts as a successful enrollment.
-        args.push("-no_check_time");
-    }
     checked(SSL, &args, cert)?;
     let subject = checked(
         SSL,
@@ -114,17 +110,20 @@ fn credential_snapshot(root: &Path, owner: (u32, u32), has_invitation: bool) -> 
         subject == format!("subject=CN={}\n", issued.pool_id).as_bytes() && public == actual,
         "mismatched Agent credentials"
     );
-    if expired {
-        ensure!(has_invitation && exists(&pinned)?, "unapproved recovery");
-        Ok(None)
-    } else {
-        Ok(Some(CredentialSnapshot { issued, key, spki: actual }))
-    }
+    Ok(Some(CredentialSnapshot {
+        issued,
+        key,
+        spki: actual,
+    }))
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn tls_identity(root: &Path, owner: (u32, u32)) -> Result<(Uuid, [u8; 32], reqwest::Identity)> {
-    let snapshot = credential_snapshot(root, owner, false)?.context("missing current pool identity")?;
+pub(super) fn tls_identity(
+    root: &Path,
+    owner: (u32, u32),
+) -> Result<(Uuid, [u8; 32], reqwest::Identity)> {
+    let snapshot =
+        credential_snapshot(root, owner, false)?.context("missing current pool identity")?;
     let mut bundle = snapshot.key;
     if !bundle.ends_with(b"\n") {
         bundle.push(b'\n');
@@ -132,7 +131,11 @@ pub(super) fn tls_identity(root: &Path, owner: (u32, u32)) -> Result<(Uuid, [u8;
     bundle.extend_from_slice(snapshot.issued.certificate.as_bytes());
     let identity = reqwest::Identity::from_pem(&bundle)?;
     bundle.fill(0);
-    Ok((snapshot.issued.pool_id, Sha256::digest(&snapshot.spki).into(), identity))
+    Ok((
+        snapshot.issued.pool_id,
+        Sha256::digest(&snapshot.spki).into(),
+        identity,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -224,7 +227,7 @@ fn migrate_between(
 }
 
 // The caller holds the registration and data-volume locks and has verified
-// the storage authorization signature and the actual disk before preparing target.
+// the ASP storage approval and the actual disk before preparing target.
 #[cfg(target_os = "linux")]
 pub(super) fn migrate_credentials(
     e: &Enrollment,
@@ -234,10 +237,7 @@ pub(super) fn migrate_credentials(
     authority(e)?;
     volatile_root()?;
     ensure!(
-        e.invitation.is_none()
-            && (e.registration_profile.is_none() || e.fresh_asp)
-            && !e.service.is_nil()
-            && e.storage_bytes > 0,
+        e.invitation.is_none() && !e.service.is_nil() && e.storage_bytes > 0,
         "invalid promotion enrollment"
     );
     let state = checked(
@@ -267,10 +267,10 @@ pub(super) fn migrate_credentials(
         owner,
         expected_pool,
         expected_agent,
-        e.agent_ca_pem.as_deref().unwrap_or(&e.ca_pem).as_bytes(),
+        e.agent_ca_pem.as_bytes(),
     )?;
     // A partially copied identity remains unsealed and can only be resumed
-    // after the same signed grant and destination files are rechecked.
+    // after the same ASP binding and destination files are rechecked.
     exact(&seal, &binding, 0o600, 0, true)
 }
 

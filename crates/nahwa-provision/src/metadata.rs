@@ -1,6 +1,6 @@
 //! A single-use token exchange with an image-pinned metadata endpoint.
 //! Transport success never authenticates provisioning data. The caller must
-//! still verify the signed envelope before making any local changes.
+//! validate the input against the measured Fresh ASP profile.
 use anyhow::{Context, Result, ensure};
 use std::{
     io::{Read, Write},

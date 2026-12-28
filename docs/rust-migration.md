@@ -8,7 +8,7 @@ The first hardware profile uses a Linux x86-64 Ubuntu 24.04 LTS CVM with TDX and
 
 ## Packaging and entry points
 
-The unprivileged `actr asp-agent run` process receives authenticated deployment metadata. It checks a cached Service archive or retrieves a cache miss from an approved ACTR Package endpoint. The protected launcher rechecks the signed bytes, stages the OCI userspace and serves model resources directly from that archive. Expose the read-only resource view only under an active admission.
+The unprivileged `actr asp-agent run` process receives deployment metadata. Fresh ASP requires a separately supplied archive or trusted delivery configuration. The protected Launcher checks the current approval and signed package, stages the OCI userspace and serves model resources under an active admission.
 
 The signed Runtime delivers the thin `actr` binary from `bins/actr` in the `nahwa-runtime` package. `actr oci managed-relay` reuses Actrium Hyper in an independent process. Hyper authenticates each caller and enforces the exact same-Realm ACL and channel authorization. Keep evidence inspection and audit in a separate tools build that enables the `operator` Cargo feature. `actr confidential evidence inspect` checks framing. `actr confidential evidence verify` checks a bounded vendor report. `actr confidential evidence audit` verifies saved signed receipts and their chain. These commands cannot authorize admission or establish current liveness.
 
@@ -28,7 +28,7 @@ flowchart TB
         V -->|"scoped signing request"| S
     end
     subgraph TEE["Measured CVM"]
-        B["Signed first-boot authorization"]
+        B["Measured Fresh ASP enrollment"]
         M["actr asp-agent run"]
         L["Broker and Rust launcher"]
         B -->|"registration and storage eligibility"| M
@@ -72,7 +72,7 @@ Use one-way Cargo dependencies. A fresh public checkout must resolve its lockfil
 | `nahwa-appraiser` | `crates/nahwa-appraiser` | Verify bounded DCAP, CCEL and accelerator inputs inside the verifier trust domain. Return typed observations. Expose diagnostics through the optional `actr confidential evidence` commands. |
 | `nahwa-gpu` and `nahwa-integrity` | Lease, inventory, CDI, private nodes, release and model checks | Run in the measured launcher. Produce an observed device plan, fenced local guard and authenticated read-only handles. Separate the local device lock from remote lease authority. |
 | `nahwa-launcher` | Protected workload lifecycle | Manage one launch state machine, process handles, readiness, teardown and crash recovery. Delegate execution and observation to the OS supervisor and public lifecycle. |
-| Guest provisioning | `crates/nahwa-provision` | Verify delegated first-boot authority, select optional storage and configure only the authorized units. Preserve existing disk contents on mismatches. |
+| Guest provisioning | `crates/nahwa-provision` | Register a temporary Agent and activate a fresh service volume only after online ASP authorization. |
 | Command profiles | `bins/actr` and public `actr-cli` | Build `agent`, `launcher` and `runtime` separately. The Launcher provides `actr confidential broker` and `actr confidential workload` to independent processes. Build `operator` only for workstations. |
 | Verifier entry | `bins/nahwa-loran` | Inject the hardware appraisal library into Loran. Keep signing and admission in the verifier trust domain. |
 
@@ -182,13 +182,13 @@ Actrium limits a complete file-backed `.actr` to **128 GiB** (137,438,953,472 by
 
 The signed manifest commits to the OCI payload, runtime image, model index and every model file. The completed archive digest identifies the whole delivered object. The launcher uses verified offsets and file digests to assemble a read-only view from the local archive through FUSE. It avoids a second extracted model tree. The runtime image and OCI code still need bounded private staging. Reserve the spool and staging on an independently budgeted data volume. Include filesystem and page-cache use when measuring resources.
 
-### From an operator-approved package to a running Service
+### From an ASP-approved package to a running Service
 
-Require storage eligibility before deployment. When the signed seed omits the optional volume or the disk is unusable, valid credentials still permit registration. The Agent reports `storage_bytes=0`, `profiles=[]` and uses volatile state. The broker remains stopped. Cold restart requires fresh credentials. Only a user-authorized volume, sufficient capacity and successful hardware checks permit workload-capable enrollment. See [first boot](../images/actrium-os/PROVISIONING.md).
+[Fresh ASP registration](../images/actrium-os/PROVISIONING.md) uses volatile state. The Agent advertises zero storage and an empty profile list until ASP authorizes a dedicated volume. Explicit activation checks hardware and volume identity, migrates credentials and starts the Broker. Cold boot requires new enrollment.
 
 1. Stream the OCI payload, RPC and privacy contracts, ordered model inventory, model files and runtime image into ZIP64. Sign names, lengths and hashes in the manifest. Verify the completed archive, OCI descriptor and every signed file before making the artifact available. Keep signing material off the worker.
-2. Register a time-limited, authenticated artifact reference with ASP, containing the application, pool, target package reference, complete Profile digest and individual Service commitment, Profile sequence, publisher and operator keys, Service archive size, manifest, RPC contract, OCI and model digests, resource requirements and approved hardware policy. ASP adds the operation, revision, assignment and fencing generation. It distributes authenticated metadata and digests. The Agent checks the local cache by digest. On a miss, require the signed `enrollment.package_origin` and `enrollment.package_ca_pem` and the exact approved path `/actr/packages/artifact?sha256=<Service SHA-256>`. The task, Loran profile and independent approval must agree on the full URL. Reject alternate origins, changed links and unapproved fallbacks.
-3. Recheck the complete archive SHA-256 and signature on both cache hits and newly downloaded bytes. Reject caller-selected paths and corrupt cache entries. The launcher revalidates the deployment, current profile, exact selection, immutable handle and all required permissions independently. Retain the same verified bytes for unpack and model publication. Check that the verified archive stays stable throughout launch. Bound every resource view to its signed range. Abort on loss of filesystem integrity.
+2. Approve the volume, release and deployment through ASP. Bind the exact pool, Service, package, signed Profile, measured inventory, device, resources and hardware policy. Require a current start or restart operation and revision. Keep workload delivery independent of enrollment.
+3. Verify the direct assignment, signed manifest, dependency lock and resource commitments. Retain the verified handle for unpack and model publication. Bound resource views to their signed ranges. Abort on loss of filesystem integrity.
 4. Acquire the authoritative ASP reservation and local exclusive guard. Check idleness, GPU mode, driver, visible count and normalized CDI. Stage the OCI layout and signed runtime only. Mount the model view with its resources hidden until current admission. Allow bounded reads of the signed ranges through FUSE. Recheck validity and bind the observed root and permitted mounts to the live launch record.
 5. Launch the selected Guest under isolated credentials, rootless Syd, a private device namespace and the exact per-device cgroup grant. Validate major and minor numbers, private inodes, ownership and permissions in the live namespace. Never chmod global device nodes. Keep provider and Agent credentials, the spool, proof devices and writable launcher state unreachable from the Guest and Hyper. Provide the bundled userspace through the approved read-only runtime. Keep host dependencies to the authorized driver and devices.
 6. Register the actual managed Actr, bind its proof to the live launch, obtain runtime admission, make the verified model available, confirm the engine owns the granted GPU and report readiness while no clients are connected. Next, authorize an RPC from an independently authenticated caller on the actual channel. Derive readiness from the matching operation and live checks. Submit once and reconcile an idempotent retry. Separate ASP readiness from permission to send data.
@@ -231,7 +231,7 @@ Use [G0–G5](../images/actrium-os/BUILD.md#5-implementation-milestones-and-stop
 | Environment | Acceptable evidence | Still open |
 | --- | --- | --- |
 | G0 configuration and G1 staging | Pinned Ubuntu Noble package resolution, profile deltas, modules, users, units, loaders, permissions and clean unpack | Boot, attestation and physical GPU claims |
-| G2 disposable QEMU | 11 baseline boots for both paths. A new build adds 12 offline first-boot checks for valid restart, invalid credentials and unavailable storage. | Actual ASP registration, native TDX and GPU qualification |
+| G2 disposable QEMU | 11 baseline boots for both paths. Builds with metadata constants add five checks for missing, empty and rejected metadata. |
 | Extracted Ubuntu userspace on the existing CVM | Real host kernel, driver, device denial and grant, dependency checks and public inference when exercised | The quote describes the running host. The extracted image has no native boot proof. |
 | Existing Ubuntu CVM, Phase 1 | Real CPU and accelerator reports, one decision with signed warnings where applicable, and verified encrypted inference through an authenticated caller | Native OS references and deployment acceptance on a separately booted canary |
 | G3 native Actrium OS | New canary, fresh enrollment, externally approved boot references, CPU appraisal, identity rotation and rejection of old credentials | H20 assignment and protected operation on this release |

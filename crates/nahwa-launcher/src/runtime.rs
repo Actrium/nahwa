@@ -1,4 +1,4 @@
-//! Per-launch read-only SquashFS. Only an operator-authorized runtime may
+//! Per-launch read-only SquashFS. Only an ASP-approved runtime may
 //! reach the kernel parser. The verified file stays open through teardown.
 mod checks;
 mod driver;

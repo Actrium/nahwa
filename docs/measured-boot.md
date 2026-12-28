@@ -36,27 +36,18 @@ Do not promote the debug image or enroll its measurements as production pins.
 ### Provisioning-capable release baselines
 
 The signed release and lightweight attestation bind the SHA-256 of
-`/etc/actrium/provision-trust.json`. Its exact bytes include the authorized
-operator key and the eleven tool pins. The approved OS boot reference
-authenticates the root which contains the manifest. The manifest does
-not contain its own root hash.
+`/etc/actrium/provision-trust.json`. The manifest pins the measured
+`fresh-asp-profile.json` and eleven installed tools. Import it from an
+independently verified readback. Compare the profile digest against
+the trusted build input and the tools against the launch inventory.
+The fresh quote and CCEL must match the approved boot reference.
 
-Import the exact manifest into the verifier from the independently verified
-image or its verified readback and match the signed digest. Check the
-operator against the deployment signer and the tool table against the full
-inventory committed by the current deployment and launch. The fresh Quote
-and CCEL must satisfy the approved reference for this release. Accepting an
-unsigned inventory claim from an Agent does not establish a release baseline.
-
-Evaluate release approval and revocation when issuing or renewing admission.
-An enabled resource pool still needs valid storage and workload authorization.
-During an outage the guest can use its local release manifest to check installed
-tools, while new or expired remote admission remains unavailable.
-
-The Nahwa Loran composition includes these checks. Pass
-`--release-baseline DIR --minimum-baseline-generation GENERATION` to its
-`compute` command. Keep `DIR` under the verifier administrator's control,
-separate from the operator deployment directory. It contains the approved
+The compute verifier requires both the ASP direct deployment and a live
+release baseline. Pass `--asp-audience DOMAIN`, `--fresh-asp-profile-sha256 HEX`,
+`--release-baseline DIR` and `--minimum-baseline-generation GENERATION`
+to `nahwa-loran compute`. The generation must be positive. Keep `DIR`
+under independent verifier administration, separate from the deployment
+directory. It contains the approved
 `approval.json` policy, independently trusted `release.pub`, signed
 `attestation.json` and `attestation.sig`, exact `provision-trust.json`, and
 the approved full `inventory.json`. Obtain the manifest bytes from the
@@ -123,13 +114,10 @@ on the canary before enabling any deployment.
 
 ### Independent version witness
 
-Provision the Service UUID directory in both
-`/var/lib/nahwa-verifier/authority` and `/var/lib/nahwa-verifier/floors`.
-The administrator must place these directories on distinct persistent devices
-in independent recovery domains. Bind both read-only into the ASP and Verifier
-with root ownership, search permission on parent directories and readable
-records. The publication tool locks the witness and advances it first.
-A mismatch, missing record, shared device or interrupted update denies access.
-After an interrupted rotation, rerun the same approved update. Never initialize
-from a Guest or an ASP database. A simultaneous rollback of both devices is
-outside the trust model and requires independent recovery evidence.
+Keep baseline authority records and their rollback protection outside the
+guest. When an independent `/var/lib/nahwa-verifier/floors/<service-uuid>`
+directory is present, its `baseline.json` must match the active authority
+record byte for byte. Protect it independently. The verifier rejects an
+alias of the authority file or directory and never writes either record.
+An absent witness cannot provide rollback protection. Keep the configured
+minimum generation current even across verifier restarts.

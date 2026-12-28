@@ -25,9 +25,9 @@ mkosi 26 offline, seals both filesystems, signs the Runtime manifest,
 builds an unsigned UKI and assembles a GPT disk with a signed release manifest. It then verifies
 the candidate, runs the [isolated QEMU matrix](README.md#disposable-boots)
 and creates three local candidate files after independent compact readback.
-The 11 baseline cases use public anchors. A new build also signs
-synthetic `prepare` media for 11 scenarios across 12 additional boots.
-They cover restart, unavailable storage and rejected authorization.
+The 11 baseline cases use public anchors. Builds with `metadata_profile`
+also run five isolated user-data cases covering absent and rejected
+inputs. No external credentials are needed for these probes.
 Keep disposable drives and private keys outside the export. A failed
 step returns nonzero. Leave failed work directories private. Never
 upload files obtained from a partially completed run.
@@ -47,7 +47,14 @@ alone does not establish redistribution rights.
 
 Keep the Ed25519 release key private and authenticate the public key independently.
 The [measured boot profile](../../../docs/measured-boot.md) uses unsigned UKIs.
-Never put an SSH operator key in this directory.
+Never put an SSH key or legacy provisioning key in this directory.
+For an enrollment-capable image, include the reviewed
+[Fresh ASP profile](../PROVISIONING.md#build-the-reusable-image) as
+`$KEYS/fresh-asp-profile.json`. Pin `fresh_asp_profile` in the inspection
+output. Set `build.metadata_profile` to the TOML file with `address`,
+`ttl_header` and `token_header` matching the constants compiled into
+the provisioner. The builder uses it for the isolated metadata probes.
+Without the measured Fresh ASP profile this image is offline only.
 
 For a fresh, private test signing set use new paths with existing parents.
 
@@ -85,6 +92,8 @@ driver_root = "/inputs/driver"
 pins = "/inputs/component-pins.json"
 mkosi = "/inputs/mkosi/bin/mkosi"
 keys = "/inputs/signing"
+# Match the metadata constants used to compile nahwa-provision.
+metadata_profile = "/inputs/metadata.toml"
 output = "/delivery/candidate-01"
 jobs = 4
 ```
@@ -201,8 +210,8 @@ This command needs no signing keys or build inputs. It authenticates
 the signed manifests and inventories, reconstructs the sparse RAW
 disk when omitted, verifies the GPT, UKI and both dm-verity trees,
 extracts and checks both payloads offline, and repeats the 11
-[baseline boot checks](README.md#disposable-boots). It does not issue new
-delegations or repeat the build-only provisioning boots. Reserve enough
+[baseline boot checks](README.md#disposable-boots). It skips the
+build-only metadata probes. Reserve enough
 free space for the extracted trees, the sparse virtual disk and temporary
 QEMU data. The GPT capacity is at least 64 GiB and rounds up to a whole
 GiB when larger partition payloads require it. Check the signed
@@ -212,9 +221,10 @@ authenticity, successful boot, native attestation or authorization.
 ## Native handoff
 
 The guest has no operator console login, SSH server, default network
-authorization or application assignment. Verify the measured EFI application against the signed release. Follow the [signed provisioning procedure](../PROVISIONING.md)
+authorization or application assignment. Verify the measured EFI
+application against the signed release. Follow [Fresh ASP enrollment](../PROVISIONING.md)
 and [native canary checks](README.md#native-cutover-gate) on a new machine.
-External provisioning media has its own authorization lifetime and must
-remain outside release assets. Fresh hardware evidence must cover that boot. Reusing
+Keep instance metadata outside release assets. Fresh hardware evidence
+must cover that boot. Reusing
 the extracted OS libraries under another kernel establishes only
 userland compatibility. Promotion also requires the [release gates](../BUILD.md#5-implementation-milestones-and-stop-conditions).

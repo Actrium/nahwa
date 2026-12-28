@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 from stage import (
+    document,
     FRESH_ASP_PROFILE,
     FRESH_ASP_PROFILE_FORMAT,
     FRESH_ASP_PROFILE_INPUT,
@@ -72,7 +73,7 @@ class ProvisionTrustTests(unittest.TestCase):
             "cpu_millis": 2000,
             "format": FRESH_ASP_PROFILE_FORMAT,
             "memory_bytes": 4 * 1024 * 1024 * 1024,
-            "network": None,
+            "network": {"mac": "auto", "dns": "192.0.2.1", "ntp": "192.0.2.2"},
             "port": 8443,
             "tools": installed_provision_tools(self.root, self.runtime) if tools is None else tools,
         }
@@ -131,7 +132,7 @@ class ProvisionTrustTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no longer supported"):
             self.stage()
         self.write_fresh_profile()
-        with self.assertRaisesRegex(ValueError, "cannot combine"):
+        with self.assertRaisesRegex(ValueError, "no longer supported"):
             self.stage()
         self.operator.unlink()
         self.stage()
@@ -206,15 +207,17 @@ class ProvisionTrustTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tool"):
             self.stage()
 
-    def test_fresh_asp_profile_rejects_embedded_provider(self):
+    def test_fresh_asp_profile_rejects_instance_data_and_unusable_settings(self):
         path, raw = self.write_fresh_profile()
-        profile = json.loads(raw)
-        profile["provider"] = "pool.example"
-        path.write_bytes(
-            (json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
-        )
-        with self.assertRaisesRegex(ValueError, "fresh ASP profile"):
-            self.stage()
+        for name, value in [
+            ("provider", "pool.example"), ("asp_url", "https://asp.example"),
+            ("invitation", "1" * 64), ("operator", "2" * 64), ("deployment", {}),
+            ("service_id", "test"), ("network", None), ("port", False), ("cpu_millis", 0),
+            ("ca_pem", "invalid"),
+        ]:
+            with self.subTest(field=name), self.assertRaisesRegex(ValueError, "fresh ASP profile"):
+                document(path, {**json.loads(raw), name: value})
+                self.stage()
 
 
 if __name__ == "__main__":

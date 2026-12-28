@@ -283,8 +283,9 @@ def authenticate(work, tag, hashes):
         }
         fresh_profile_path = "etc/actrium/fresh-asp-profile.json"
         has_fresh_profile = fresh_profile_path in inputs["os"]
+        require(has_fresh_profile == release_has_trust, "incomplete Fresh ASP trust commitment")
         if has_fresh_profile:
-            require(release_has_trust and valid_hash(inputs["os"][fresh_profile_path], 256),
+            require(valid_hash(inputs["os"][fresh_profile_path], 256),
                     "invalid fresh ASP profile commitment")
         if release_has_trust:
             data[trust_field] = trust

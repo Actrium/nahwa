@@ -1,4 +1,4 @@
-//! Materialize a signed enrollment on an authenticated volume or in tmpfs.
+//! Materialize a Fresh ASP enrollment on an authenticated volume or in tmpfs.
 //! ASP issues the identity. Neither disk state nor these checks grant admission.
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -24,8 +24,7 @@ const LIMITED: &str = "/run/actrium/registration";
 const AGENT_BIN: &str = "/opt/actr/agent/actr";
 const INVITE: &str = "/run/actrium/agent/invite";
 const NVAT: &str = "nvat/usr/lib/x86_64-linux-gnu/libnvat.so.2";
-// The protected release manifest pins these fixed roles. The signed seed must
-// agree with those pins. CDI is supplied separately by the approved deployment.
+// Match the installed host roles to the image-bound Fresh ASP profile.
 pub(super) const TOOLS: [(&str, &str); 11] = [
     ("actr", "/opt/actr/runtime/bin/actr"),
     ("agent/actr", AGENT_BIN),
@@ -44,66 +43,18 @@ pub(super) const TOOLS: [(&str, &str); 11] = [
 ];
 
 // Do not derive Debug on a type that contains a registration invitation.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Enrollment {
-    #[serde(deserialize_with = "service_id")]
     pub service: Uuid,
-    #[serde(skip)]
-    pub(super) registration_profile: Option<[u8; 32]>,
-    #[serde(skip)]
-    pub(super) fresh_asp: bool,
-    pub operator: String,
+    pub registration_profile: [u8; 32],
     pub invitation: Option<String>,
-    pub(super) provider: String,
-    pub(super) port: u16,
-    pub(super) ca_pem: String,
-    pub(super) agent_ca_pem: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    pub(super) package_origin: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    pub(super) package_ca_pem: Option<String>,
-    pub(super) cpu_millis: u64,
-    pub(super) memory_bytes: u64,
-    pub(super) storage_bytes: u64,
-    #[serde(deserialize_with = "tool_pins")]
-    pub(super) tools: BTreeMap<String, String>,
-}
-
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
-}
-
-fn dns(domain: &str) -> bool {
-    domain.len() <= 253
-        && domain.contains('.')
-        && domain
-            .rsplit('.')
-            .next()
-            .is_some_and(|v| v.as_bytes().first().is_some_and(u8::is_ascii_lowercase))
-        && domain.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-}
-
-fn source_origin(origin: &str) -> bool {
-    let Some(authority) = origin.strip_prefix("https://") else {
-        return false;
-    };
-    match authority.split_once(':') {
-        None => dns(authority),
-        Some((domain, port)) => {
-            dns(domain)
-                && port
-                    .parse::<u16>()
-                    .is_ok_and(|p| p != 0 && p != 443 && p.to_string() == port)
-        }
-    }
+    pub provider: String,
+    pub port: u16,
+    pub ca_pem: String,
+    pub agent_ca_pem: String,
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
+    pub storage_bytes: u64,
+    pub tools: BTreeMap<String, String>,
 }
 
 pub(super) fn tool_pins<'de, D: serde::Deserializer<'de>>(
@@ -131,14 +82,6 @@ pub(super) fn tool_pins<'de, D: serde::Deserializer<'de>>(
         }
     }
     d.deserialize_map(Pins)
-}
-
-fn service_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Uuid, D::Error> {
-    let text = String::deserialize(d)?;
-    Uuid::parse_str(&text)
-        .ok()
-        .filter(|id| id.to_string() == text)
-        .ok_or_else(|| serde::de::Error::custom("noncanonical service"))
 }
 
 fn pin(s: &str) -> bool {
@@ -180,75 +123,33 @@ fn single_certificate(pem: &str) -> Result<()> {
 }
 
 impl Enrollment {
-    #[cfg(target_os = "linux")]
-    pub(super) fn authorize_release(
-        &self,
-        _trust: &crate::release_trust::ReleaseTrust,
-    ) -> Result<()> {
-        anyhow::bail!("legacy operator provisioning is no longer supported")
-    }
-
     pub(super) fn binding(&self) -> Result<[u8; 32]> {
-        if let Some(profile) = self.registration_profile {
-            let bytes = serde_json::to_vec(&(
-                "nahwa.pool-enrollment/1",
-                hex::encode(profile),
-                &self.provider,
-                self.port,
-            ))?;
-            return Ok(Sha256::digest(bytes).into());
-        }
-        let binding = serde_json::to_vec(&(
-            "nahwa.enrollment/1",
-            self.service,
+        let bytes = serde_json::to_vec(&(
+            "nahwa.pool-enrollment/1",
+            hex::encode(self.registration_profile),
             &self.provider,
             self.port,
-            &self.operator,
         ))?;
-        Ok(Sha256::digest(binding).into())
+        Ok(Sha256::digest(bytes).into())
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        let domain = &self.provider;
-        let fresh_storage = self.fresh_asp && !self.service.is_nil() && self.registration_profile.is_some()
-            && self.storage_bytes > 0 && self.invitation.is_none() && self.package_origin.is_none();
+        let valid_phase = if self.service.is_nil() {
+            self.storage_bytes == 0 && self.invitation.as_deref().is_some_and(pin)
+        } else {
+            !self.service.is_max() && self.storage_bytes > 0 && self.invitation.is_none()
+        };
         ensure!(
-            ((!self.service.is_nil() && self.registration_profile.is_none())
-                || (self.service.is_nil()
-                    && self.registration_profile.is_some()
-                    && self.storage_bytes == 0
-                    && self.package_origin.is_none()
-                    && self.invitation.is_some())
-                || fresh_storage)
-                && (if self.fresh_asp {
-                    self.operator.is_empty() && (fresh_storage || (self.service.is_nil()
-                        && self.registration_profile.is_some() && self.storage_bytes == 0))
-                } else {
-                    pin(&self.operator)
-                })
-                && self.invitation.as_deref().is_none_or(pin)
+            valid_phase
+                && self.registration_profile != [0; 32]
                 && certificate(&self.ca_pem)
-                && self.agent_ca_pem.as_deref().is_none_or(certificate),
+                && certificate(&self.agent_ca_pem),
             "invalid enrollment material"
         );
-        if !self.fresh_asp {
-            let mut operator = [0; 32];
-            hex::decode_to_slice(&self.operator, &mut operator)?;
-            let public = ed25519_dalek::VerifyingKey::from_bytes(&operator)?;
-            ensure!(!public.is_weak(), "weak operator key");
-        }
         ensure!(
             crate::asp_endpoint::is_valid_port(self.port)
-                && crate::asp_endpoint::is_valid_domain(domain),
+                && crate::asp_endpoint::is_valid_domain(&self.provider),
             "invalid provider"
-        );
-        ensure!(
-            match (&self.package_origin, &self.package_ca_pem) {
-                (None, None) => true,
-                (Some(origin), Some(ca)) => source_origin(origin) && certificate(ca),
-                _ => false,
-            },
-            "invalid package origin or trust anchor"
         );
         ensure!(
             self.storage_bytes <= i64::MAX as u64
@@ -361,10 +262,7 @@ fn authority(e: &Enrollment) -> Result<()> {
         rustix::process::geteuid().is_root() && rustix::process::getegid().is_root(),
         "provisioning requires root"
     );
-    for ca in std::iter::once(&e.ca_pem)
-        .chain(e.agent_ca_pem.iter())
-        .chain(e.package_ca_pem.iter())
-    {
+    for ca in [&e.ca_pem, &e.agent_ca_pem] {
         single_certificate(ca)?;
         checked(
             "/usr/bin/openssl",
@@ -378,7 +276,7 @@ fn authority(e: &Enrollment) -> Result<()> {
 fn lock(e: &Enrollment) -> Result<File> {
     authority(e)?;
     ensure!(
-        (e.registration_profile.is_none() || (e.fresh_asp && !e.service.is_nil())) && e.storage_bytes > 0,
+        !e.service.is_nil() && e.storage_bytes > 0,
         "workload storage not authorized"
     );
     let volume = File::options()
@@ -420,6 +318,7 @@ fn volatile_root() -> Result<&'static Path> {
 
 pub(super) fn prepare_limited(e: &Enrollment) -> Result<()> {
     authority(e)?;
+    ensure!(e.service.is_nil(), "registration-only identity required");
     volatile_root()?;
     let _lock = install::limited(e, true)?;
     Ok(())
@@ -427,6 +326,7 @@ pub(super) fn prepare_limited(e: &Enrollment) -> Result<()> {
 
 pub(super) fn activate_limited(e: &Enrollment) -> Result<()> {
     authority(e)?;
+    ensure!(e.service.is_nil(), "registration-only identity required");
     volatile_root()?;
     checked(
         "/usr/bin/systemctl",
@@ -435,24 +335,6 @@ pub(super) fn activate_limited(e: &Enrollment) -> Result<()> {
     )?;
     let _lock = install::limited(e, false)?;
     agent::start(e, Path::new(LIMITED))
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn read_pool_delivery(max_bytes: u64) -> Result<Vec<u8>> {
-    read_delivery(Path::new(LIMITED), max_bytes)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn read_delivery(root: &Path, max_bytes: u64) -> Result<Vec<u8>> {
-    let root = root.join("agent/state");
-    let owner = install::identity("asp-agent")?;
-    install::directory(&root, owner, 0o700, false)?;
-    install::read(
-        &root.join("pool-authorization.json"),
-        owner,
-        0o600,
-        max_bytes,
-    )
 }
 
 #[cfg(target_os = "linux")]
@@ -508,176 +390,36 @@ pub(super) fn read_fresh_endpoint(root: &Path) -> Result<(String, u16)> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn promote_fresh_storage(
-    e: &Enrollment, volume: &crate::volume::Volume, pool: Uuid, spki: &[u8; 32], binding: &[u8],
+    e: &Enrollment,
+    volume: &crate::volume::Volume,
+    pool: Uuid,
+    spki: &[u8; 32],
+    binding: &[u8],
 ) -> Result<()> {
+    authority(e)?;
+    ensure!(
+        !e.service.is_nil() && e.registration_profile == <[u8; 32]>::from(Sha256::digest(binding)),
+        "missing volume approval"
+    );
     let enrollment_lock = File::open(LIMITED)?;
     enrollment_lock.try_lock().context("pool enrollment busy")?;
-    ensure!(e.fresh_asp && registered_pool()? == (pool, *spki), "fresh registration changed");
+    ensure!(
+        registered_pool()? == (pool, *spki),
+        "fresh registration changed"
+    );
     for unit in ["actrium-check.service", "actrium-h20.service"] {
         checked("/usr/bin/systemctl", &["is-active", "--quiet", unit], &[])?;
     }
     let scope = format!("nahwa-{}", e.service.simple());
     crate::volume::mount_fresh(volume, &scope, &e.binding()?)?;
     let _volume = lock(e)?;
-    install::prepare_promotion(e, false)?;
-    install::exact(&e.root().join("control/fresh-volume.json"), binding, 0o600, 0, true)?;
-    agent::promote(e, pool, spki)
-}
-
-pub(super) fn prepare(e: &Enrollment, volume: &crate::volume::Volume) -> Result<()> {
-    let _volume = lock(e)?;
-    install::materialize(e, true, volume.whole())
-}
-
-pub(super) fn activate(e: &Enrollment, volume: &crate::volume::Volume) -> Result<()> {
-    let _volume = lock(e)?;
-    ensure!(
-        Path::new("/dev/tdx_guest")
-            .symlink_metadata()?
-            .file_type()
-            .is_char_device(),
-        "hardware qualification required"
-    );
-    for unit in ["actrium-check.service", "actrium-h20.service"] {
-        checked("/usr/bin/systemctl", &["is-active", "--quiet", unit], &[])?;
-    }
-    install::materialize(e, false, volume.whole())?;
-    agent::start(e, &e.root())
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn resume_storage(
-    storage: &crate::grants::Storage,
-    pool: Uuid,
-    agent: [u8; 32],
-    grant: &[u8],
-    generation: u64,
-) -> Result<()> {
-    use crate::{boot, registration::storage_enrollment};
-    crate::fresh::require_legacy()?;
-    let scope = storage.service_scope.context("missing original scope")?;
-    let service = storage.service.context("missing Service")?;
-    let e = storage_enrollment(service, storage.storage_bytes)?;
-    let original = storage_enrollment(scope, storage.storage_bytes)?;
-    authority(&e)?;
-    crate::volume::resume_pair(
-        &storage.volume,
-        (&format!("nahwa-{}", scope.simple()), &original.binding()?),
-        (&format!("nahwa-{}", service.simple()), &e.binding()?),
-    )?;
-    {
-        let _lock = lock(&e)?;
-        let root = e.root();
-        install::directory(&root, (0, 0), 0o711, false)?;
-        for (dir, mode) in [("control", 0o700), ("agent", 0o711)] {
-            install::directory(&root.join(dir), (0, 0), mode, false)?;
-        }
-        install::directory(
-            &root.join("agent/state"),
-            install::identity("asp-agent")?,
-            0o700,
-            false,
-        )?;
-        install::exact(&root.join(".prepared"), &e.binding()?, 0o600, 0, false)?;
-        install::exact(
-            &root.join("control/agent-ca.pem"),
-            e.agent_ca_pem.as_ref().context("missing CA")?.as_bytes(),
-            0o600,
-            0,
-            false,
-        )?;
-        ensure!(
-            pool_identity(&root)? == (pool, agent),
-            "Agent identity changed"
-        );
-        boot::freshness(
-            &root.join("control"),
-            generation,
-            &Sha256::digest(grant).into(),
-        )?;
-        install::refresh_tools(&e)?;
-        install::materialize(&e, false, true)?;
-        boot::store(&root.join("control"), "storage-grant.json", grant, 0o600)?;
-    }
-    crate::grants::current(storage, grant, None)?;
-    activate(&e, &storage.volume)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn promote_storage(
-    storage: &crate::grants::Storage,
-    pool: Uuid,
-    spki: &[u8; 32],
-    signed_grant: &[u8],
-) -> Result<()> {
-    crate::fresh::require_legacy()?;
-    let scope = storage
-        .service_scope
-        .context("missing signed volume scope")?;
-    let service = storage.service.context("missing signed Service slot")?;
-    let quota = storage.storage_bytes;
-    let volume = &storage.volume;
-    let e = crate::registration::storage_enrollment(service, quota)?;
-    authority(&e)?;
-    for unit in ["actrium-check.service", "actrium-h20.service"] {
-        checked("/usr/bin/systemctl", &["is-active", "--quiet", unit], &[])?;
-    }
-    let enrollment_lock = File::open(LIMITED)?;
-    enrollment_lock.try_lock().context("pool enrollment busy")?;
-    let volume_enrollment = crate::registration::storage_enrollment(scope, quota)?;
-    let volume_scope = format!("nahwa-{}", scope.simple());
-    // Preserve the disk binding while giving the new Service its own root.
-    let target_scope = format!("nahwa-{}", service.simple());
-    crate::volume::adopt(
-        volume,
-        (&volume_scope, &volume_enrollment.binding()?),
-        (&target_scope, &e.binding()?),
-    )?;
-    let _volume = lock(&e)?;
-    install::prepare_promotion(&e, volume.whole())?;
-
-    // The marker is written before the full Agent can advertise resources.
-    // It also prohibits the Broker from using the legacy deployment entry.
-    let root = e.root();
+    install::prepare_promotion(e)?;
     install::exact(
-        &root.join("control/storage-grant.json"),
-        signed_grant,
+        &e.root().join("control/fresh-volume.json"),
+        binding,
         0o600,
         0,
         true,
     )?;
-    crate::grants::current(storage, signed_grant, None)?;
-    agent::promote(&e, pool, spki)?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn read_active_profile() -> Result<Vec<u8>> {
-    let run = volatile_root()?;
-    install::read(
-        &run.join("registration-profile.json"),
-        (0, 0),
-        0o644,
-        16 * 1024,
-    )
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn read_active_storage(root: &Path) -> Result<Vec<u8>> {
-    install::read(
-        &root.join("control/storage-grant.json"),
-        (0, 0),
-        0o600,
-        16 * 1024,
-    )
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn read_deployment(root: &Path) -> Result<Vec<u8>> {
-    install::read(
-        &root.join("control/release/deployment.json"),
-        (0, 0),
-        0o600,
-        64 * 1024,
-    )
+    agent::promote(e, pool, spki)
 }

@@ -1,10 +1,8 @@
 # Authorizing Service RPC
 
-Use matching Actrium and Nahwa revisions with the measured RPC protocol. The
-signed assignment uses `actrium/asp-local-release/5` and
-`actrium/compute-deployment/4`; its Guest-facing admission projection uses
-`actrium/compute-ticket/2`. Earlier deployments, Guests and clients using the
-separate protected session protocol do not interoperate with this path.
+Use matching Actrium and Nahwa revisions. The ASP direct approval binds
+the volume, release and deployment under `actrium/asp-direct-deployment/1`.
+The Guest-facing admission projection uses `actrium/compute-ticket/2`.
 
 ## Service approval
 
@@ -15,61 +13,32 @@ configuration, including its public signing key and policy digest. The
 deployment's Verifier key must match. Authenticate the Profile and its trust
 root independently; a placement record cannot establish its own trust root.
 
-Reserve a unique nonzero Service UUID before provisioning the host. Bind it
-to first-boot `enrollment.service`, the operator-signed release's
-`service_id`, ASP placement and the signed deployment's `service`. The
-broker reads its fixed identity from `control/service.id`. Reject a UUID
-collision or any mismatch. Each operation has a fresh operation ID and launch
-instance while retaining the approved Service UUID.
+Register the Agent first. Reserve a unique nonzero Service UUID for the
+[approved volume](../images/actrium-os/PROVISIONING.md#activate-a-volume).
+Bind that UUID and pool to the release and deployment. A replacement
+instance must have a new operation and lease.
 
-1. Approve one Service. Set `package_ref` to its exact selection key. Include
-   its publisher key and ID, type, version and digest in `package.service`.
-   Omit `package.front`. Bind the Service ID, pool, resources and hardware
-   policy. The ASP audience comes from the trusted ASP endpoint.
-2. Sign the canonical approval under `actrium/asp-local-release/5`. Bind the
-   signed manifest, archive, size, OCI image, model index and RPC file digest.
-   Keep the full archive on the worker when using local delivery.
-3. Submit the approval, manifest, detached signature and any signed
-   `manifest.lock.toml` through the restricted ASP management channel.
-   Publish an active invite-only Realm and verify its current signed
-   AppProfile with the trusted Realm authority.
-4. Sign the deployment under `actrium/compute-deployment/4`. Include the same
-   `package_ref`, exact Profile digest and sequence, Service and pool IDs,
-   launch inventory, model and boot references. The launcher checks the
-   operator commitment; Hyper and Loran verify the Realm independently. Run
-   `nahwa-loran compute` with `--asp-audience` from trusted local configuration.
-
-Runtime admission and Service readiness do not require a connected caller.
-An RPC also requires an authenticated same-Realm caller, a signed direct
-dependency, the exact ACL and approved route, and current authorization for
-the actual channel. Guests cannot open unapproved outbound connections.
+1. Select the non-Front package by its exact `package_ref`. Bind the
+   Publisher identity, type, archive size and digest, signed manifest,
+   OCI layer, model, RPC contract, resources and hardware policy.
+2. Authenticate the current signed Realm AppProfile. Commit its exact
+   bytes and sequence, the launcher and verifier keys, inventory, device
+   and boot references in the ASP deployment.
+3. Use the existing restricted ASP management route to authorize the
+   direct Test deployment. The Agent accepts direct tasks only after
+   activation. The Broker checks the current operation and revision
+   through ASP before launch. The Launcher checks the approval against
+   the selected volume, Realm profile and actual package.
+4. Configure [Loran](loran-verifier.md) independently. Hyper and Loran
+   authenticate the Realm. A browser receives the Front separately.
 
 ### Reissue an assignment
 
-Use the operator build of `actr` and fresh private directories. Put the
-signed Service's `manifest.toml` and raw `manifest.sig` in `$RELEASE`. Include
-its exact `manifest.lock.toml` if signed. Keep the operator's 32-byte seed in
-a protected file outside these directories.
-
-```sh
-actr confidential approve "$RELEASE_DOCUMENT" "$OPERATOR_KEY" "$RELEASE"
-```
-
-Submit `$RELEASE/prepare.json` through the authorized ASP management route and
-retain `approval.json` and `operator.pub`. Authenticate and save the exact
-signed Profile as `$RELEASE/profile.json`. Update the deployment's release
-digest, Profile digest and sequence, Service and pool IDs, inventory, hardware
-reference and expiration before signing.
-
-```sh
-actr confidential sign-deployment "$DEPLOYMENT_DOCUMENT" "$OPERATOR_KEY" "$RELEASE" "$OUTPUT"
-```
-
-Provision the matching signed deployment, approval and Profile together.
-Keep prior authorizations separate. The broker authorizes the assignment
-before reporting a cache hit, and the launcher still checks the complete
-archive, signature, runtime and model resources. A browser retrieves the
-approved Front separately; do not upload a model archive to serve a Front.
+Drain the original operation and confirm GPU release. Use ASP to authorize
+the replacement with an updated generation. Replace the verifier's pinned
+inputs and restart the verifier as needed. A cached package, saved
+approval or old operation cannot authorize a restart. Each caller still
+needs the correct direct dependency, ACL, route and channel authorization.
 
 CUDA, Triton, TorchInductor and vLLM compilation caches are volatile in both
 Debug and production. The Launcher directs their cache locations to the
@@ -164,10 +133,10 @@ background. The launcher briefly waits for a verified report before binding
 hardware evidence. If reporting is unavailable, the separately verified
 runtime may continue under its fallback binding but remains unverified in
 Discovery. A missing current controlled result cannot authorize measured RPC.
-Discovery checks the state against the current signed runtime admission and
-independently revalidates the local release, manifest, dependency lock and
-Publisher key. Configure `operator_public_key` from an independent trust
-anchor; the ASP record cannot supply its own trust key.
+Discovery checks the state against current signed runtime admission.
+The Fresh ASP compute verifier requires an active direct approval and
+an independent measured release baseline. A successful placement alone
+does not establish a controlled Discovery result.
 
 Loran can project this admission as `CONTROLLED` when the placement and GPU
 lease are current, the independently signed OS baseline remains valid, and

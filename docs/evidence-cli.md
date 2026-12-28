@@ -75,11 +75,14 @@ and the overall hardware appraisal budget is 95 seconds.
 ## Audit prior receipts
 
 ```sh
-actr confidential evidence audit "$OPERATOR_PUB_HEX" "$DEPLOYMENT_DIR" < "$RECEIPTS"
+actr confidential evidence audit "$ASP_APPROVAL_DIGEST_HEX" "$DEPLOYMENT_DIR" < "$RECEIPTS"
 ```
 
-Use the independently trusted operator key, signed deployment files and
-the original ordered receipt journal. Historical decisions and renewals
-are checked against the selected deployment. An authorized missing-expiry
-exception must match that deployment. A valid historical chain provides
-no proof that a current grant remains active.
+Obtain the 32-byte `DirectDeploymentApproval::digest()` independently
+from trusted ASP records and pass it as lowercase hex. It is a protocol
+digest, distinct from the hash of a JSON file. Put the corresponding
+`direct-approval.json` in the directory. The CLI validates the approval,
+the signed authority digest, the embedded deployment and the ordered
+receipt journal. An optional `endorsements.json` must scope a missing-expiry
+exception to that deployment. A historical receipt cannot establish current
+authorization.

@@ -154,28 +154,16 @@ After the immutable OS and Runtime checks, `actrium-check.service` checks
 role separation, device prerequisites and offline defaults.
 `actrium-h20.service` is conditional on the TDX device.
 `actrium-provision.service` requires the local check and runs after the
-hardware probe. Without media, the guest stays offline. With external
-authorization the Rust provisioner verifies the release authority's
-delegation and the operator's signed seed before inspecting optional
-storage. Only `enroll` can open the volatile network gate. Workload-capable
-enrollment requires TDX and a successful accelerator check. Limited
-registration conveys no hardware qualification. `prepare` runs offline,
-including in QEMU. Neither mode grants application admission.
+hardware probe. A guest without bootstrap data stays offline. The
+[Fresh ASP profile](PROVISIONING.md) binds the network policy, trust
+anchors, resource limits and installed tool digests across instances.
+The instance supplies its ASP endpoint and invitation through metadata.
 
-An absent, uninitialized, occupied or undersized volume cannot block
-registration with valid credentials. The Agent then uses volatile state
-under `/run/actrium/registration`, reports zero storage and cannot request
-workload launches. The broker remains stopped. Deployment requires a
-user-authorized volume. A missing service archive can be fetched from
-ACTR Package. Both cached and downloaded bytes must match the approved
-deployment digest and signature before use.
-
-The OS includes ext4 and VirtIO networking support. Networkd, its socket,
-resolved and timesyncd have no automatic activation links and require a
-volatile authorization marker. A signed network policy selects a single
-NIC and supplies DNS and NTP settings under `/run/systemd`. Operator login
-services remain disabled. See [the provisioning contract](PROVISIONING.md)
-for selection, failure behavior and the separately authenticated Agent.
+The Agent registers under `/run/actrium/registration` with no storage
+or workload profiles. Separate ASP authorization and explicit activation
+of a dedicated fresh volume are required before the Broker starts.
+Deployment then requires a matching online approval. The boot process
+never formats a volume or grants model access. Login services stay disabled.
 
 ### Boot contract
 
@@ -213,8 +201,8 @@ separate trusted channel. A public key included in a download cannot establish
 trust by itself.
 
 [Export](dev/export.py) verifies a private snapshot of the named files.
-It reconstructs the disk once from that QCOW2, checks the provision
-operator against the extracted root, and checks the final QCOW2 and
+It reconstructs the disk once from that QCOW2, checks the reviewed Fresh
+ASP profile against the extracted root, and checks the final QCOW2 and
 each verification archive member against the snapshot before publication. It excludes RAW, logs, QEMU variable
 stores, evidence, private marker lists, credentials, development
 fixtures and build caches. The three [local candidate files](dev/PRERELEASE.md#release-assets)
@@ -234,7 +222,7 @@ evidence. Only Loran Verifier can make a live decision.
 | --- | --- |
 | G0 · Configuration | Pinned mkosi and Ubuntu snapshot, matching package and build-tool inventories, rejected input substitutions. |
 | G1 · Staging | Reviewed binary digests, driver ABI, target loader checks, separate Runtime, locked identities and credential exclusions. |
-| G2 · Isolated boot | Independent disk readback and the [QEMU matrix](dev/README.md#disposable-boots). Verify offline preparation, restart, unavailable storage and unchanged disks for rejected or unusable fixtures on new builds. No real enrollment or inference occurs. |
+| G2 · Isolated boot | Independent disk readback and the [QEMU matrix](dev/README.md#disposable-boots). Check missing, empty and rejected metadata on builds with metadata support. No real enrollment or inference occurs. |
 | G3 · Native CVM | A new candidate boot, externally approved firmware and measurements, fresh enrollment and authenticated CPU evidence. Reject earlier credentials and references. |
 | G4 · Native accelerator | Verified device assignment, CUDA, lease fencing and a complete signed workload through ASP. Check readiness without a client, then verify encrypted inference from a separately authenticated caller. Repeat renewal, cancellation, revocation and teardown. |
 | G5 · Promotion | Independent clean rebuild comparison, approved OS and Runtime pair, tested revocation and rollback, license review and explicit distribution approval. |

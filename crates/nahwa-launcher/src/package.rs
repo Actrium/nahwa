@@ -2,13 +2,13 @@
 //! contracts, and routes) directly from the ZIP64 archive without hashing the
 //! full multi-GB archive, model weights, or runtime image at startup.
 use crate::spec::Workload;
+#[cfg(any(target_os = "linux", test))]
+use actr_pack::oci::OCI_GUEST_LOG_CAPABILITY;
 use actr_pack::{
     ActrPackageManifest, MAX_ARCHIVE_BYTES, ValidatedActrIdentity, compute_key_id,
     egress::PRIVACY_CONTRACT_PATH,
     oci::{CONTAINER_PROFILE, OCI_AMD64_PLATFORM, OCI_IPC_PROFILE},
 };
-#[cfg(any(target_os = "linux", test))]
-use actr_pack::oci::OCI_GUEST_LOG_CAPABILITY;
 use actr_protocol::verifier::{decode_digest, hash_bytes};
 use anyhow::{Context, Result, ensure};
 use asp_protocol::Artifact;
@@ -121,7 +121,11 @@ fn validate_manifest(
         (1..=MAX_MODEL_FILES).contains(&index.entries().len()),
         "unexpected model file count"
     );
-    for required_path in [spec.oci.as_str(), spec.contract.as_str(), PRIVACY_CONTRACT_PATH] {
+    for required_path in [
+        spec.oci.as_str(),
+        spec.contract.as_str(),
+        PRIVACY_CONTRACT_PATH,
+    ] {
         let entry = m
             .files
             .iter()
@@ -166,9 +170,9 @@ fn validate_manifest(
     let mut bytes = 0u64;
     for (name, digest) in index.entries() {
         let full_path = format!("{}{name}", spec.model_prefix);
-        let resource = files_by_path
-            .get(full_path.as_str())
-            .with_context(|| format!("model inventory entry missing from signed files: {full_path}"))?;
+        let resource = files_by_path.get(full_path.as_str()).with_context(|| {
+            format!("model inventory entry missing from signed files: {full_path}")
+        })?;
         ensure!(
             resource.sha256 == hex::encode(digest),
             "model inventory differs from signed resources"
@@ -317,8 +321,8 @@ impl ResourceView {
         use std::os::unix::fs::FileExt;
         self.check()?;
         let remaining = self.size.saturating_sub(offset);
-        let n = usize::try_from(remaining.min(out.len() as u64))
-            .context("resource range overflow")?;
+        let n =
+            usize::try_from(remaining.min(out.len() as u64)).context("resource range overflow")?;
         if n == 0 {
             return Ok(0);
         }
@@ -500,13 +504,21 @@ fn open_verified_metadata(
     .map_err(|e| anyhow::anyhow!("invalid actr identity: {e}"))?;
     verify_archive_directory(archive, &manifest)?;
 
-    let index_raw =
-        read_signed_metadata(archive, &manifest, &expected.spec.index, INDEX_LIMIT as usize)?;
+    let index_raw = read_signed_metadata(
+        archive,
+        &manifest,
+        &expected.spec.index,
+        INDEX_LIMIT as usize,
+    )?;
     let index = ModelIndex::parse(&index_raw, expected.model_sha256)?;
     let (bytes, runtime) = validate_manifest(&manifest, expected, &index)?;
 
-    let privacy_raw =
-        read_signed_metadata(archive, &manifest, PRIVACY_CONTRACT_PATH, INDEX_LIMIT as usize)?;
+    let privacy_raw = read_signed_metadata(
+        archive,
+        &manifest,
+        PRIVACY_CONTRACT_PATH,
+        INDEX_LIMIT as usize,
+    )?;
     check_privacy_contract(&manifest, &privacy_raw)?;
 
     let has_deps = !manifest.dependencies.is_empty();
@@ -529,7 +541,11 @@ fn open_verified_metadata(
             let bytes = read_signed_metadata(archive, &manifest, path, INDEX_LIMIT as usize)?;
             dep_contracts.insert(alias.clone(), bytes);
         }
-        let lock = if manifest.files.iter().any(|e| e.path == "manifest.lock.toml") {
+        let lock = if manifest
+            .files
+            .iter()
+            .any(|e| e.path == "manifest.lock.toml")
+        {
             Some(read_signed_metadata(
                 archive,
                 &manifest,
@@ -542,8 +558,12 @@ fn open_verified_metadata(
         (lock, dep_contracts)
     };
 
-    let proto =
-        read_signed_metadata(archive, &manifest, &expected.spec.contract, INDEX_LIMIT as usize)?;
+    let proto = read_signed_metadata(
+        archive,
+        &manifest,
+        &expected.spec.contract,
+        INDEX_LIMIT as usize,
+    )?;
     let _ = std::str::from_utf8(&proto).context("RPC contract is not valid UTF-8")?;
 
     Ok(VerifiedMetadata {
@@ -677,74 +697,13 @@ impl Package {
     }
 
     /// The request comes from the signed manifest; approval comes from the
-    /// independently operator-signed release.
+    /// ASP-approved release.
     #[cfg(target_os = "linux")]
     pub(crate) fn guest_log(&self, allowed: bool) -> Result<bool> {
         guest_log(&self.manifest, allowed)
     }
     pub fn signature(&self) -> &[u8] {
         &self.sig_raw
-    }
-
-    /// Authenticate dependency metadata from the same verified manifest
-    /// metadata loaded during open. Neither an Agent-selected path nor a
-    /// detached lock is used.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn verify_dependencies(
-        &self,
-        release: &asp_protocol::local::VerifiedRelease<'_>,
-        selection: &actr_protocol::app_profile::AppPackageSelection,
-    ) -> Result<()> {
-        self.revalidate()?;
-        release.verify_dependencies(
-            selection,
-            self.manifest(),
-            self.signature(),
-            |path, limit| {
-                let entry = self
-                    .manifest
-                    .files
-                    .iter()
-                    .find(|entry| entry.path == path)
-                    .ok_or_else(|| {
-                        actr_pack::PackError::InvalidPackage("undeclared metadata".into())
-                    })?;
-                if entry.size > limit as u64 {
-                    return Err(actr_pack::PackError::InvalidPackage(
-                        "metadata exceeds requested limit".into(),
-                    ));
-                }
-                let bytes = self.cached_metadata(path).ok_or_else(|| {
-                    actr_pack::PackError::InvalidPackage("metadata not loaded".into())
-                })?;
-                if bytes.len() > limit {
-                    return Err(actr_pack::PackError::InvalidPackage(
-                        "metadata exceeds requested limit".into(),
-                    ));
-                }
-                Ok(bytes.to_vec())
-            },
-        )?;
-        self.revalidate()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn cached_metadata(&self, path: &str) -> Option<&[u8]> {
-        if path == self.spec.contract {
-            return Some(&self.proto);
-        }
-        if path == PRIVACY_CONTRACT_PATH {
-            return Some(&self.privacy_raw);
-        }
-        if path == "manifest.lock.toml" {
-            return self.lock_raw.as_deref();
-        }
-        for (alias, dep) in &self.manifest.dependencies {
-            if dep.contract.as_deref() == Some(path) {
-                return self.dep_contracts.get(alias).map(Vec::as_slice);
-            }
-        }
-        None
     }
 
     pub fn proto(&self) -> &[u8] {

@@ -1,7 +1,7 @@
 //! Only the broker snapshot and root-owned trust directory select a workload.
 use super::*;
-use actr_protocol::{app_profile::jcs, signed_json, verifier::compute::POLICY_VERSION};
-use asp_protocol::{authorization::DirectDeploymentApproval, local::{Release, SignedRelease}};
+use actr_protocol::{app_profile::jcs, signed_json};
+use asp_protocol::{authorization::DirectDeploymentApproval, local::Release};
 use nahwa_integrity::tree::trusted_file_digest;
 use serde::Deserialize;
 use std::{
@@ -10,7 +10,6 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt, chown},
     process::{Command, Stdio},
     sync::Mutex,
-    thread,
 };
 
 const AUTHORITY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -74,71 +73,9 @@ impl CurrentAuthority {
     }
 }
 
-fn verify_current(service: Uuid, deployment_sha256: &[u8; 32]) -> Result<()> {
-    run_current(
-        Path::new("/usr/local/libexec/nahwa-provision"),
-        service,
-        deployment_sha256,
-        AUTHORITY_TIMEOUT,
-    )
-}
-
-fn run_current(
-    program: &Path,
-    service: Uuid,
-    deployment_sha256: &[u8; 32],
-    timeout: Duration,
-) -> Result<()> {
-    let start = Instant::now();
-    let mut child = Command::new(program)
-        .args([
-            "verify-current",
-            &service.to_string(),
-            &hex::encode(deployment_sha256),
-        ])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("current authorization unavailable")?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                ensure!(start.elapsed() < timeout, "current authorization timed out");
-                ensure!(
-                    status.success(),
-                    match status.code() {
-                        Some(20) => "live authorization deadline exceeded",
-                        Some(21) => "no authenticated authority response",
-                        Some(22) => "authenticated authority unavailable",
-                        Some(23) => "authority did not confirm current authorization",
-                        Some(24) => "invalid live authorization reply",
-                        Some(25) => "authenticated authority reply interrupted",
-                        _ => "current authorization refused",
-                    }
-                );
-                return Ok(());
-            }
-            Ok(None) if start.elapsed() < timeout => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Err(error) = result {
-                    return Err(error.into());
-                }
-                anyhow::bail!("current authorization timed out");
-            }
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Accounts {
-    operator: String,
     pub guest_uid: u32,
     pub guest_gid: u32,
     pub hyper_uid: u32,
@@ -206,25 +143,6 @@ fn decode<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     )?)?)?)
 }
 
-fn signed_files(root: &Path) -> Result<[[u8; 32]; 4]> {
-    let release = root.join("control/release");
-    Ok([
-        hash_bytes(&read(&release.join("approval.json"), 65536, false)?),
-        hash_bytes(&read(&release.join("deployment.json"), 65536, false)?),
-        hash_bytes(&read(&release.join("deployment.sig"), 64, false)?),
-        hash_bytes(&read(&release.join("profile.json"), 512 * 1024, false)?),
-    ])
-}
-
-fn check_local_authorization(root: &Path, service: Uuid, expected: &[[u8; 32]; 4]) -> Result<()> {
-    ensure!(
-        root == Path::new("/data").join(format!("nahwa-{}", service.simple()))
-            && signed_files(root)? == *expected,
-        "local authorization changed"
-    );
-    Ok(())
-}
-
 fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
     fs::create_dir(path)?;
     chown(path, Some(uid), Some(gid))?;
@@ -238,47 +156,55 @@ struct Approved {
     profile: Vec<u8>,
 }
 
-enum Approval {
-    Operator { release: Box<SignedRelease>, deployment_signature: [u8; 64], signed_files: [[u8; 32]; 4] },
-    Direct { approval: Box<DirectDeploymentApproval>, marker: [u8; 32] },
+struct Approval {
+    direct: DirectDeploymentApproval,
+    marker: [u8; 32],
 }
 
 impl Approval {
     fn release(&self) -> &Release {
-        match self {
-            Self::Operator { release, .. } => &release.release,
-            Self::Direct { approval, .. } => &approval.release,
-        }
+        &self.direct.release
     }
 
     fn check_local(&self, root: &Path, service: Uuid) -> Result<()> {
-        match self {
-            Self::Operator { signed_files, .. } => check_local_authorization(root, service, signed_files),
-            Self::Direct { marker, .. } => {
-                ensure!(hash_bytes(&read(&root.join("control/fresh-volume.json"), 8192, true)?) == *marker,
-                    "fresh volume binding changed");
-                Ok(())
-            }
-        }
+        ensure!(
+            root == Path::new("/data").join(format!("nahwa-{}", service.simple()))
+                && hash_bytes(&read(&root.join("control/fresh-volume.json"), 8192, true)?)
+                    == self.marker,
+            "fresh volume binding changed"
+        );
+        Ok(())
     }
 
     fn check_online(&self, service: Uuid, operation: Uuid, revision: u64) -> Result<()> {
-        match self {
-            Self::Operator { signed_files, .. } => verify_current(service, &signed_files[1]),
-            Self::Direct { approval, .. } => {
-                ensure!(&direct_approval(service, operation, revision)? == approval.as_ref(),
-                    "direct deployment approval changed");
-                Ok(())
-            }
-        }
+        ensure!(
+            direct_approval(service, operation, revision)? == self.direct,
+            "direct deployment approval changed"
+        );
+        Ok(())
     }
 }
 
-fn direct_approval(service: Uuid, operation: Uuid, revision: u64) -> Result<DirectDeploymentApproval> {
+fn direct_approval(
+    service: Uuid,
+    operation: Uuid,
+    revision: u64,
+) -> Result<DirectDeploymentApproval> {
     let output = Command::new("/usr/bin/timeout")
-        .args(["-k", "1", "4", "/usr/local/libexec/nahwa-provision", "verify-direct-deployment",
-               &service.to_string(), &operation.to_string(), &revision.to_string()])
-        .env_clear().stdin(Stdio::null()).stderr(Stdio::null()).output()?;
+        .args([
+            "-k",
+            "1",
+            "4",
+            "/usr/local/libexec/nahwa-provision",
+            "verify-direct-deployment",
+            &service.to_string(),
+            &operation.to_string(),
+            &revision.to_string(),
+        ])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
     if matches!(output.status.code(), Some(75) | Some(124)) {
         return Err(anyhow::Error::new(
             crate::authority::TransientVerifierError(
@@ -286,130 +212,162 @@ fn direct_approval(service: Uuid, operation: Uuid, revision: u64) -> Result<Dire
             ),
         ));
     }
-    ensure!(output.status.success() && (1..=144 * 1024).contains(&output.stdout.len()),
-        "direct deployment approval unavailable");
+    ensure!(
+        output.status.success() && (1..=144 * 1024).contains(&output.stdout.len()),
+        "direct deployment approval unavailable"
+    );
     Ok(serde_json::from_value(signed_json::parse(&output.stdout)?)?)
 }
 
-fn authorize_direct(root: &Path, service: Uuid, operation: Uuid, revision: u64, asp: &asp_protocol::Deployment) -> Result<Approved> {
+fn authorize(
+    root: &Path,
+    service: Uuid,
+    operation: Uuid,
+    revision: u64,
+    asp: &asp_protocol::Deployment,
+) -> Result<Approved> {
     let control = root.join("control");
     let accounts: Accounts = decode(&control.join("accounts.json"))?;
     accounts.validate()?;
-    ensure!(accounts.operator.is_empty(), "unexpected Operator configuration for fresh volume");
     let marker = hash_bytes(&read(&control.join("fresh-volume.json"), 8192, true)?);
     let approval = direct_approval(service, operation, revision)?;
     let deployment = approval.deployment.clone();
-    ensure!(approval.matches_assignment(asp) && deployment.service == service
-        && deployment.generation != 0 && asp.generate_peer_acl,
-        "task differs from the current direct deployment approval");
-    let profile = asp.realm_profile.as_deref().context("missing signed Test App Profile")?.as_bytes().to_vec();
+    ensure!(
+        approval.matches_assignment(asp)
+            && deployment.service == service
+            && deployment.generation != 0
+            && asp.generate_peer_acl,
+        "task differs from the current direct deployment approval"
+    );
+    let profile = asp
+        .realm_profile
+        .as_deref()
+        .context("missing signed Test App Profile")?
+        .as_bytes()
+        .to_vec();
+    ensure!(
+        hash_bytes(&profile) == deployment.profile,
+        "different App Profile"
+    );
     let document = parse_profile(&profile, asp)?;
-    approval.release.verify_selection(document.selection.as_ref().context("missing package selection")?)?;
-    let provider = String::from_utf8(read(&root.join("agent/provider"), 255, false)?)?;
-    let provider = provider.trim();
+    approval.release.verify_selection(
+        document
+            .selection
+            .as_ref()
+            .context("missing package selection")?,
+    )?;
+    let provider = control::provider(root)?;
     ensure!(
         approval.release.audience == provider,
         "direct deployment does not match the measured ASP provider"
     );
-    Ok(Approved { accounts, deployment, profile, approval: Approval::Direct { approval: Box::new(approval), marker } })
-}
-
-fn parse_profile(raw: &[u8], asp: &asp_protocol::Deployment) -> Result<actr_protocol::app_profile::AppProfile> {
-    let document: actr_protocol::app_profile::AppProfile = serde_json::from_value(signed_json::parse(raw)?)?;
-    document.validate_fields(&asp.realm).map_err(anyhow::Error::msg)?;
-    let domain = actr_protocol::uri::parse_realm_name(&asp.realm)?;
-    ensure!(document.app.name == asp.realm && document.provider.id == domain.domain()
-        && document.app.status == actr_protocol::app_profile::AppStatus::Active
-        && asp.open_join == (document.policy.membership == actr_protocol::app_profile::MembershipMode::Open)
-        && document.sequence == asp.profile_sequence, "unrelated App Profile");
-    Ok(document)
-}
-
-fn authorize(root: &Path, service: Uuid, operation: Uuid, revision: u64, asp: &asp_protocol::Deployment) -> Result<Approved> {
-    match Path::new("/etc/actrium/fresh-asp-profile.json").symlink_metadata() {
-        Ok(_) => return authorize_direct(root, service, operation, revision, asp),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
-    let signed_files = signed_files(root)?;
-    let control = root.join("control");
-    let release = control.join("release");
-    let c = release.symlink_metadata()?;
-    ensure!(
-        c.is_dir() && c.uid() == 0 && c.mode() & 0o022 == 0,
-        "untrusted release root"
-    );
-    let accounts: Accounts = decode(&control.join("accounts.json"))?;
-    accounts.validate()?;
-    let deployment: Deployment = decode(&release.join("deployment.json"))?;
-    let operator = VerifyingKey::from_bytes(&hex_bytes(&accounts.operator)?)?;
-    let now = now_ms();
-    let deployment_signature: [u8; 64] = read(&release.join("deployment.sig"), 64, false)?
-        .as_slice()
-        .try_into()?;
-    deployment
-        .verify(&operator, &deployment_signature, now)
-        .map_err(anyhow::Error::msg)?;
-    let approval: SignedRelease = decode(&release.join("approval.json"))?;
-    let authorized = approval.verify(
-        &operator,
-        deployment.pool,
-        &crate::control::provider(root)?,
-        now,
-    )?;
-    let r = authorized.release();
-    let profile = read(&release.join("profile.json"), 512 * 1024, false)?;
-    ensure!(
-        deployment.profile == hash_bytes(&profile)
-            && r.service_id == service
-            && deployment.service == r.service_id
-            && deployment.package_ref == r.package_ref
-            && deployment.realm == asp.realm
-            && deployment.profile_sequence == asp.profile_sequence
-            && asp.generate_peer_acl
-            && asp.realm_profile.as_deref().map(str::as_bytes) == Some(&profile)
-            && deployment.release == r.digest()?
-            && deployment.archive == hex_bytes(&r.package.service.sha256)?
-            && deployment.manifest == hex_bytes(&r.manifest_sha256)?
-            && deployment.model == hex_bytes(&r.model_sha256)?
-            && deployment.hardware_profile == hex_bytes(&r.hardware_profile_sha256)?
-            && r.public_only
-            && r.policy == POLICY_VERSION,
-        "unapproved assignment"
-    );
-    let document = parse_profile(&profile, asp)?;
-    let selection = document
-        .selection
-        .as_ref()
-        .context("missing package selection")?;
-    r.verify_selection(selection)?;
-    // This authenticates the operator's commitment, not the Realm signature.
-    // Hyper and Loran must independently authenticate the Realm before use.
-    authorized
-        .verify_committed_profile(&profile, &deployment, &deployment_signature, now)?
-        .verify_deployment(asp, service, deployment.pool)?;
-
     Ok(Approved {
         accounts,
         deployment,
-        approval: Approval::Operator { release: Box::new(approval), deployment_signature, signed_files },
         profile,
+        approval: Approval {
+            direct: approval,
+            marker,
+        },
     })
 }
 
-/// Presence is only a transfer hint. Every launch authenticates the full archive.
-pub(crate) fn cache_status(root: &Path, service: Uuid, operation: Uuid, revision: u64, raw: &[u8]) -> Result<bool> {
+fn parse_profile(
+    raw: &[u8],
+    asp: &asp_protocol::Deployment,
+) -> Result<actr_protocol::app_profile::AppProfile> {
+    let document: actr_protocol::app_profile::AppProfile =
+        serde_json::from_value(signed_json::parse(raw)?)?;
+    document
+        .validate_fields(&asp.realm)
+        .map_err(anyhow::Error::msg)?;
+    let domain = actr_protocol::uri::parse_realm_name(&asp.realm)?;
+    ensure!(
+        document.app.name == asp.realm
+            && document.provider.id == domain.domain()
+            && document.app.status == actr_protocol::app_profile::AppStatus::Active
+            && asp.open_join
+                == (document.policy.membership == actr_protocol::app_profile::MembershipMode::Open)
+            && document.sequence == asp.profile_sequence,
+        "unrelated App Profile"
+    );
+    Ok(document)
+}
+
+/// Bind a cold spool check to the same operation throughout verification.
+pub struct SpoolApproval {
+    root: PathBuf,
+    snapshot: PathBuf,
+    operation: Uuid,
+    revision: u64,
+    approved: Approved,
+}
+
+impl SpoolApproval {
+    pub fn current(root: &Path) -> Result<Self> {
+        let snapshot = control::current_snapshot(root)?;
+        let (service, operation, revision, asp) = control::assignment(root, &snapshot)?;
+        let approved = authorize(root, service, operation, revision, &asp)?;
+        let check = Self {
+            root: root.to_owned(),
+            snapshot,
+            operation,
+            revision,
+            approved,
+        };
+        check.check_local()?;
+        Ok(check)
+    }
+
+    pub fn direct(&self) -> &DirectDeploymentApproval {
+        &self.approved.approval.direct
+    }
+
+    pub fn profile(&self) -> &[u8] {
+        &self.approved.profile
+    }
+
+    pub fn check_local(&self) -> Result<()> {
+        let (service, operation, revision, _) = control::assignment(&self.root, &self.snapshot)?;
+        ensure!(
+            service == self.direct().deployment.service
+                && operation == self.operation
+                && revision == self.revision,
+            "spool operation superseded"
+        );
+        self.approved.approval.check_local(&self.root, service)
+    }
+
+    pub fn check_online(&self) -> Result<()> {
+        self.check_local()?;
+        self.approved.approval.check_online(
+            self.direct().deployment.service,
+            self.operation,
+            self.revision,
+        )?;
+        self.check_local()
+    }
+}
+
+/// Authenticate the complete assignment before the Broker commits an operation.
+pub(crate) fn approved_artifact(
+    root: &Path,
+    service: Uuid,
+    operation: Uuid,
+    revision: u64,
+    raw: &[u8],
+) -> Result<([u8; 32], u64)> {
     let asp = serde_json::from_value(signed_json::parse(raw)?)?;
     let a = authorize(root, service, operation, revision, &asp)?;
     a.approval.check_local(root, service)?;
-    if matches!(a.approval, Approval::Operator { .. }) {
-        a.approval.check_online(service, operation, revision)?;
-        a.approval.check_local(root, service)?;
-    }
-    package::incoming::present(root, a.deployment.archive, a.approval.release().size)
+    Ok((a.deployment.archive, a.approval.release().size))
 }
 
 impl Boot {
+    pub(super) fn direct(&self) -> &DirectDeploymentApproval {
+        &self.approval.direct
+    }
+
     pub(super) fn prepare(root: &Path, snapshot: &Path) -> Result<Self> {
         let (service, operation, revision, asp) = control::assignment(root, snapshot)?;
         let Approved {
@@ -419,7 +377,10 @@ impl Boot {
             profile,
         } = authorize(root, service, operation, revision, &asp)?;
         let authority = CurrentAuthority::default();
-        authority.check_online(|| approval.check_local(root, service), || approval.check_online(service, operation, revision))?;
+        authority.check_online(
+            || approval.check_local(root, service),
+            || approval.check_online(service, operation, revision),
+        )?;
         let control = root.join("control");
         let key = SigningKey::from_bytes(
             read(&control.join("launcher.key"), 32, true)?
@@ -492,7 +453,10 @@ impl Boot {
     pub(super) fn check_fresh(&self) -> Result<()> {
         self.authority.check_online(
             || self.check_local_state(),
-            || self.approval.check_online(self.deployment.service, self.operation, self.revision),
+            || {
+                self.approval
+                    .check_online(self.deployment.service, self.operation, self.revision)
+            },
         )
     }
 
@@ -563,54 +527,21 @@ impl Boot {
             },
             current,
         )?;
-        match &self.approval {
-            Approval::Operator {
-                release: signed,
-                deployment_signature,
-                ..
-            } => {
-                let operator = VerifyingKey::from_bytes(&hex_bytes(&self.accounts.operator)?)?;
-                let release = signed.verify(&operator, d.pool, &r.audience, now_ms())?;
-                release.verify_metadata(package.manifest(), package.signature())?;
-                let committed = release.verify_committed_profile(
-                    &self.profile,
-                    d,
-                    deployment_signature,
-                    now_ms(),
-                )?;
-                committed.verify_deployment(&self.asp, d.service, d.pool)?;
-                package.verify_dependencies(&release, committed.selection())?;
-            }
-            Approval::Direct { approval, .. } => {
-                let manifest = r.verify_metadata(package.manifest(), package.signature())?;
-                let document = parse_profile(&self.profile, &self.asp)?;
-                let selection = document
-                    .selection
-                    .as_ref()
-                    .context("missing package selection")?;
-                if !manifest.dependencies.is_empty()
-                    && let Some(lock_raw) = package.lock()
-                {
-                    let lock = asp_protocol::local::checked_lock(
-                        &manifest,
-                        Some(std::str::from_utf8(lock_raw)?),
-                    )?;
-                    let locked =
-                        asp_protocol::local::locked_types(&lock, selection, &d.package_ref)?;
-                    actr_pack::realm::check_realm_package_dependencies(
-                        selection,
-                        &d.package_ref,
-                        &manifest,
-                        &locked,
-                    )?;
-                }
-                r.verify_manifest_selection(selection, package.manifest(), package.signature())?;
-                ensure!(
-                    approval.matches_assignment(&self.asp) && approval.deployment == *d,
-                    "direct deployment changed"
-                );
-            }
-        }
+        let document = parse_profile(&self.profile, &self.asp)?;
+        let selection = document
+            .selection
+            .as_ref()
+            .context("missing package selection")?;
+        r.verify_manifest_lock(
+            selection,
+            package.manifest(),
+            package.signature(),
+            package.lock().map(std::str::from_utf8).transpose()?,
+        )?;
+        ensure!(
+            self.direct().matches_assignment(&self.asp) && self.direct().deployment == *d,
+            "direct deployment changed"
+        );
         ensure!(
             package.model_digest() == d.model
                 && package.model_bytes() > 0
@@ -745,6 +676,7 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+    use std::thread;
 
     #[test]
     fn current_authority_requires_initial_online_check_and_fences_on_failure() -> Result<()> {
@@ -874,68 +806,14 @@ mod tests {
     }
 
     #[test]
-    fn authority_process_refusal_and_timeout_fail_closed() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir()?;
-        let program = temp.path().join("authority");
-        let service = Uuid::from_u128(7);
-        let deployment_sha256 = [3; 32];
-        std::fs::write(
-            &program,
-            format!(
-                "#!/bin/sh\ntest \"$1\" = verify-current && test \"$2\" = {service} && test \"$3\" = {}\n",
-                hex::encode(deployment_sha256)
-            ),
-        )?;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))?;
-        run_current(
-            &program,
-            service,
-            &deployment_sha256,
-            Duration::from_secs(1),
-        )?;
-        for (code, reason) in [
-            (1, "current authorization refused"),
-            (20, "live authorization deadline exceeded"),
-            (21, "no authenticated authority response"),
-            (22, "authenticated authority unavailable"),
-            (23, "authority did not confirm current authorization"),
-            (24, "invalid live authorization reply"),
-            (25, "authenticated authority reply interrupted"),
-            (255, "current authorization refused"),
-        ] {
-            std::fs::write(&program, format!("#!/bin/sh\necho ok\nexit {code}\n"))?;
-            let error = run_current(
-                &program,
-                service,
-                &deployment_sha256,
-                Duration::from_secs(1),
-            )
-            .unwrap_err();
-            assert_eq!(error.to_string(), reason);
-        }
-        std::fs::write(&program, "#!/bin/sh\nexec /bin/sleep 5\n")?;
-        let start = Instant::now();
-        assert!(
-            run_current(
-                &program,
-                service,
-                &deployment_sha256,
-                Duration::from_millis(40)
-            )
-            .is_err()
-        );
-        assert!(start.elapsed() < Duration::from_secs(2));
-        assert!(
-            run_current(
-                &temp.path().join("missing"),
-                service,
-                &deployment_sha256,
-                Duration::from_secs(1)
-            )
-            .is_err()
-        );
-        Ok(())
+    fn reject_legacy_account_configuration() {
+        let mut config = serde_json::json!({"guest_uid":1,"guest_gid":1,"hyper_uid":2,
+            "hyper_gid":2,"unpack_uid":3,"unpack_gid":3});
+        serde_json::from_value::<Accounts>(config.clone())
+            .unwrap()
+            .validate()
+            .unwrap();
+        config["operator"] = serde_json::json!("");
+        assert!(serde_json::from_value::<Accounts>(config).is_err());
     }
 }

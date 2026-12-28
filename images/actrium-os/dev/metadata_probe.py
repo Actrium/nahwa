@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """Exercise first-boot metadata over an isolated QEMU user-mode network."""
 
-import base64
+import argparse
 import ipaddress
-import json
 import os
 import re
 import secrets
 import signal
 import socket
-import stat
-import struct
 import subprocess
 import sys
 import time
@@ -21,6 +18,7 @@ SOCKET = "/state/metadata.sock"
 SCRIPT = "/sdk/dev/metadata_probe.py"
 REQUEST_LIMIT = 8192
 DATA_LIMIT = 32768
+MIB = 1 << 20
 
 
 def isolated():
@@ -68,32 +66,47 @@ if __name__ == "__main__" and sys.argv[1:] == ["relay"]:
     raise SystemExit(result)
 
 
-import provision_probe as probe
-from provision_probe import MIB, OFFLINE, ProbeError, require
+import boot
 
-# The HTTP fixture never needs a private signing key. It strips only GPT
-# and the fixed zero padding from an already signed synthetic frame.
+
+class ProbeError(ValueError):
+    """Fixed classifications only. Guest output and key paths are never diagnostics."""
+
+
+def require(ok, reason):
+    if not ok:
+        raise ProbeError(reason)
+
+
+def check(serial, expected):
+    require(expected in {"unenrolled", "denied"}, "unknown provisioning state")
+    require(not any(marker in serial for marker in (
+        "ACTRIUM_BOOT_REJECTED", "Kernel panic", "ACTRIUM_TDX_INTERFACE_PRESENT",
+    )), "unexpected boot failure or hardware")
+    for ready in re.findall(r"ACTRIUM_OS_READY ([^\r\n]*)[\r\n]", serial):
+        require(ready == "prerelease admission=none", "unexpected boot class")
+    states = re.findall(r"ACTRIUM_PROVISIONED ([^\r\n]*)[\r\n]", serial)
+    require(all(value == f"state={expected} network=off" for value in states),
+            "unexpected provisioning state")
+    if not states or "multi-user.target" not in serial:
+        return False
+    require(all(marker in serial for marker in (
+        "ACTRIUM_VERITY_OK", "ACTRIUM_NO_TDX",
+        "ACTRIUM_OS_READY prerelease admission=none",
+    )), "missing boot evidence")
+    return True
+
+
+# Never contact a real ASP or inject a usable invitation into a QA guest.
 CASES = {
-    "prepare": ("valid", "prepared", None),
-    "no-volume": ("no-volume", OFFLINE, None),
-    "conflict": ("valid", "denied", "media"),
-    "no-token": ("valid", "denied", "media"),
-    "expired": ("expired", "denied", "authority"),
+    "missing": (b"", "unenrolled", None),
+    "empty": (b"", "unenrolled", None),
+    "legacy": (b'{"format":"actrium.bootstrap/1","payload":"AA=="}',
+               "denied", "fresh-registration"),
+    "invalid-fresh": (b'{"format":"actrium.fresh-asp-bootstrap/1","invitation":"invalid","provider":"asp.example"}',
+                      "denied", "fresh-registration"),
+    "no-token": (b"", "denied", "metadata"),
 }
-
-
-def compact(raw):
-    require(len(raw) == 4 * MIB and raw[MIB:MIB + 16] == b"ACTRIUM-CONFIG1\0",
-            "invalid metadata fixture")
-    delegation, seed = struct.unpack_from("<II", raw, MIB + 16)
-    end = MIB + 24 + delegation + 64 + seed + 64
-    require(1 <= delegation <= 4096 and 1 <= seed <= 65536 and not any(raw[end:2 * MIB]),
-            "invalid metadata frame")
-    payload = base64.b64encode(raw[MIB:end]).decode("ascii")
-    body = json.dumps({"format": "actrium.bootstrap/1", "payload": payload},
-                      separators=(",", ":")).encode("ascii")
-    require(len(base64.b64encode(body)) <= DATA_LIMIT, "metadata payload too large")
-    return body
 
 
 def network(ip):
@@ -134,6 +147,8 @@ class Endpoint:
             require(self.count == 1 and self.case != "no-token" and request == self.get,
                     "unexpected or unauthenticated user-data request")
             data = self.body
+            if self.case == "missing":
+                code, data = b"404 Not Found", b""
         self.count += 1
         return (b"HTTP/1.1 " + code + b"\r\nConnection: close\r\nContent-Length: "
                 + str(len(data)).encode() + b"\r\n\r\n" + data)
@@ -159,23 +174,17 @@ def command(case, work, ip):
         secure_vars=None, data_dir=Path("/tools/usr/share/qemu"),
         case="nvme", prerelease=True, qcow2=True, cpus=2,
     )
-    base = probe.boot.prepare(args, work)
+    base = boot.prepare(args, work)
     require(case in CASES and base[-2:] == ["-nic", "none"]
             and not set(base[:-2]).intersection({"-nic", "-netdev", "-net"}),
             "unexpected QEMU network")
     devices = ["-netdev", network(ip), "-device", "virtio-net-pci,netdev=metadata,romfile="]
-    if case == "prepare":
-        devices += ["-drive", "if=none,id=data,format=raw,readonly=off,file=data.raw",
-                    "-device", "virtio-blk-pci,drive=data"]
-    if case == "conflict":
-        devices += ["-drive", "if=none,id=config,format=raw,readonly=on,file=/inputs/provision/valid.raw",
-                    "-device", "virtio-blk-pci,drive=config"]
     return base[:-2] + devices
 
 
 def verdict(serial, case, endpoint):
     _, state, phase = CASES[case]
-    if not probe.check(serial, state):
+    if not check(serial, state):
         return False
     rejected = re.findall(r"ACTRIUM_PROVISION_REJECTED step=([^\r\n ]+)", serial)
     require(rejected == ([phase] if phase else []), "unexpected rejection phase")
@@ -185,24 +194,10 @@ def verdict(serial, case, endpoint):
 
 def exercise(args):
     require(Path.cwd() == Path("/state") and isolated(), "expected unprivileged QA sandbox")
-    images, work = Path("/inputs/provision"), Path("/state/run")
-    config = images / (CASES[args.case][0] + ".raw")
-    md = config.lstat()
-    require(stat.S_ISREG(md.st_mode) and md.st_nlink == 1 and not md.st_mode & 0o222
-            and md.st_size == 4 * MIB and config.resolve(strict=True) == config,
-            "invalid provisioning media")
-    endpoint = Endpoint(args, compact(config.read_bytes()))
+    work = Path("/state/run")
+    endpoint = Endpoint(args, CASES[args.case][0])
     work.mkdir(mode=0o700)
     cmd = command(args.case, work, args.ip)
-    disk = work / "data.raw"
-    if args.case == "prepare":
-        template = images / "empty.raw"
-        before = probe.fingerprint(template)
-        require(template.resolve(strict=True) == template and not template.stat().st_mode & 0o222,
-                "invalid data template")
-        probe.run("cp", "--reflink=auto", "--sparse=always", "--", template, disk)
-        disk.chmod(0o600)
-        require(probe.fingerprint(disk)[-1] == before[-1], "changed data template")
     serial = work / "serial.log"
     serial.touch(mode=0o600, exist_ok=False)
     try:
@@ -222,18 +217,11 @@ def exercise(args):
                 else:
                     raise ProbeError("missing metadata boot verdict")
                 qmp = work / "qmp.sock"
-                if args.case == "prepare":
-                    probe.shutdown(qmp, "prepared", attached=True)
-                elif args.case == "conflict":
-                    probe.shutdown(qmp, OFFLINE, attached=False)
-                else:
-                    probe.boot.powerdown(qmp)
+                boot.powerdown(qmp)
                 require(proc.wait(timeout=60) == 0, "unclean metadata guest shutdown")
                 endpoint.service(listener)
                 require(verdict(serial.read_text(errors="replace"), args.case, endpoint),
                         "missing final metadata evidence")
-                if args.case == "prepare":
-                    require(probe.fingerprint(disk)[-1] != before[-1], "missing preparation writes")
             finally:
                 if proc.poll() is None:
                     proc.terminate()
@@ -243,11 +231,11 @@ def exercise(args):
                         proc.kill()
                         proc.wait()
     finally:
-        disk.unlink(missing_ok=True)
+        Path(SOCKET).unlink(missing_ok=True)
 
 
 def main():
-    parser = probe.Parser(description=__doc__, allow_abbrev=False)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("probe",))
     parser.add_argument("--case", choices=tuple(CASES), required=True)
     for name in ("ip", "ttl-header", "token-header"):

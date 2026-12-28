@@ -24,9 +24,9 @@ operator build outside the guest.
 
 A Service's signed ZIP64 `.actr` contains its own OCI layer, inference
 dependencies and model resources. ASP can deploy a new approved Service
-revision on a compatible qualified image. ACTR Package supplies Service
-artifacts on an authorized cache miss. It cannot change the measured
-host software. See [Service delivery](../images/actrium-os/PROVISIONING.md#deploy-a-signed-service).
+revision on a compatible qualified image. Stage the signed Service
+independently. The [Service delivery path](../images/actrium-os/PROVISIONING.md#deploy-a-signed-service)
+cannot change the measured host software.
 
 ## 1. Review and qualify the replacement
 
@@ -41,8 +41,8 @@ host software. See [Service delivery](../images/actrium-os/PROVISIONING.md#deplo
    both verity mappings, the executable digests and final installed paths.
    The embedded manifest has `admission=none`.
 3. Require the [isolated boot checks](../images/actrium-os/dev/README.md#disposable-boots)
-   and a fresh native canary. Authorize the new root, service and mode
-   with a separate [signed configuration disk](../images/actrium-os/PROVISIONING.md).
+   and a fresh native canary. Check the new measured trust profile and
+   use a new [Fresh ASP invitation](../images/actrium-os/PROVISIONING.md).
    Preserve the old machine's credentials and state in their original
    trust domain. Never clone them to the new host.
 4. Verify the new firmware chain, event-log replay, CPU and accelerator
@@ -61,7 +61,7 @@ and an idle accelerator. Keep unresolved leases quarantined. An expired
 lease or a missing process alone cannot establish safe reclamation.
 
 Preserve the signed release and deployment digests, authoritative retirement
-and revocation records, final device state and operator approval privately.
+and revocation records, final device state and ASP approval privately.
 For a separately authorized retirement, stop the Agent and broker after
 draining, request a graceful shutdown through the trusted control plane
 and confirm poweroff before changing disks. Never interrupt a running

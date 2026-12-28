@@ -105,27 +105,10 @@ def tree_digest(root, names=()):
     return h.hexdigest()
 
 
-def read_provision_operator(keys):
-    path = keys / "provision-operator.pub"
-    if not os.path.lexists(path):
-        return None
-    require(keys.resolve(strict=True) == keys.absolute(), "invalid provision operator directory")
-    require(stat.S_ISREG(path.lstat().st_mode), "invalid provision operator input")
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        before = os.fstat(stream.fileno())
-        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
-                and 0 < before.st_size <= 16384 and before.st_uid in (0, os.geteuid())
-                and not before.st_mode & 0o022, "invalid provision operator input")
-        raw = stream.read(16385)
-        after = os.fstat(stream.fileno())
-        current = path.lstat()
-        require(len(raw) == before.st_size and before.st_ctime_ns == after.st_ctime_ns
-                and after.st_ctime_ns == current.st_ctime_ns
-                and os.path.samestat(after, current), "changed provision operator input")
-    return raw
-
-
 def read_fresh_asp_profile(keys):
+    require(not any(os.path.lexists(keys / name) for name in (
+        "provision-operator.pub", "provision-operator-fixture.pem")),
+        "legacy provisioning keys are no longer supported")
     path = keys / "fresh-asp-profile.json"
     if not os.path.lexists(path):
         return None
@@ -150,26 +133,15 @@ def fresh_asp_profile(keys):
     return hashlib.sha256(raw).hexdigest() if raw is not None else None
 
 
-def provision_operator(keys):
-    raw = read_provision_operator(keys)
-    return hashlib.sha256(raw).hexdigest() if raw is not None else None
-
-
-def check_release_operator(readback, release, keys, approved, approved_fresh=None):
+def check_release_profile(readback, release, keys, approved_fresh):
     """Compare the protected readback against the independently approved input."""
-    from provision_media import public
     from verify import canonical
 
-    raw = read_provision_operator(keys)
     fresh_raw = read_fresh_asp_profile(keys)
-    require(not (raw is not None and fresh_raw is not None),
-            "cannot combine operator key and fresh ASP profile")
-    require(not (approved is not None and approved_fresh is not None),
-            "cannot approve both operator key and fresh ASP profile")
     trust = readback / "root/etc/actrium/provision-trust.json"
     fresh = readback / "root/etc/actrium/fresh-asp-profile.json"
     if approved_fresh is not None:
-        require(raw is None and fresh_raw is not None
+        require(fresh_raw is not None
                 and hashlib.sha256(fresh_raw).hexdigest() == approved_fresh,
                 "fresh ASP profile input changed after approval")
         for path in (trust, fresh):
@@ -185,12 +157,8 @@ def check_release_operator(readback, release, keys, approved, approved_fresh=Non
                 and desc.get("provision_trust_sha256") == digest(trust),
                 "provision trust differs from approved fresh ASP profile")
         return
-    if approved is None:
-        require(raw is None and fresh_raw is None
-                and not os.path.lexists(trust) and not os.path.lexists(fresh),
-                "unexpected provision trust")
-        return
-    raise ValueError("legacy provision-operator.pub is no longer supported; use fresh-asp-profile.json")
+    require(fresh_raw is None and not os.path.lexists(trust) and not os.path.lexists(fresh),
+            "unexpected provision trust")
 
 
 def inventory(config):
@@ -201,12 +169,7 @@ def inventory(config):
         pins["exclude_markers"] = digest(host["exclude_markers"])
     if "build" in config:
         b = config["build"]
-        operator = provision_operator(b["keys"])
         fresh = fresh_asp_profile(b["keys"])
-        require(not (operator is not None and fresh is not None),
-                "cannot combine operator key and fresh ASP profile")
-        if operator is not None:
-            pins["provision_operator"] = operator
         if fresh is not None:
             pins["fresh_asp_profile"] = fresh
         if "metadata_profile" in b:
@@ -300,7 +263,7 @@ def sandbox(qa, state, uid, gid):
     ]
 
 
-def boot(host, release, raw, signing_dir=None, metadata_profile=None):
+def boot(host, release, raw, metadata_profile=None):
     """Use fresh UEFI variable stores for each unsigned boot."""
     qa = host["work"] / "qemu"
     qa.mkdir(mode=0o700)
@@ -321,7 +284,7 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
         folder = qa / path
         folder.mkdir()
         folder.chmod(0o755)
-    scripts = ["boot.py", "prerelease.py", "stage.py", "build.py", "disk_integrity.py", "provision_probe.py"]
+    scripts = ["boot.py", "prerelease.py", "stage.py", "build.py", "disk_integrity.py"]
     if metadata_profile is not None:
         scripts.append("metadata_probe.py")
     for name in scripts:
@@ -353,32 +316,16 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
     # Establish the private tmpfs view before preparing any emulators.
     isolated("firmware")
     ovmf = "/tools/usr/share/OVMF"
-    # Fixture signing keys are confined to the builder and never enter a
-    # QEMU view. A release without the fixture key still runs boot checks.
-    fixture_key = None
-    if signing_dir is not None:
-        operator_key = signing_dir / "provision-operator-fixture.pem"
-        if os.path.lexists(operator_key):
-            require(provision_operator(signing_dir) is not None,
-                    "fixture operator requires a provision trust input")
-            fixture_key = operator_key
-    if fixture_key is not None:
-        run(PYTHON, "-B", DEV / "provision_probe.py", "fixtures",
-            "--readback", host["work"] / "readback", "--release", release,
-            "--key", signing_dir / "dev.pem", "--operator-key", fixture_key,
-            "--output", payload / "provision")
-    else:
-        print("Provisioning and metadata probes not run: fixture operator key unavailable.", flush=True)
     # Construct all views on this thread. Each emulator sees exactly one
     # writable directory and an independent network and PID namespace.
     commands = []
-    if metadata_profile is not None and fixture_key is not None:
+    if metadata_profile is not None:
         profile = tomllib.loads(metadata_profile.read_text())
         require(set(profile) == {"address", "ttl_header", "token_header"}, "unexpected protocol constants")
         ip = str(ipaddress.IPv4Address(profile["address"]))
         headers = [profile[k] for k in ("ttl_header", "token_header")]
         require(all(re.fullmatch(r"[Xx]-[A-Za-z0-9-]{1,94}", v) for v in headers), "invalid metadata headers")
-        for case in ("no-volume", "prepare", "conflict", "no-token", "expired"):
+        for case in ("missing", "empty", "legacy", "invalid-fresh", "no-token"):
             commands.append([*isolated("metadata-" + case), PYTHON, "-B", "/sdk/dev/metadata_probe.py",
                              "probe", "--case", case, "--ip", ip, "--ttl-header", headers[0],
                              "--token-header", headers[1]])
@@ -390,18 +337,13 @@ def boot(host, release, raw, signing_dir=None, metadata_profile=None):
             "--case", case, "--release", "/inputs", "--ovmf", ovmf,
             "--data-dir", "/tools/usr/share/qemu", "--work", "/state/run", *options])
 
-    if fixture_key is not None:
-        for case in ("resume", "missing", "no-volume", "unformatted", "low-space", "bad-signature", "expired", "replaced", "occupied",
-                     "wrong-authority", "wrong-root", "wrong-operator", "wrong-tools"):
-            commands.append([*isolated("provision-" + case), PYTHON, "-B", "/sdk/dev/provision_probe.py",
-                "probe", "--case", case])
     # TCG guests each need two vCPUs plus headroom for the verifier.
     parallel = min(4, max(1, len(os.sched_getaffinity(0)) // 3))
     with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as workers:
         futures = [workers.submit(run, *argv) for argv in commands]
         for job in concurrent.futures.as_completed(futures):
             job.result()
-    return fixture_key is not None
+    return metadata_profile is not None
 
 
 def qualify(config, release, pin):
@@ -412,21 +354,20 @@ def qualify(config, release, pin):
 
     def check(source, verified, raw):
         if "keys" in build:
-            check_release_operator(verified, source, build["keys"],
-                                   config.get("digests", {}).get("provision_operator"),
-                                   config.get("digests", {}).get("fresh_asp_profile"))
-        return boot(host, source, raw, build.get("keys"), build.get("metadata_profile"))
+            check_release_profile(verified, source, build["keys"],
+                                  config.get("digests", {}).get("fresh_asp_profile"))
+        return boot(host, source, raw, build.get("metadata_profile"))
 
     if "build" in config:
-        provisioning_checked = export(release, build["output"], host["key"], pin, needles,
+        metadata_checked = export(release, build["output"], host["key"], pin, needles,
                                       readback_dir=work, qualify=check)
     else:
         raw = release / preview.IMAGE
         compact = not os.path.lexists(raw)
         readback(release, host["key"], work, qcow_only=compact,
                  expected_release=pin, prerelease=True, needles=needles)
-        provisioning_checked = check(release, work, work / preview.IMAGE if compact else raw)
-    scope = "including provisioning" if provisioning_checked else "boot and integrity only"
+        metadata_checked = check(release, work, work / preview.IMAGE if compact else raw)
+    scope = "including offline metadata checks" if metadata_checked else "boot and integrity only"
     print(f"Qualified signed prerelease {pin} in isolated QEMU ({scope}). Native acceptance remains open.")
 
 

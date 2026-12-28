@@ -1,8 +1,9 @@
-//! Trusted launcher for a single operator-approved ASP operation.
+//! Trusted launcher for a single ASP-approved operation.
 //! Separate processes own enrollment, Hyper, the supervisor and the Guest.
 mod authority;
 mod boot;
-pub(crate) use boot::cache_status;
+pub use boot::SpoolApproval;
+pub(crate) use boot::approved_artifact;
 mod monitor;
 use crate::{
     assessment,
@@ -368,7 +369,7 @@ pub async fn run(root: &Path, deployment: &Path) -> Result<()> {
     let plan = b.inventory.plan(root)?;
     let assignment = b.assignment()?;
     b.check_fresh()?;
-    crate::control::gpu_attempt_notice(&b.root, &b.snapshot)?;
+    crate::control::gpu_attempt_notice(&b.root, &b.snapshot, b.direct())?;
     let slot = Slot::acquire(b.client.clone(), assignment, plan)
         .await
         .context("acquire exclusive accelerator")?;

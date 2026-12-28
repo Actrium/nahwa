@@ -1,4 +1,4 @@
-"""Tests for independent, operator-approved authorization version floors."""
+"""Tests for independent OS baseline version floors."""
 
 import copy
 import json
@@ -15,9 +15,6 @@ import authorization_admin as admin
 
 SERVICE = "5f5709f6-d71a-49ad-a624-279725bcf8c4"
 OTHER_SERVICE = "47bf5e20-a50a-4e29-a2f5-fbbf9dc780c1"
-POOL = "16c61ba1-8c9a-42d1-83f6-99f2630c3487"
-OTHER_POOL = "f9869353-20e4-4cc7-93cc-1399908f779b"
-PARTS = ("storage", "workload", "release", "deployment")
 
 
 def version(generation=1, digest=None, state="active"):
@@ -25,17 +22,6 @@ def version(generation=1, digest=None, state="active"):
         "generation": generation,
         "sha256": digest or f"{generation:064x}",
         "state": state,
-    }
-
-
-def authority(service=SERVICE, pool=POOL, *, full=False):
-    return {
-        "service": service,
-        "pool": pool,
-        "storage": version(),
-        "workload": version() if full else None,
-        "release": version() if full else None,
-        "deployment": version() if full else None,
     }
 
 
@@ -93,44 +79,42 @@ class AuthorizationAdminTests(unittest.TestCase):
             (floor / SERVICE).mkdir()
             if floor.stat().st_dev == self.root.stat().st_dev:
                 self.skipTest("shared test filesystems")
-            for name, original in (("baseline",version()), ("authority",authority(full=True))):
-                admin.publish(self.root, floor, SERVICE, name, original, initialize=True)
-                target = self.path(name)
-                old = target.read_bytes()
-                revoked = copy.deepcopy(original)
-                (revoked if name == "baseline" else revoked["release"])["state"]="revoked"
-                admin.publish(self.root, floor, SERVICE, name, revoked)
-                target.write_bytes(old)
-                witness = floor / SERVICE / (name + ".json")
-                self.assertNotEqual(target.read_bytes(), witness.read_bytes())
-                with self.assertRaises(ValueError):
-                    admin.publish(self.root, floor, SERVICE, name, original)
-                admin.publish(self.root, floor, SERVICE, name, revoked)
-                self.assertEqual(target.read_bytes(), witness.read_bytes())
+            name, original = "baseline", version()
+            admin.publish(self.root, floor, SERVICE, name, original, initialize=True)
+            target = self.path(name)
+            old = target.read_bytes()
+            revoked = copy.deepcopy(original)
+            revoked["state"] = "revoked"
+            admin.publish(self.root, floor, SERVICE, name, revoked)
+            target.write_bytes(old)
+            witness = floor / SERVICE / (name + ".json")
+            self.assertNotEqual(target.read_bytes(), witness.read_bytes())
+            with self.assertRaises(ValueError):
+                admin.publish(self.root, floor, SERVICE, name, original)
+            admin.publish(self.root, floor, SERVICE, name, revoked)
+            self.assertEqual(target.read_bytes(), witness.read_bytes())
 
-    def test_explicit_initialization_is_required_and_separate_per_kind(self):
-        for name, document in (("authority", authority()), ("baseline", version())):
-            with self.subTest(name=name):
-                with self.assertRaises((ValueError, OSError)):
-                    self.apply(name, document)
-                self.assertFalse(self.path(name).exists())
-                self.apply(name, document, initialize=True)
-                self.assertEqual(self.saved(name), document)
-                self.assertEqual(self.path(name).stat().st_uid, os.geteuid())
-                self.assertEqual(stat.S_IMODE(self.path(name).stat().st_mode) & 0o022, 0)
-                self.reject_unchanged(name, document, initialize=True)
-                self.apply(name, document)
-                self.assertEqual(self.saved(name), document)
+    def test_explicit_initialization_is_required(self):
+        name, document = "baseline", version()
+        with self.assertRaises((ValueError, OSError)):
+            self.apply(name, document)
+        self.assertFalse(self.path(name).exists())
+        self.apply(name, document, initialize=True)
+        self.assertEqual(self.saved(name), document)
+        self.assertEqual(self.path(name).stat().st_uid, os.geteuid())
+        self.assertEqual(stat.S_IMODE(self.path(name).stat().st_mode) & 0o022, 0)
+        self.reject_unchanged(name, document, initialize=True)
+        self.apply(name, document)
+        self.assertEqual(self.saved(name), document)
 
     def test_lost_state_fails_closed_and_cannot_be_initialized_again(self):
-        for name, document in (("authority", authority()), ("baseline", version())):
-            with self.subTest(name=name):
-                self.apply(name, document, initialize=True)
-                self.path(name).unlink()
-                for initialize in (False, True):
-                    with self.assertRaises((ValueError, OSError)):
-                        self.apply(name, document, initialize=initialize)
-                self.assertFalse(self.path(name).exists())
+        name, document = "baseline", version()
+        self.apply(name, document, initialize=True)
+        self.path(name).unlink()
+        for initialize in (False, True):
+            with self.assertRaises((ValueError, OSError)):
+                self.apply(name, document, initialize=initialize)
+        self.assertFalse(self.path(name).exists())
 
     def test_interrupted_publication_does_not_replace_the_existing_floor(self):
         self.apply("baseline", version(), initialize=True)
@@ -164,59 +148,16 @@ class AuthorizationAdminTests(unittest.TestCase):
         self.apply("baseline", version(3))
         self.assertEqual(self.saved("baseline"), version(3))
 
-    def test_each_authorization_has_an_independent_floor_and_revocation(self):
-        current = authority(full=True)
-        self.apply("authority", current, initialize=True)
-        for index, name in enumerate(PARTS, start=2):
-            with self.subTest(part=name):
-                removed = copy.deepcopy(current)
-                removed[name] = None
-                self.reject_unchanged("authority", removed)
-
-                changed = copy.deepcopy(current)
-                changed[name]["sha256"] = "a" * 64
-                self.reject_unchanged("authority", changed)
-
-                revoked = copy.deepcopy(current)
-                revoked[name]["state"] = "revoked"
-                self.apply("authority", revoked)
-                self.assertEqual(self.saved("authority"), revoked)
-                self.apply("authority", revoked)
-                self.reject_unchanged("authority", current)
-
-                new = copy.deepcopy(revoked)
-                new[name] = version(index)
-                self.apply("authority", new)
-                self.reject_unchanged("authority", revoked)
-                current = new
-        self.assertEqual(self.saved("authority"), current)
-
-    def test_optional_authorizations_can_be_added_but_not_removed(self):
-        current = authority()
-        self.apply("authority", current, initialize=True)
-        for name in PARTS[1:]:
-            current = copy.deepcopy(current)
-            current[name] = version()
-            self.apply("authority", current)
-            removed = copy.deepcopy(current)
-            removed[name] = None
-            self.reject_unchanged("authority", removed)
-        self.assertEqual(self.saved("authority"), current)
-
-    def test_service_pool_and_authorization_structure_are_bound(self):
-        self.apply("authority", authority(full=True), initialize=True)
-        for field, value in (("service", OTHER_SERVICE), ("pool", OTHER_POOL), ("storage", None)):
-            document = authority(full=True)
-            document[field] = value
-            with self.subTest(field=field):
-                self.reject_unchanged("authority", document)
+    def test_only_service_baselines_can_be_published(self):
+        with self.assertRaises(ValueError):
+            self.apply("authority", version(), initialize=True)
+        self.assertFalse(self.path("authority").exists())
         for bad in ("", "../outside", SERVICE.upper(), "00000000-0000-0000-0000-000000000000"):
             with self.subTest(service=bad), self.assertRaises((ValueError, OSError)):
                 admin.apply(self.root, bad, "baseline", version(), initialize=True)
         for name in ("../baseline", "baseline.json", "other"):
             with self.subTest(name=name), self.assertRaises((ValueError, OSError)):
                 self.apply(name, version(), initialize=True)
-        self.assertEqual(self.saved("authority"), authority(full=True))
 
     def test_rejects_noncanonical_versions_states_and_schema(self):
         self.apply("baseline", version(), initialize=True)

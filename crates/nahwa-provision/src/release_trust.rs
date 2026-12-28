@@ -11,7 +11,7 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, fs::File, io::Read, os::unix::fs::MetadataExt};
 
 const FORMAT: &str = "nahwa.provision-trust/1";
-const MANIFEST_NAME: &str = "provision-trust.json";
+pub(super) const MANIFEST_NAME: &str = "provision-trust.json";
 const MAX_BYTES: usize = 16 * 1024;
 
 #[derive(Deserialize)]
@@ -29,17 +29,6 @@ pub(super) struct ReleaseTrust {
 }
 
 impl ReleaseTrust {
-    /// Check metadata and the root mount before accepting the embedded policy.
-    #[cfg(target_os = "linux")]
-    pub(super) fn load() -> Result<Self> {
-        let root = File::open("/").context("open OS root")?;
-        Self::parse(&read_manifest(&root, 0, true)?)
-    }
-
-    pub(super) fn tools(&self) -> &BTreeMap<String, String> {
-        &self.tools
-    }
-
     pub(super) fn parse(raw: &[u8]) -> Result<Self> {
         ensure!(
             !raw.is_empty() && raw.len() <= MAX_BYTES,
@@ -61,18 +50,28 @@ impl ReleaseTrust {
 }
 
 fn parse_manifest<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T> {
-    ensure!((1..=MAX_BYTES).contains(&raw.len()), "invalid provisioning trust manifest size");
-    let body = raw.strip_suffix(b"\n").context("missing manifest terminator")?;
+    ensure!(
+        (1..=MAX_BYTES).contains(&raw.len()),
+        "invalid provisioning trust manifest size"
+    );
+    let body = raw
+        .strip_suffix(b"\n")
+        .context("missing manifest terminator")?;
     ensure!(body.is_ascii(), "non-ASCII provisioning trust manifest");
     let mut value: serde_json::Value = serde_json::from_slice(body)?;
     value.sort_all_objects();
-    ensure!(serde_json::to_vec(&value)? == body, "noncanonical provisioning trust manifest");
+    ensure!(
+        serde_json::to_vec(&value)? == body,
+        "noncanonical provisioning trust manifest"
+    );
     Ok(serde_json::from_value(value)?)
 }
 
 fn check_tools(tools: &BTreeMap<String, String>) -> Result<()> {
-    ensure!(tools.len() == TOOLS.len() && TOOLS.iter().all(|(name, _)| tools.contains_key(*name)),
-        "unexpected provisioning tool set");
+    ensure!(
+        tools.len() == TOOLS.len() && TOOLS.iter().all(|(name, _)| tools.contains_key(*name)),
+        "unexpected provisioning tool set"
+    );
     for digest in tools.values() {
         pin(digest).context("invalid provisioning tool pin")?;
     }
@@ -80,10 +79,16 @@ fn check_tools(tools: &BTreeMap<String, String>) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn verify_fresh_profile(root: &File, digest: [u8; 32], tools: &BTreeMap<String, String>) -> Result<()> {
+pub(super) fn verify_fresh_profile(
+    root: &File,
+    digest: [u8; 32],
+    tools: &BTreeMap<String, String>,
+) -> Result<()> {
     let trust = ReleaseTrust::parse(&read_manifest(root, 0, true)?)?;
-    ensure!(trust.asp_profile_sha256 == digest && &trust.tools == tools,
-        "fresh ASP profile differs from the measured OS provisioning trust");
+    ensure!(
+        trust.asp_profile_sha256 == digest && &trust.tools == tools,
+        "fresh ASP profile differs from the measured OS provisioning trust"
+    );
     Ok(())
 }
 
@@ -241,7 +246,7 @@ mod tests {
         let trust = ReleaseTrust::parse(&bytes(&value))?;
         let tools: BTreeMap<String, String> = serde_json::from_value(value["tools"].clone())?;
         assert_eq!(trust.asp_profile_sha256, [7u8; 32]);
-        assert_eq!(trust.tools(), &tools);
+        assert_eq!(&trust.tools, &tools);
         Ok(())
     }
 
@@ -284,11 +289,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_profile_and_digest_encodings() {
-        for profile in [
-            "00".repeat(32),
-            "FF".repeat(32),
-            "ab".repeat(31),
-        ] {
+        for profile in ["00".repeat(32), "FF".repeat(32), "ab".repeat(31)] {
             let mut value = valid();
             value["asp_profile_sha256"] = json!(profile);
             assert!(ReleaseTrust::parse(&bytes(&value)).is_err());

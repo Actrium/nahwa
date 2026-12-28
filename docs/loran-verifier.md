@@ -7,7 +7,7 @@ Loran owns the one-use challenge, authenticated subject and lease, evaluation of
 | Question | Authority and check |
 | --- | --- |
 | Is the Actor current? | Loran checks the AIdCredential, registered key, active Realm membership and accepted Profile. Hyper proves possession with its existing Actor key. |
-| Is the launch assigned and approved? | Loran binds the current operation, deployment revision and exclusive GPU lease to the signed approval, verified artifact and live launch identity. |
+| Is the launch assigned and approved? | Loran binds the current operation, deployment revision and exclusive GPU lease to the ASP direct approval, verified artifact and live launch identity. |
 | Are the reports authentic? | The Rust provider validates original CPU and accelerator evidence, boot measurements, endorsements, trusted time and revocation. |
 | Are the reports for this request? | Loran reconstructs the expected context from approved inputs, then checks the authenticated GPU nonce, CPU report data, evidence digests, measurements and role-specific proofs. |
 | Can this peer send data? | Each Hyper endpoint needs a current signed RPC grant for the actual authenticated channel, route and invocation. A measured grant also requires the admitted Service and its current execution binding. |
@@ -23,6 +23,16 @@ Appraisal is an in-process library call in Loran Verifier. Vendor tools use sepa
 | `asp-protocol` and `loran-asp` | Signed release metadata, the live assignment and independent slot fencing |
 | `actr-hyper` | Use the live Actor identity for possession proofs, authenticated peer routing and channel-pinned RPC authorization. The measured, independently signed `actr` Runtime composes the public OCI guest and policy interfaces through `actr oci managed-relay`. |
 | Realm Signer | Sign exact versioned inputs. The verifier checks returned signatures before publishing. |
+
+## Fresh ASP deployment inputs
+
+For `nahwa-loran compute`, supply `--config`, `--vendor`, `--approval` and
+the mandatory [baseline and ASP pins](measured-boot.md#provisioning-capable-release-baselines).
+The approval directory contains `direct-approval.json`, the identical
+embedded deployment as `deployment.json`, `profile.json`, `reference.json`
+and `endorsements.json`. Use the existing ASP store for live authorization.
+An offline snapshot cannot replace current ASP state. `compute-key` only
+resolves the public Realm assurance key.
 
 ## Request and state model
 

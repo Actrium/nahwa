@@ -17,7 +17,7 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 | 组件 | 职责 |
 | --- | --- |
-| `nahwa-provision` | 在首启时验证外置配置盘的两层签名，按授权准备可选存储、配置网络和初始化注册材料 |
+| `nahwa-provision` | 校验镜像中的共享信任配置，通过元数据注册 Agent，按 ASP 批准显式激活新卷 |
 | ASP Agent | 通过 `actr asp-agent run` 注册资源池、接收认证部署并获取签名服务包 |
 | 可信启动器 | 分别用 `actr confidential broker` 和 `actr confidential workload` 处理特权请求和进程生命周期，核对租约与签名，启动 rootless Syd OCI、隔离设备并回收资源 |
 | Nahwa Collector | 在受限子进程中采集经挑战绑定的 CPU 和加速卡证据 |
@@ -31,7 +31,7 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 启动器通过 `runtime-admission` 授权只读模型视图。经过度量和验证的 Service Hyper 属于可信计算基。调用双方使用标准加密 RPC 通道，分别向 Verifier 请求有效期不超过 5 秒的签名授权。授权绑定本次调用、双方身份、握手摘要、连接代次、运行实例、签名部署和 GPU 租约。旧授权在到期、撤销或连接替换后失效。
 
-[审批与调用协议](serving-sessions.md) 使用 `actrium/asp-local-release/5`、`actrium/compute-deployment/4` 和 `actrium/compute-ticket/2`。目标 Service 必须在签名 App Profile 中声明 `measured_rpc=true` 并使用可信 Verifier。核对 Service ID、完整 Profile 摘要与序列号、依赖锁和资源池。命中本地归档后仍须验签，验证模型和运行环境。旧版 Guest 需要重新构建和签名，浏览器无需分发单独的业务会话凭据。
+[审批与调用协议](serving-sessions.md) 通过 `actrium/asp-direct-deployment/1` 绑定数据卷、发行信息和部署，准入回执使用 `actrium/compute-ticket/2`。目标 Service 必须在签名 App Profile 中声明 `measured_rpc=true` 并使用可信 Verifier。核对 Service ID、完整 Profile 摘要与序列号、依赖锁和资源池。命中本地归档后仍须验签，验证模型和运行环境。旧版 Guest 需要重新构建和签名，浏览器无需分发单独的业务会话凭据。
 
 `default-v1` 对每次挑战产生一个决策。满足其他必要检查时，适用以下四种组合。[完整策略](loran-verifier.md#default-v1-admission)
 
@@ -46,11 +46,11 @@ Nahwa 负责受保护的 OCI 启动、硬件取证和设备租约约束。Actriu
 
 ## 资源池注册和存储
 
-使用[只读签名配置盘](../images/actrium-os/PROVISIONING.md)授权首启。未提供配置盘时系统保持离线。缺少可用服务数据盘时，只要注册凭据和网络等条件满足，Agent 仍可向 ASP 注册，但只上报零存储和空工作负载配置列表。Broker 保持停止，不能调度服务。临时身份在关机后丢失，下一次冷启动需要新的注册材料。注册本身不授予模型读取权限，也不能证明硬件符合准入条件。
+[Fresh ASP](../images/actrium-os/PROVISIONING.md) 是唯一的初始化路径。同一镜像提供受度量的共享信任配置，实例通过元数据提供 ASP 地址和一次性邀请。没有输入时系统保持离线，旧配置盘和旧授权会被拒绝。注册后 Agent 使用临时身份，上报零存储和空工作负载列表。ASP 批准专用新卷并完成显式激活后，系统迁移 Agent 身份并启动 Broker。冷启动需要重新注册。
 
 ## 镜像和模型
 
-部署需要用户明确批准的可用数据卷。Agent 按服务归档摘要查找本地缓存。缓存未命中时，只有签名配置指定了 ACTR Package 的 HTTPS 来源和可信 CA，且任务、Loran 配置与独立审批的下载地址一致，才可按需拉取。无论归档来自缓存还是下载，都要验证完整包的 SHA-256 和签名。
+部署要求 ASP 在线确认本次启动绑定的数据卷、服务、操作和修订号。Agent 按摘要查找服务包。当前注册流程不配置下载源，缓存缺失且没有独立可信来源时会拒绝启动。启动器仍会校验包签名、依赖和主机清单，模型读取另需 Loran 准入。
 
 工作负载使用签名 ZIP64 `.actr` 包。Actrium 对完整归档和 OCI 层解包分别设置 128 GiB 和 256 GiB 的上限。Nahwa 还对代码、模型和运行时分别设置更低的限额。包内包含 OCI 层、工作负载用户空间、模型索引和每份模型资源。启动器校验归档后经 FUSE 从原归档按范围只读提供获准的模型。工作负载自身携带 Python 或其他推理依赖。宿主只提供授权设备和批准的驱动库。[归档和启动契约](rust-migration.md#large-artifacts-and-protected-launch)
 

@@ -114,7 +114,7 @@ files = [
   { source = "asp.sysusers", path = "/etc/sysusers.d/asp.conf", mode = "0644" },
 ]
 helper_executables = [
-  "/bin/sh", "/usr/bin/systemctl", "/usr/bin/sudo", "/usr/sbin/runuser",
+  "/bin/sh", "/usr/bin/udevadm", "/usr/bin/systemctl", "/usr/bin/sudo", "/usr/sbin/runuser",
   "/usr/bin/setpriv", "/usr/bin/tr", "/usr/bin/id", "/usr/bin/install",
   "/usr/bin/rm", "/usr/bin/stat", "/usr/bin/dd", "/usr/bin/sed",
   "/usr/bin/head", "/usr/bin/env",
@@ -123,7 +123,8 @@ helper_executables = [
 [provision]
 unit = "actrium-provision.service"
 command = "/usr/local/libexec/nahwa-provision boot"
-trust = "/etc/actrium/runtime.pub"
+trust = "/etc/actrium/provision-trust.json"
+profile = "/etc/actrium/fresh-asp-profile.json"
 network_gate = "/run/actrium/network-authorized"
 templates = "/usr/lib/actrium"
 state = "/run/actrium/provision.state"

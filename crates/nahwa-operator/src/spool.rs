@@ -1,13 +1,13 @@
 //! Cold verification and rootless unpack. This route never publishes a model.
 use actr_protocol::{
-    app_profile::AppProfile,
+    app_profile::{AppPackageSelection, AppProfile},
     signed_json,
-    verifier::{compute::execution::Deployment, hash_bytes, now_ms},
+    verifier::{RealmVerifier, decode_digest, hash_bytes},
 };
 use anyhow::{Context, Result, ensure};
-use asp_protocol::local::SignedRelease;
-use ed25519_dalek::VerifyingKey;
+use asp_protocol::local::Release;
 use nahwa_evidence::hex_bytes;
+use nahwa_launcher::workload::SpoolApproval;
 use nahwa_launcher::{
     package::{Expected, Package, Unpack},
     spec::Workload,
@@ -19,9 +19,7 @@ use std::{
     io::Read,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
-    process::{Command, Stdio},
     sync::Mutex,
-    thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -52,60 +50,48 @@ impl CurrentAuthority {
     }
 }
 
-fn verify_current(service: Uuid, deployment_sha256: &[u8; 32]) -> Result<()> {
-    run_current(
-        Path::new("/usr/local/libexec/nahwa-provision"),
-        service,
-        deployment_sha256,
-        AUTHORITY_CACHE,
-    )
+fn check_test_policy(r: &Release) -> Result<()> {
+    ensure!(
+        r.policy == actr_protocol::verifier::compute::POLICY_VERSION
+            && r.public_only
+            && !r.guest_log
+            && !r.service_id.is_nil()
+            && r.package.front.is_none()
+            && decode_digest(&r.hardware_profile_sha256).is_some_and(|digest| digest != [0; 32]),
+        "unapproved Test policy"
+    );
+    Ok(())
 }
 
-fn run_current(
-    program: &Path,
-    service: Uuid,
-    deployment_sha256: &[u8; 32],
-    timeout: Duration,
+fn require_measured_rpc(
+    selection: &AppPackageSelection,
+    package_ref: &str,
+    verifier: Option<&RealmVerifier>,
+    verifier_key: &[u8; 32],
 ) -> Result<()> {
-    let start = Instant::now();
-    let mut child = Command::new(program)
-        .args([
-            "verify-current",
-            &service.to_string(),
-            &hex::encode(deployment_sha256),
-        ])
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("current authorization unavailable")?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                ensure!(start.elapsed() < timeout, "current authorization timed out");
-                ensure!(status.success(), "current authorization refused");
-                return Ok(());
-            }
-            Ok(None) if start.elapsed() < timeout => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Err(error) = result {
-                    return Err(error.into());
-                }
-                anyhow::bail!("current authorization timed out");
-            }
-        }
-    }
+    selection.check().map_err(anyhow::Error::msg)?;
+    let target = selection
+        .packages
+        .get(package_ref)
+        .context("missing approved Service reference")?;
+    ensure!(
+        package_ref != selection.front_package.as_str()
+            && target.extensions.get("measured_rpc") == Some(&Value::Bool(true)),
+        "approved Service must require measured RPC"
+    );
+    let verifier = verifier.context("missing Realm verifier")?;
+    verifier.validate().map_err(anyhow::Error::msg)?;
+    ensure!(
+        verifier.key().map_err(anyhow::Error::msg)?.to_bytes() == *verifier_key
+            && verifier.policy_bytes().map_err(anyhow::Error::msg)? != [0; 32],
+        "different Realm verifier"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pins {
-    operator: String,
     audience: String,
     policy: String,
     pool: Uuid,
@@ -174,20 +160,18 @@ pub(super) async fn check(root: &Path, policy: &Path) -> Result<Value> {
         serde_json::from_value(signed_json::parse(&read(&spec_path, 128 << 10)?)?)?;
     spec.validate()?;
     let pins: Pins = serde_json::from_value(signed_json::parse(&read(policy, 4096)?)?)?;
-    let operator = VerifyingKey::from_bytes(&hex_bytes(&pins.operator)?)?;
-    let dir = root.join("control/release");
-    let approved = read(&dir.join("approval.json"), 65_536)?;
-    let signed: SignedRelease = serde_json::from_slice(&approved)?;
-    let valid = signed.verify(&operator, pins.pool, &pins.audience, now_ms())?;
-    let release = valid.release();
-    super::release::check_test_policy(release)?;
-    let deployment_raw = read(&dir.join("deployment.json"), 65_536)?;
-    let deployment: Deployment = serde_json::from_value(signed_json::parse(&deployment_raw)?)?;
-    let deployment_sig = read(&dir.join("deployment.sig"), 64)?;
-    let profile = read(&dir.join("profile.json"), 512 * 1024)?;
-    valid.verify_committed_profile(&profile, &deployment, &deployment_sig, now_ms())?;
-    let profile_document: AppProfile = serde_json::from_value(signed_json::parse(&profile)?)?;
-    super::release::require_measured_rpc(
+    let scope = SpoolApproval::current(root)
+        .context("check-spool requires a current ASP-approved operation")?;
+    let release = &scope.direct().release;
+    let deployment = &scope.direct().deployment;
+    ensure!(
+        release.pool_id == pins.pool && release.audience == pins.audience,
+        "different pool or ASP provider"
+    );
+    check_test_policy(release)?;
+    let profile = scope.profile();
+    let profile_document: AppProfile = serde_json::from_value(signed_json::parse(profile)?)?;
+    require_measured_rpc(
         profile_document
             .selection
             .as_ref()
@@ -214,29 +198,10 @@ pub(super) async fn check(root: &Path, policy: &Path) -> Result<Value> {
         root == Path::new("/data").join(format!("nahwa-{}", release.service_id.simple())),
         "approval does not match the provisioned Service root"
     );
-    let scope = || -> Result<[[u8; 32]; 4]> {
-        Ok([
-            hash_bytes(&read(&dir.join("approval.json"), 65_536)?),
-            hash_bytes(&read(&dir.join("deployment.json"), 65_536)?),
-            hash_bytes(&read(&dir.join("deployment.sig"), 64)?),
-            hash_bytes(&read(&dir.join("profile.json"), 512 * 1024)?),
-        ])
-    };
-    let expected = [
-        hash_bytes(&approved),
-        hash_bytes(&deployment_raw),
-        hash_bytes(&deployment_sig),
-        hash_bytes(&profile),
-    ];
-    ensure!(scope()? == expected, "local authorization changed");
     let authority = CurrentAuthority::default();
     let current = || {
-        ensure!(scope()? == expected, "local authorization changed");
-        authority.check(|| {
-            verify_current(release.service_id, &expected[1])?;
-            ensure!(scope()? == expected, "local authorization changed");
-            Ok(())
-        })
+        scope.check_local()?;
+        authority.check(|| scope.check_online())
     };
     current()?;
     let run = root.join(format!("check-{}", Uuid::new_v4().simple()));
@@ -261,7 +226,15 @@ pub(super) async fn check(root: &Path, policy: &Path) -> Result<Value> {
         },
         current,
     )?;
-    valid.verify_metadata(package.manifest(), package.signature())?;
+    release.verify_manifest_lock(
+        profile_document
+            .selection
+            .as_ref()
+            .context("missing Profile selection")?,
+        package.manifest(),
+        package.signature(),
+        package.lock().map(std::str::from_utf8).transpose()?,
+    )?;
     package
         .unpack(
             Unpack {
@@ -278,7 +251,7 @@ pub(super) async fn check(root: &Path, policy: &Path) -> Result<Value> {
         hex::encode(hash_bytes(&read(&entry, 256 << 20)?)) == pins.guest,
         "unpacked entry changed"
     );
-    current()?;
+    scope.check_online()?;
     Ok(
         json!({"scope":"cold-unpack","verified":true,"model_bytes":package.model_bytes(),
         "runtime_bytes":package.runtime_bytes(),"runtime_sha256":hex::encode(package.runtime_digest()),
@@ -323,56 +296,122 @@ fn spool_authority_fails_closed_after_rejection_or_disconnect() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn spool_authority_rejects_failed_or_stalled_helper() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let program = temp.path().join("authority");
-    let service = Uuid::from_u128(7);
-    let deployment_sha256 = [3; 32];
-    fs::write(
-        &program,
-        format!(
-            "#!/bin/sh\ntest \"$1\" = verify-current && test \"$2\" = {service} && test \"$3\" = {}\n",
-            hex::encode(deployment_sha256)
-        ),
-    )?;
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
-    run_current(
-        &program,
-        service,
-        &deployment_sha256,
-        Duration::from_secs(1),
-    )?;
-    fs::write(&program, "#!/bin/sh\nexit 1\n")?;
-    assert!(
-        run_current(
-            &program,
-            service,
-            &deployment_sha256,
-            Duration::from_secs(1)
-        )
-        .is_err()
-    );
-    fs::write(&program, "#!/bin/sh\nexec /bin/sleep 5\n")?;
-    let start = Instant::now();
-    assert!(
-        run_current(
-            &program,
-            service,
-            &deployment_sha256,
-            Duration::from_millis(40)
-        )
-        .is_err()
-    );
-    assert!(start.elapsed() < Duration::from_secs(2));
-    assert!(
-        run_current(
-            &temp.path().join("missing"),
-            service,
-            &deployment_sha256,
-            Duration::from_secs(1)
-        )
-        .is_err()
-    );
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asp_protocol::{Artifact, Package, Resources};
+    use ed25519_dalek::SigningKey;
+    use uuid::Uuid;
+
+    fn release_fixture() -> Release {
+        Release {
+            audience: "example.test".into(),
+            pool_id: Uuid::from_u128(1),
+            service_id: Uuid::from_u128(2),
+            package_ref: "service".into(),
+            issued_ms: 1,
+            generation: 1,
+            policy: actr_protocol::verifier::compute::POLICY_VERSION.into(),
+            public_only: true,
+            guest_log: false,
+            package: Package {
+                name: "test".into(),
+                profile: "actr.container/1".into(),
+                service: Artifact {
+                    sha256: "aa".repeat(32),
+                    actor_type: "publisher.example/service@1.0.0".into(),
+                    public_key: String::new(),
+                    key_id: String::new(),
+                },
+                front: None,
+                publisher_id: None,
+            },
+            size: 1,
+            resources: Resources {
+                cpu_millis: 1,
+                memory_bytes: 1,
+                storage_bytes: 1,
+            },
+            manifest_sha256: "11".repeat(32),
+            oci_sha256: "22".repeat(32),
+            rpc_sha256: "33".repeat(32),
+            model_sha256: "44".repeat(32),
+            hardware_profile_sha256: "55".repeat(32),
+        }
+    }
+
+    #[test]
+    fn release_policy_rejects_guest_log_and_policy_downgrades() {
+        let valid = release_fixture();
+        check_test_policy(&valid).unwrap();
+        let mut with_log = valid.clone();
+        with_log.guest_log = true;
+        assert!(check_test_policy(&with_log).is_err());
+        for change in [
+            (|r: &mut Release| r.public_only = false) as fn(&mut Release),
+            |r| r.policy = "default-v0".into(),
+            |r| r.service_id = Uuid::nil(),
+            |r| r.package.front = Some(r.package.service.clone()),
+            |r| r.hardware_profile_sha256 = "00".repeat(32),
+            |r| r.hardware_profile_sha256 = "AA".repeat(32),
+        ] {
+            let mut invalid = valid.clone();
+            change(&mut invalid);
+            assert!(check_test_policy(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn deployment_requires_the_selected_service_and_verifier_to_require_measured_rpc() {
+        let key = SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes();
+        let verifier = RealmVerifier {
+            url: "https://verifier.example".into(),
+            public_key: hex::encode(key),
+            policy_digest: "11".repeat(32),
+        };
+        let selection: AppPackageSelection = serde_json::from_value(json!({
+            "primary_package":"service", "front_package":"front", "packages":{
+                "service":{"href":"https://publisher.example/service.actr", "sha256":"aa".repeat(32),
+                    "type":"publisher.example/service@1.0.0", "measured_rpc":true},
+                "front":{"href":"https://publisher.example/front.actr", "sha256":"bb".repeat(32),
+                    "type":"publisher.example/front@1.0.0", "dependencies":{"service":"service"}}
+            }
+        }))
+        .unwrap();
+        require_measured_rpc(&selection, "service", Some(&verifier), &key).unwrap();
+        assert!(require_measured_rpc(&selection, "service", None, &key).is_err());
+        assert!(require_measured_rpc(&selection, "service", Some(&verifier), &[9; 32]).is_err());
+        assert!(require_measured_rpc(&selection, "front", Some(&verifier), &key).is_err());
+        assert!(require_measured_rpc(&selection, "missing", Some(&verifier), &key).is_err());
+        for value in [Value::Null, json!(false), json!("true"), json!(1)] {
+            let mut invalid = selection.clone();
+            invalid
+                .packages
+                .get_mut("service")
+                .unwrap()
+                .extensions
+                .insert("measured_rpc".into(), value);
+            invalid
+                .packages
+                .get_mut("front")
+                .unwrap()
+                .extensions
+                .insert("measured_rpc".into(), json!(true));
+            assert!(require_measured_rpc(&invalid, "service", Some(&verifier), &key).is_err());
+        }
+        let mut absent = selection.clone();
+        absent
+            .packages
+            .get_mut("service")
+            .unwrap()
+            .extensions
+            .remove("measured_rpc");
+        assert!(require_measured_rpc(&absent, "service", Some(&verifier), &key).is_err());
+        let mut invalid = verifier.clone();
+        invalid.policy_digest = "00".repeat(32);
+        assert!(require_measured_rpc(&selection, "service", Some(&invalid), &key).is_err());
+        invalid = verifier;
+        invalid.url = "http://verifier.example".into();
+        assert!(require_measured_rpc(&selection, "service", Some(&invalid), &key).is_err());
+    }
 }

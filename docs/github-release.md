@@ -30,8 +30,10 @@ PKCS#8 DER. Treat the body as a private key and keep it out of logs.
 If the secret previously held a Base64 encoding of the entire PEM file,
 replace it with the body of the **same key** before pushing a new tag.
 This preserves the verification anchor. The old format is rejected.
-Alpha.34 uses this key for the release and Runtime manifests and for
-delegating provisioning authority. It requires no UKI signing secret.
+The release key authenticates the release and Runtime manifests. It does
+not sign instance invitations or approve deployments. The CI signing
+step supplies no Fresh ASP profile, so its default image is unenrolled
+and offline only. No UKI signing secret is required.
 
 Work in a private directory outside the checkout on a trusted workstation.
 Only generate a key for a **new** signing identity. Keep an offline backup.

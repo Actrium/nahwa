@@ -172,18 +172,15 @@ struct Broker {
     starts: Semaphore,
 }
 
-const FRESH_PROFILE: &str = "/etc/actrium/fresh-asp-profile.json";
-
-fn fresh_mode() -> Result<bool> {
-    match Path::new(FRESH_PROFILE).symlink_metadata() {
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err.into()),
-    }
+struct ApprovedTask {
+    ticket: Ticket,
+    raw: Vec<u8>,
+    archive: [u8; 32],
+    size: u64,
 }
 
 impl Broker {
-    fn ticket(&self, request: &Request, uid: u32) -> Result<(Ticket, Vec<u8>)> {
+    async fn approved_task(&self, request: &Request, uid: u32) -> Result<ApprovedTask> {
         let raw = files::agent_deployment(&self.root, self.service, uid)?;
         let ticket = files::ticket(&raw, self.service, &files::asp_origin(&self.root)?)?;
         ensure!(
@@ -191,49 +188,23 @@ impl Broker {
                 && Some(ticket.revision) == request.revision,
             "operation does not match the Agent deployment"
         );
-        Ok((ticket, raw))
-    }
-
-    async fn verify_workload_grant(&self) -> Result<()> {
-        if fresh_mode()? || !Path::new("/run/actrium/registration-profile.json").exists() {
-            return Ok(());
-        }
-        let accepted = timeout(
-            Duration::from_secs(15),
-            tokio::process::Command::new("/usr/local/libexec/nahwa-provision")
-                .args(["verify-broker", &self.service.to_string()])
-                .env_clear()
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .status(),
-        )
-        .await??;
-        ensure!(accepted.success(), "workload authorization refused");
-        Ok(())
-    }
-
-    async fn verify_direct_grant(&self, ticket: &Ticket) -> Result<()> {
-        let accepted = timeout(
-            Duration::from_secs(15),
-            tokio::process::Command::new("/usr/local/libexec/nahwa-provision")
-                .args([
-                    "verify-direct-deployment",
-                    &self.service.to_string(),
-                    &ticket.operation_id.to_string(),
-                    &ticket.revision.to_string(),
-                ])
-                .env_clear()
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .status(),
-        )
-        .await??;
-        ensure!(accepted.success(), "direct deployment authorization refused");
-        Ok(())
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let (archive, size) = crate::workload::approved_artifact(
+                &root,
+                ticket.service,
+                ticket.operation_id,
+                ticket.revision,
+                &raw,
+            )?;
+            Ok(ApprovedTask {
+                ticket,
+                raw,
+                archive,
+                size,
+            })
+        })
+        .await?
     }
 
     async fn start(&self, request: &Request, uid: u32) -> Result<()> {
@@ -248,11 +219,7 @@ impl Broker {
                 files::service_id(&self.root)? == self.service,
                 "Service pin changed"
             );
-            self.verify_workload_grant().await?;
-            let (ticket, raw) = self.ticket(request, uid)?;
-            if fresh_mode()? {
-                self.verify_direct_grant(&ticket).await?;
-            }
+            let ApprovedTask { ticket, raw, .. } = self.approved_task(request, uid).await?;
             let previous = files::current(&self.root)?;
             let state = unit::show(self.service).await?;
             let start = should_start(previous.as_ref(), &ticket, state.live())?;
@@ -377,24 +344,20 @@ impl Broker {
     async fn dispatch(&self, req: Request, uid: u32) -> Result<Value> {
         match req.action {
             Action::PackageStatus => {
-                self.verify_workload_grant().await?;
-                let (ticket, raw) = self.ticket(&req, uid)?;
-                if fresh_mode()? {
-                    self.verify_direct_grant(&ticket).await?;
-                }
+                let ApprovedTask {
+                    ticket,
+                    archive,
+                    size,
+                    ..
+                } = self.approved_task(&req, uid).await?;
                 let previous = files::current(&self.root)?;
                 should_start(
                     previous.as_ref(),
                     &ticket,
                     unit::show(self.service).await?.live(),
                 )?;
-                let cached = crate::workload::cache_status(
-                    &self.root,
-                    self.service,
-                    ticket.operation_id,
-                    ticket.revision,
-                    &raw,
-                )?;
+                // Presence is only a transfer hint. Launch still authenticates the archive.
+                let cached = crate::package::incoming::present(&self.root, archive, size)?;
                 return Ok(json!({"ok":true,"cached":cached}));
             }
             Action::Start => self.start(&req, uid).await?,
@@ -581,6 +544,13 @@ pub(crate) fn provider(root: &Path) -> Result<String> {
     Ok(domain)
 }
 
+pub(crate) fn current_snapshot(root: &Path) -> Result<std::path::PathBuf> {
+    files::check_root(root)?;
+    let cursor = files::current(root)?.context("no deployment snapshot for ASP verification")?;
+    ensure!(!cursor.retired, "deployment retired");
+    Ok(files::snapshot_path(root, &cursor.ticket))
+}
+
 pub(crate) fn assignment(
     root: &Path,
     path: &Path,
@@ -643,9 +613,47 @@ pub fn notify_ready(root: &Path, deployment: &Path, actor_id: &str) -> Result<()
 }
 
 /// Persist the invocation before requesting exclusive GPU access.
-pub(crate) fn gpu_attempt_notice(root: &Path, deployment: &Path) -> Result<()> {
+pub(crate) fn gpu_attempt_notice(
+    root: &Path,
+    deployment: &Path,
+    approval: &asp_protocol::authorization::DirectDeploymentApproval,
+) -> Result<()> {
     let ticket = operation_ticket(root, deployment)?;
+    files::require_current(root, &ticket)?;
+    files::save_cleanup_input(root, &ticket, approval)?;
     files::save_gpu_attempt(root, &ticket, &std::env::var("INVOCATION_ID")?)
+}
+
+/// A retired operation can be cleaned up but cannot be started again.
+/// This record identifies the lease for ASP and never authorizes a transition.
+pub(crate) fn cleanup_input(
+    root: &Path,
+    owner: &asp_protocol::accelerator::Owner,
+) -> Result<(
+    asp_protocol::authorization::DirectDeploymentApproval,
+    asp_protocol::Deployment,
+)> {
+    files::check_root(root)?;
+    let ticket = files::current(root)?
+        .context("missing recovery operation")?
+        .ticket;
+    let snapshot = files::snapshot_path(root, &ticket);
+    let raw = files::read_snapshot(root, &snapshot)?;
+    ensure!(
+        ticket.service == owner.service_id
+            && ticket.operation_id == owner.operation_id
+            && ticket.revision == owner.revision
+            && ticket == files::ticket(&raw, files::service_id(root)?, &files::asp_origin(root)?)?,
+        "wrong cleanup operation"
+    );
+    let asp = serde_json::from_slice(&raw)?;
+    let approval =
+        files::cleanup_input(root, &ticket).context("missing or invalid ASP cleanup record")?;
+    ensure!(
+        approval.matches_assignment(&asp) && approval.release.audience == provider(root)?,
+        "cleanup record differs from ASP assignment"
+    );
+    Ok((approval, asp))
 }
 
 /// Written only after the hardware authority confirms a complete drain.
@@ -697,7 +705,7 @@ fn operation_ticket(root: &Path, deployment: &Path) -> Result<Ticket> {
     Ok(ticket)
 }
 
-/// Use only after signed accelerator recovery has confirmed release.
+/// Use only after ASP accelerator recovery has confirmed release.
 pub(crate) fn recovered_release(
     root: &Path,
     owner: &asp_protocol::accelerator::Owner,

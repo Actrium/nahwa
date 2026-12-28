@@ -6,7 +6,11 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs, path::{Path, PathBuf}, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use uuid::Uuid;
 
 const REGISTRATION: &str = "/run/actrium/registration";
@@ -51,26 +55,47 @@ struct BootIdentity {
 
 fn local_identity(root: &Path) -> Result<BootIdentity> {
     let (pool, agent, tls) = enrollment::fresh_tls_identity(root)?;
-    let rootfs: [u8; 32] = hex::decode(crate::boot::root_hash()?)?.try_into().ok().context("invalid OS root hash")?;
+    let rootfs: [u8; 32] = hex::decode(crate::boot::root_hash()?)?
+        .try_into()
+        .ok()
+        .context("invalid OS root hash")?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     let boot = Uuid::parse_str(boot.trim())?;
-    ensure!(!boot.is_nil() && rootfs != [0;32], "unavailable boot identity");
-    let host = Sha256::new().chain_update(b"nahwa/fresh-asp-boot/1\0")
-        .chain_update(rootfs).chain_update(boot.as_bytes()).chain_update(pool.as_bytes())
-        .chain_update(agent).finalize().into();
-    Ok(BootIdentity { pool, agent, rootfs, host, tls })
+    ensure!(
+        !boot.is_nil() && rootfs != [0; 32],
+        "unavailable boot identity"
+    );
+    let host = Sha256::new()
+        .chain_update(b"nahwa/fresh-asp-boot/1\0")
+        .chain_update(rootfs)
+        .chain_update(boot.as_bytes())
+        .chain_update(pool.as_bytes())
+        .chain_update(agent)
+        .finalize()
+        .into();
+    Ok(BootIdentity {
+        pool,
+        agent,
+        rootfs,
+        host,
+        tls,
+    })
 }
 
 pub(crate) fn public_boot_identity() -> Result<Value> {
     load()?.context("missing measured fresh ASP profile")?;
     let identity = local_identity(Path::new(REGISTRATION))?;
-    Ok(json!({ "pool":identity.pool, "agent_sha256":hex::encode(identity.agent),
-        "rootfs_sha256":hex::encode(identity.rootfs), "boot_identity_sha256":hex::encode(identity.host) }))
+    Ok(
+        json!({ "pool":identity.pool, "agent_sha256":hex::encode(identity.agent),
+        "rootfs_sha256":hex::encode(identity.rootfs), "boot_identity_sha256":hex::encode(identity.host) }),
+    )
 }
 
 fn nonce() -> Result<[u8; 32]> {
-    let mut value = [0;32];
-    SystemRandom::new().fill(&mut value).map_err(|_| anyhow::anyhow!("authority nonce unavailable"))?;
+    let mut value = [0; 32];
+    SystemRandom::new()
+        .fill(&mut value)
+        .map_err(|_| anyhow::anyhow!("authority nonce unavailable"))?;
     Ok(value)
 }
 
@@ -84,14 +109,25 @@ fn request_with_options(
     check_query: bool,
 ) -> Result<Value> {
     let certificates = reqwest::Certificate::from_pem_bundle(profile.ca_pem.as_bytes())?;
-    ensure!(certificates.len()==1, "invalid measured ASP trust anchor");
-    let url = format!("https://{provider}:{port}/v1/agent/{}/{path}",identity.pool);
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    ensure!(certificates.len() == 1, "invalid measured ASP trust anchor");
+    let url = format!(
+        "https://{provider}:{port}/v1/agent/{}/{path}",
+        identity.pool
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     runtime.block_on(async {
-        let client = reqwest::Client::builder().use_rustls_tls().tls_built_in_root_certs(false)
-            .add_root_certificate(certificates[0].clone()).identity(identity.tls.clone())
-            .https_only(true).no_proxy().redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5)).build()?;
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(certificates[0].clone())
+            .identity(identity.tls.clone())
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()?;
         let response = client
             .post(url)
             .header("Content-Type", "application/json")
@@ -117,12 +153,18 @@ fn request_with_options(
             .await
             .map_err(|_| anyhow::Error::new(TransientAspError("ASP control plane read failed")))?
         {
-            ensure!(chunk.len() <= MAX_REPLY - body.len(), "oversized ASP approval");
+            ensure!(
+                chunk.len() <= MAX_REPLY - body.len(),
+                "oversized ASP approval"
+            );
             body.extend_from_slice(&chunk);
         }
         let value: Value = serde_json::from_slice(&body)?;
         if check_query {
-            ensure!(&value["query"] == query, "ASP approval nonce or scope changed");
+            ensure!(
+                &value["query"] == query,
+                "ASP approval nonce or scope changed"
+            );
         }
         Ok(value)
     })
@@ -147,9 +189,14 @@ pub(crate) fn activate_volume() -> Result<()> {
     let query = json!({"rootfs_sha256":identity.rootfs,"host_identity_sha256":identity.host,"nonce":nonce()?});
     let approval = request(&profile, &provider, port, &identity, "fresh-volume", &query)?;
     let binding: Binding = serde_json::from_value(approval["binding"].clone())?;
-    ensure!(binding.pool_id == identity.pool && binding.agent_spki_sha256 == identity.agent
-            && binding.rootfs_sha256 == identity.rootfs && binding.host_identity_sha256 == identity.host
-            && !binding.service_id.is_nil(), "ASP volume approval does not match this boot");
+    ensure!(
+        binding.pool_id == identity.pool
+            && binding.agent_spki_sha256 == identity.agent
+            && binding.rootfs_sha256 == identity.rootfs
+            && binding.host_identity_sha256 == identity.host
+            && !binding.service_id.is_nil(),
+        "ASP volume approval does not match this boot"
+    );
     let record = serde_json::to_vec(&binding)?;
     let free_bytes = binding.free_bytes;
     let volume = crate::volume::Volume::fresh_partition(
@@ -159,13 +206,25 @@ pub(crate) fn activate_volume() -> Result<()> {
         free_bytes,
     )?;
     let enrollment = Enrollment {
-        service: binding.service_id, registration_profile: Some(Sha256::digest(&record).into()),
-        fresh_asp: true, operator: String::new(), invitation: None, provider,
-        port, ca_pem: profile.ca_pem, agent_ca_pem: Some(profile.agent_ca_pem),
-        package_origin: None, package_ca_pem: None, cpu_millis: profile.cpu_millis,
-        memory_bytes: profile.memory_bytes, storage_bytes: free_bytes, tools: profile.tools,
+        service: binding.service_id,
+        registration_profile: Sha256::digest(&record).into(),
+        invitation: None,
+        provider,
+        port,
+        ca_pem: profile.ca_pem,
+        agent_ca_pem: profile.agent_ca_pem,
+        cpu_millis: profile.cpu_millis,
+        memory_bytes: profile.memory_bytes,
+        storage_bytes: free_bytes,
+        tools: profile.tools,
     };
-    enrollment::promote_fresh_storage(&enrollment, &volume, binding.pool_id, &identity.agent, &record)
+    enrollment::promote_fresh_storage(
+        &enrollment,
+        &volume,
+        binding.pool_id,
+        &identity.agent,
+        &record,
+    )
 }
 
 pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64) -> Result<Value> {
@@ -175,14 +234,30 @@ pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64)
     let identity = local_identity(&root)?;
     let raw = enrollment::read_fresh_volume_binding(&root)?;
     let local: Binding = serde_json::from_slice(&raw)?;
-    ensure!(local.service_id == service && local.pool_id == identity.pool
-            && local.agent_spki_sha256 == identity.agent && local.host_identity_sha256 == identity.host
-            && local.rootfs_sha256 == identity.rootfs, "workload volume belongs to another boot");
-    let query = json!({"service_id":service,"operation_id":operation,"revision":revision,"nonce":nonce()?});
-    let result = request(&profile, &provider, port, &identity, "direct-deployment", &query)?;
+    ensure!(
+        local.service_id == service
+            && local.pool_id == identity.pool
+            && local.agent_spki_sha256 == identity.agent
+            && local.host_identity_sha256 == identity.host
+            && local.rootfs_sha256 == identity.rootfs,
+        "workload volume belongs to another boot"
+    );
+    let query =
+        json!({"service_id":service,"operation_id":operation,"revision":revision,"nonce":nonce()?});
+    let result = request(
+        &profile,
+        &provider,
+        port,
+        &identity,
+        "direct-deployment",
+        &query,
+    )?;
     let approval = &result["approval"];
     let binding: Binding = serde_json::from_value(approval["volume"].clone())?;
-    ensure!(binding == local, "deployment approval selected a different volume");
+    ensure!(
+        binding == local,
+        "deployment approval selected a different volume"
+    );
     Ok(approval.clone())
 }
 

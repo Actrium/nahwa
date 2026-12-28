@@ -39,7 +39,7 @@ pub struct ModelIndex {
 }
 
 impl ModelIndex {
-    /// Use the digest from the signed deployment, never from the archive alone.
+    /// Use the digest from the ASP-approved deployment, never from the archive alone.
     pub fn parse(raw: &[u8], expected: [u8; 32]) -> Result<Self> {
         ensure!(
             (1..=MAX_INDEX).contains(&raw.len()) && raw.is_ascii(),

@@ -210,6 +210,12 @@ class ReleaseTests(unittest.TestCase):
                         make_fixture(Path(tmp) / str(index),
                                      release_trust=release_trust, input_trust=input_trust)
 
+    def test_reject_unpaired_fresh_trust(self):
+        for name, trust in (("provision-trust", "a1" * 32), ("fresh-asp-profile", ABSENT)):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp, self.assertRaises(Error):
+                raw = ci["canonical"]({"os": {"etc/actrium/" + name + ".json": "a1" * 32}})
+                make_fixture(Path(tmp), release_trust=trust, raw_inputs=raw)
+
     def test_reject_ambiguous_authenticated_inputs(self):
         # A duplicate object could otherwise conceal a trust-file commitment.
         raw = (b'{"os":{"etc/actrium/provision-trust.json":"' + b"a1" * 32
@@ -274,6 +280,7 @@ def make_fixture(work, *, release_trust=ABSENT, input_trust=ABSENT, raw_inputs=A
     inputs = {"os": {}}
     if input_trust is not ABSENT:
         inputs["os"]["etc/actrium/provision-trust.json"] = input_trust
+        inputs["os"]["etc/actrium/fresh-asp-profile.json"] = "c3" * 32
     parts["inputs.json"] = ci["canonical"](inputs) if raw_inputs is ABSENT else raw_inputs
     with tempfile.TemporaryDirectory() as tmp:
         private = Path(tmp) / "synthetic.pem"

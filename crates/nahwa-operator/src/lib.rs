@@ -6,7 +6,6 @@ use serde_json::json;
 use std::path::PathBuf;
 
 mod evidence;
-mod release;
 #[cfg(target_os = "linux")]
 mod spool;
 
@@ -33,23 +32,12 @@ enum Operation {
         #[command(subcommand)]
         operation: Evidence,
     },
-    Approve {
-        document: PathBuf,
-        key: PathBuf,
-        folder: PathBuf,
-    },
     Profile {
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         reference: String,
     },
     #[cfg(target_os = "linux")]
     CheckSpool { root: PathBuf, policy: PathBuf },
-    SignDeployment {
-        document: PathBuf,
-        key: PathBuf,
-        release: PathBuf,
-        output: PathBuf,
-    },
     #[cfg(target_os = "linux")]
     Inventory { root: PathBuf },
     #[cfg(target_os = "linux")]
@@ -66,7 +54,7 @@ enum Evidence {
     },
     Audit {
         #[arg(value_parser = NonEmptyStringValueParser::new())]
-        operator_pub_hex: String,
+        approval_digest_hex: String,
         deployment_dir: PathBuf,
     },
 }
@@ -109,15 +97,10 @@ pub async fn run_cli(version: &str) -> Result<()> {
                 .await?
             }
             Evidence::Audit {
-                operator_pub_hex,
+                approval_digest_hex,
                 deployment_dir,
-            } => evidence::audit(&operator_pub_hex, &deployment_dir)?,
+            } => evidence::audit(&approval_digest_hex, &deployment_dir)?,
         },
-        Operation::Approve {
-            document,
-            key,
-            folder,
-        } => release::approve(&document, &key, &folder)?,
         Operation::Profile { reference } => {
             let profile = cloud_h20(hex_bytes(&reference)?);
             let digest = profile.digest().map_err(anyhow::Error::msg)?;
@@ -125,12 +108,6 @@ pub async fn run_cli(version: &str) -> Result<()> {
         }
         #[cfg(target_os = "linux")]
         Operation::CheckSpool { root, policy } => spool::check(&root, &policy).await?,
-        Operation::SignDeployment {
-            document,
-            key,
-            release,
-            output,
-        } => release::deployment(&document, &key, &release, &output)?,
         #[cfg(target_os = "linux")]
         Operation::Inventory { root } => {
             let snapshot = nahwa_launcher::inventory::measure(&root)?;
@@ -165,9 +142,7 @@ mod cli_tests {
             "evidence inspect c r p f",
             "evidence verify c r p f cfg",
             "evidence audit k d",
-            "approve doc k d",
             "profile r",
-            "sign-deployment doc k release out",
         ] {
             assert!(
                 Cli::try_parse_from(
@@ -209,7 +184,8 @@ mod cli_tests {
             "evidence broker",
             "evidence inspect a b c",
             "evidence verify-boot n r s o",
-            "approve d k f extra",
+            "approve doc k d",
+            "sign-deployment doc k release out",
             "policy spec",
             "runtime status r",
             "recover r",

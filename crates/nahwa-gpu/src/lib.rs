@@ -15,7 +15,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::json;
 use std::time::Instant;
 
-/// The caller independently verifies the signed deployment, host policy
+/// The caller independently verifies the ASP-approved deployment, host policy
 /// and package before selecting the device and the ASP observation key.
 pub struct Assignment {
     pub owner: Owner,

@@ -30,7 +30,7 @@ use tokio::{
 mod collector;
 pub use collector::Pins;
 
-/// The launcher supplies the operator-approved deployment, measured launch,
+/// The launcher supplies the ASP-approved deployment, measured launch,
 /// authenticated registration and independent local tool pins.
 pub struct Inputs<'a> {
     pub client: &'a Client,

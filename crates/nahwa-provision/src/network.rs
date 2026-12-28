@@ -1,4 +1,4 @@
-//! The immutable network units remain gated until both boot signatures pass.
+//! Enable the network units only for a validated Fresh ASP registration.
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::net::Ipv4Addr;

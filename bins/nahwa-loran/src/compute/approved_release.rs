@@ -1,5 +1,5 @@
 use super::{Deployment, Policy, Reference, hex_bytes};
-use crate::release_baseline::{BaselinePolicy, Expected, TrustBinding};
+use crate::release_baseline::{BaselinePolicy, Expected};
 use actr_protocol::verifier::now_ms;
 use anyhow::Result;
 use loran_server::service::http::attestation::release_baseline::{
@@ -18,7 +18,7 @@ impl Authority {
     pub(super) fn new(
         directory: &Path,
         minimum_generation: u64,
-        trust: TrustBinding,
+        profile_sha256: [u8; 32],
         deployment: &Deployment,
         reference: &Reference,
         policy: &Policy,
@@ -28,7 +28,7 @@ impl Authority {
             expected: Expected {
                 reference_sha256: deployment.reference,
                 inventory_sha256: deployment.inventory,
-                trust,
+                profile_sha256,
                 boot_pins: [
                     hex_bytes(&reference.uki_pe_sha384)?,
                     hex_bytes(&reference.kernel_pe_sha384)?,
