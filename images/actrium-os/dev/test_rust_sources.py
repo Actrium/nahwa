@@ -266,7 +266,9 @@ version="1.0.0"
         (self.root / "Cargo.lock").write_bytes(lock)
         (self.root / "crates/nahwa-collector").mkdir(parents=True)
         sdk = "git+https://github.com/Actrium/actrium.git?rev=" + "a" * 40
-        protocol = f'[[package]]\nname="actr-protocol"\nversion="0.15.0"\nsource="{sdk}#{"a"*40}"\n'
+        protocol_version = "0.16.0"
+        protocol = (f'[[package]]\nname="actr-protocol"\nversion="{protocol_version}"\n'
+                    f'source="{sdk}#{"a"*40}"\n')
         version = rs.vendored_dstack(self.root, revision)["version"]
         local = "".join(f'[[package]]\nname="{name}"\nversion="{version}"\n'
                         for name in sorted(rs.DSTACK_CRATES))
@@ -274,7 +276,7 @@ version="1.0.0"
         for role, binaries in rs.BINS.items():
             rows = [self.artifacts[0]]
             if role == "collector":
-                rows.append(dict(rows[0], package_id=sdk + "#actr-protocol@0.15.0"))
+                rows.append(dict(rows[0], package_id=f"{sdk}#actr-protocol@{protocol_version}"))
                 for name in sorted(rs.DSTACK_CRATES):
                     rows.append(dict(rows[0], package_id=f"path+file:///src/third_party/dstack/{name}#{version}"))
             if role in ("agent", "runtime", "launcher"):
@@ -302,8 +304,8 @@ version="1.0.0"
         self.assertEqual(report["needs_notices"], [])
         self.assertEqual(len(list((output/"registry").iterdir())), 2)
         self.assertNotIn("manager", report["builds"])
-        self.assertIn("actr-protocol-0.15.0", report["builds"]["collector"]["packages"])
-        self.assertNotIn("actr-protocol-0.15.0", report["registry"])
+        self.assertIn(f"actr-protocol-{protocol_version}", report["builds"]["collector"]["packages"])
+        self.assertNotIn(f"actr-protocol-{protocol_version}", report["registry"])
         self.assertNotIn("/src/third_party", json.dumps(report))
         for name, digest in report["vendored_dstack"]["files"].items():
             self.assertEqual(rs.sha((output / "projects/third_party/dstack" / name).read_bytes()), digest)
