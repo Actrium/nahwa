@@ -17,8 +17,11 @@ pub(super) fn enrollment() -> Enrollment {
         port: 8443,
         ca_pem: certificate,
         invitation: Some("cd".repeat(32)),
-        cpu_millis: 1000,
-        memory_bytes: 1 << 30,
+        budget: vm_capacity::Budget {
+            cpu_millis: 1000,
+            memory_bytes: 1 << 30,
+            storage_limit_bytes: None,
+        },
         storage_bytes: 0,
         tools: TOOLS
             .iter()
@@ -240,11 +243,19 @@ fn registration_declares_only_the_confidential_vm_profile() -> Result<()> {
 
 #[test]
 fn rejects_mismatched_vm_capacity_and_missing_oci_template() -> Result<()> {
-    let cfg: toml::Value = toml::from_str(&enrollment().config()?)?;
+    let mut e = enrollment();
+    e.budget.storage_limit_bytes = Some(100);
+    let cfg: toml::Value = toml::from_str(&e.config()?)?;
+    assert_eq!(vm_capacity::validate(&cfg)?, e.budget);
     for (name, value) in [
         ("backend", toml::Value::from("kubernetes")),
         ("architecture", "unexpected_arch".into()),
+        ("cpu_millis", 0_i64.into()),
+        ("memory_bytes", (-1_i64).into()),
+        ("storage_limit_bytes", 0_i64.into()),
+        ("storage_limit_bytes", "invalid".into()),
         ("storage_bytes", (-1_i64).into()),
+        ("storage_bytes", 101_i64.into()),
         ("profiles", toml::Value::Array(vec![])),
         (
             "profiles",

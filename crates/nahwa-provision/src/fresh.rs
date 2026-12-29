@@ -43,6 +43,51 @@ struct Input {
     ca_pem: String,
     #[serde(default, deserialize_with = "present_volume")]
     data_volume: Option<crate::volume::Volume>,
+    #[serde(default)]
+    capacity: CapacityLimits,
+}
+
+#[derive(Default)]
+struct CapacityLimits {
+    cpu_millis: Option<u64>,
+    memory_bytes: Option<u64>,
+    storage_bytes: Option<u64>,
+}
+
+// Accept only an object with unique, positive integer limits. In particular,
+// an explicit null or a positional array must not enable automatic discovery.
+impl<'de> Deserialize<'de> for CapacityLimits {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Limits;
+        impl<'de> serde::de::Visitor<'de> for Limits {
+            type Value = CapacityLimits;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a VM capacity object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut limits = CapacityLimits::default();
+                while let Some((key, value)) = map.next_entry::<String, i64>()? {
+                    let slot = match key.as_str() {
+                        "cpu_millis" => &mut limits.cpu_millis,
+                        "memory_bytes" => &mut limits.memory_bytes,
+                        "storage_bytes" => &mut limits.storage_bytes,
+                        _ => return Err(serde::de::Error::custom("unknown VM capacity field")),
+                    };
+                    if value <= 0 || slot.is_some() {
+                        return Err(serde::de::Error::custom("invalid or duplicate VM limit"));
+                    }
+                    *slot = Some(value as u64);
+                }
+                Ok(limits)
+            }
+        }
+        de.deserialize_map(Limits)
+    }
 }
 
 // Only omission chooses system disk storage. Null or incomplete selectors
@@ -166,8 +211,11 @@ impl Profile {
             provider,
             port,
             ca_pem: input.ca_pem,
-            cpu_millis,
-            memory_bytes,
+            budget: crate::vm_capacity::Budget {
+                cpu_millis: cpu_millis.min(input.capacity.cpu_millis.unwrap_or(cpu_millis)),
+                memory_bytes: memory_bytes.min(input.capacity.memory_bytes.unwrap_or(memory_bytes)),
+                storage_limit_bytes: input.capacity.storage_bytes,
+            },
             storage_bytes: 0,
             tools: self.tools,
         };
@@ -298,6 +346,85 @@ mod tests {
             restored.enrollment.binding()?,
             original.enrollment.binding()?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn instance_capacity_only_reduces_the_measured_budget() -> Result<()> {
+        let mut data = input();
+        let original = test_profile()
+            .registration(&serde_json::to_vec(&data)?)?
+            .enrollment;
+        let default = original.budget;
+        assert_eq!((default.cpu_millis, default.memory_bytes), (1000, 1024));
+        assert_eq!(default.storage_limit_bytes, None);
+        for (limits, cpu, memory, storage) in [
+            (json!({}), 1000, 1024, None),
+            (json!({"cpu_millis":500}), 500, 1024, None),
+            (json!({"memory_bytes":512}), 1000, 512, None),
+            (json!({"storage_bytes":8192}), 1000, 1024, Some(8192)),
+            (
+                json!({"cpu_millis":2000,"memory_bytes":2048}),
+                1000,
+                1024,
+                None,
+            ),
+            (
+                json!({"cpu_millis":250,"memory_bytes":768,"storage_bytes":2048}),
+                250,
+                768,
+                Some(2048),
+            ),
+        ] {
+            data["capacity"] = limits;
+            let mut e = test_profile()
+                .registration(&serde_json::to_vec(&data)?)?
+                .enrollment;
+            assert_eq!(e.binding()?, original.binding()?);
+            e.storage_bytes = e.budget.storage_bytes(4096);
+            let cfg: toml::Value = toml::from_str(&e.config()?)?;
+            let budget = crate::vm_capacity::validate(&cfg)?;
+            assert_eq!((budget.cpu_millis, budget.memory_bytes), (cpu, memory));
+            assert_eq!(budget.storage_limit_bytes, storage);
+            assert_eq!(e.storage_bytes, storage.unwrap_or(4096).min(4096));
+            assert_eq!(budget.storage_bytes(0), 0);
+            assert_eq!(budget.storage_bytes(1024), 1024);
+            assert_eq!(budget.storage_bytes(16384), storage.unwrap_or(16384));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_capacity_never_falls_back_to_discovery() -> Result<()> {
+        let mut data = input();
+        for invalid in [
+            Value::Null,
+            json!([]),
+            json!([1000, 1024, 4096]),
+            json!({"cpu_millis":0}),
+            json!({"memory_bytes":-1}),
+            json!({"storage_bytes":null}),
+            json!({"storage_bytes":0}),
+            json!({"storage_bytes":1_u64 << 63}),
+            json!({"memory_bytes":"1024"}),
+            json!({"cpu_millis":0.5}),
+            json!({"backend":"vm"}),
+            json!({"architecture":"x86_64"}),
+            json!({"profiles":["actr.container/1"]}),
+            json!({"storage_limit_bytes":1024}),
+        ] {
+            data["capacity"] = invalid;
+            assert!(
+                test_profile()
+                    .registration(&serde_json::to_vec(&data)?)
+                    .is_err()
+            );
+        }
+        let duplicate =
+            input()
+                .to_string()
+                .replacen('{', r#"{"capacity":{"cpu_millis":1,"cpu_millis":2},"#, 1);
+        assert!(test_profile().registration(duplicate.as_bytes()).is_err());
         Ok(())
     }
 

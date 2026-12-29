@@ -9,6 +9,36 @@ pub(crate) const WORKLOAD: &str = "/run/actrium/agent/workload";
 pub(crate) const CONFIG: &str = "/run/actrium/agent/config.toml";
 pub(crate) const DATA_DEVICE: &str = "/run/actrium/data-device";
 
+// CPU and RAM are bounded at boot. The storage ceiling must stay separate
+// from the initial observation so that later polls can reclaim freed space.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
+pub(crate) struct Budget {
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
+    pub storage_limit_bytes: Option<u64>,
+}
+
+impl Budget {
+    pub(crate) fn storage_bytes(self, free: u64) -> u64 {
+        free.min(self.storage_limit_bytes.unwrap_or(free))
+    }
+
+    pub(crate) fn validate(self, storage_bytes: u64) -> Result<()> {
+        ensure!(
+            [self.cpu_millis, self.memory_bytes]
+                .into_iter()
+                .chain(self.storage_limit_bytes)
+                .all(|n| (1..=i64::MAX as u64).contains(&n))
+                && storage_bytes <= i64::MAX as u64
+                && self
+                    .storage_limit_bytes
+                    .is_none_or(|limit| storage_bytes <= limit),
+            "invalid VM budget"
+        );
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn mounted_data() -> Result<(u64, u64)> {
     use rustix::fs::{Mode, OFlags, StatVfsMountFlags, fstatvfs, open};
@@ -69,11 +99,16 @@ pub(crate) fn architecture() -> Result<String> {
     .to_owned())
 }
 
-pub(crate) fn validate(config: &toml::Value) -> Result<()> {
+pub(crate) fn validate(config: &toml::Value) -> Result<Budget> {
     let capacity = config
         .get("capacity")
-        .and_then(toml::Value::as_table)
         .ok_or_else(|| anyhow::anyhow!("missing VM capacity"))?;
+    let budget: Budget = capacity.clone().try_into()?;
+    let storage = capacity
+        .get("storage_bytes")
+        .and_then(toml::Value::as_integer)
+        .ok_or_else(|| anyhow::anyhow!("missing VM storage"))?;
+    budget.validate(u64::try_from(storage)?)?;
     let profiles = capacity.get("profiles").and_then(toml::Value::as_array);
     ensure!(
         capacity.get("backend").and_then(toml::Value::as_str) == Some(BACKEND)
@@ -82,12 +117,8 @@ pub(crate) fn validate(config: &toml::Value) -> Result<()> {
             && profiles.is_some_and(
                 |items| matches!(items.as_slice(), [item] if item.as_str() == Some(PROFILE))
             )
-            && capacity
-                .get("storage_bytes")
-                .and_then(toml::Value::as_integer)
-                .is_some_and(|n| n >= 0)
             && config.get("oci_template").and_then(toml::Value::as_str) == Some(OCI_TEMPLATE),
         "invalid confidential VM capacity or OCI template"
     );
-    Ok(())
+    Ok(budget)
 }

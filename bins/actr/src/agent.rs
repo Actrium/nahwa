@@ -30,6 +30,7 @@ const FRESH_PROFILE: &str = "/etc/actrium/fresh-asp-profile.json";
 
 struct Control {
     asp_origin: String,
+    budget: vm_capacity::Budget,
 }
 
 #[derive(Deserialize)]
@@ -136,7 +137,7 @@ impl VmControl for Control {
     }
 
     fn storage_bytes(&self) -> Option<u64> {
-        Some(vm_capacity::mounted_data().map_or(0, |(_, free)| free))
+        Some(vm_capacity::mounted_data().map_or(0, |(_, free)| self.budget.storage_bytes(free)))
     }
 
     fn invoke(&self, req: VmRequest) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
@@ -222,7 +223,7 @@ pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
     );
     let parsed: toml::Value = toml::from_str(&packages::root_text(&config, 65536)?)
         .map_err(|_| anyhow::anyhow!("invalid Agent configuration"))?;
-    vm_capacity::validate(&parsed)?;
+    let budget = vm_capacity::validate(&parsed)?;
     ensure!(
         parsed.get("ca_certificate").and_then(toml::Value::as_str)
             == root.join("agent/asp-ca.pem").to_str(),
@@ -243,6 +244,7 @@ pub(super) async fn run(root: PathBuf, config: PathBuf) -> Result<()> {
         &config,
         Arc::new(Control {
             asp_origin: asp_url.trim_end_matches('/').to_owned(),
+            budget,
         }),
     )
     .await
@@ -256,6 +258,11 @@ mod tests {
     async fn registration_cannot_schedule_or_probe_workloads() {
         let control = Control {
             asp_origin: String::new(),
+            budget: vm_capacity::Budget {
+                cpu_millis: 1000,
+                memory_bytes: 1 << 30,
+                storage_limit_bytes: Some(4096),
+            },
         };
         assert_eq!(control.storage_bytes(), Some(0));
         assert!(control.accepts_direct_deployments());

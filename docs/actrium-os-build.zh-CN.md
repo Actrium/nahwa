@@ -41,7 +41,9 @@ Actrium OS Alpha.34 内置的 Runtime 为 `0.1.0-alpha.34`。Runtime 保留单�
 
 同一份镜像可以加入不同的 ASP。构建器默认生成 `actrium.fresh-asp-profile/2`，固定工具摘要和网络、资源策略。默认使用单网卡 DHCP 提供的 DNS 和 NTP，资源上限取自来宾系统的可用 CPU 和内存。时钟必须同步。可通过经审核的镜像配置指定 DNS、NTP 和资源上限。镜像不预置任何实例的 ASP 地址、CA、邀请或部署批准。
 
-实例所有者必须信任并保护 User Data 的交付渠道。[启动配置](../images/actrium-os/PROVISIONING.md#supply-instance-metadata)使用 `actrium.fresh-asp-bootstrap/3`，包含 `format`、`asp_url`、`invitation`、`ca_pem` 和可选的 `data_volume`。Agent 先使用 `ca_pem` 验证 ASP 服务端证书链和域名，再提交邀请和证书签名请求。后续控制请求仍沿用该信任根。注册和续签响应返回 `agent_ca_pem`，客户端私钥始终保存在 CVM 内。初次接受或更换 Agent CA 时，系统还会通过 mTLS 向 ASP 确认该证书属于当前资源池。
+实例所有者必须信任并保护 User Data 的交付渠道。[启动配置](../images/actrium-os/PROVISIONING.md#supply-instance-metadata)使用 `actrium.fresh-asp-bootstrap/3`，包含 `format`、`asp_url`、`invitation`、`ca_pem` 和可选的 `data_volume`、`capacity`。Agent 先使用 `ca_pem` 验证 ASP 服务端证书链和域名，再提交邀请和证书签名请求。后续控制请求仍沿用该信任根。注册和续签响应返回 `agent_ca_pem`，客户端私钥始终保存在 CVM 内。初次接受或更换 Agent CA 时，系统还会通过 mTLS 向 ASP 确认该证书属于当前资源池。
+
+每次启动可通过 `capacity` 分别指定 `cpu_millis`、`memory_bytes`、`storage_bytes` 的正整数上限。例如 `"capacity": {"cpu_millis": 4000}` 最多上报 4 核，内存和存储自动探测。各项取探测值、镜像上限和实例上限中的最小值。Agent 每次轮询都根据 `/data` 可用空间更新存储容量，清理后可回升至指定上限。单独调整这些上限不会改变资源池身份，也不会创建 cgroup 或文件系统配额。
 
 系统盘第五分区 `actrium-state` 是 1 GiB 的未加密 ext4 文件系统。它保存 Agent 私钥、注册身份和任务记录，需限制对系统盘、快照和备份的访问。没有 User Data 时保持 `unenrolled`。首次注册必须提供邀请，再次启动时可在已保存完整身份的前提下省略邀请。Agent 启动时从来宾内核自动识别 `architecture`，后端固定为 `vm`，只上报 `profiles=["actr.container/1"]`。业务存储不可用时，`storage_bytes` 为 0，不能调度服务。
 

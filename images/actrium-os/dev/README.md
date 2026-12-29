@@ -241,7 +241,9 @@ library and issues the sole live decision.
    state and grants no access.
 3. Follow the [Fresh ASP procedure](../PROVISIONING.md). Confirm the
    Agent registers with the guest architecture, `vm` backend, only the
-   `actr.container/1` profile and the actual writable bytes on `/data`.
+   `actr.container/1` profile and the available capacity on `/data`.
+   Check automatic discovery and partial User Data limits. Verify that
+   storage follows free space after cleanup up to the requested ceiling.
    Check both an expanded factory disk and a dedicated external partition.
    Confirm a missing requested disk leaves zero storage and never creates P6.
    Verify the Agent reports capacity before boot approval, then confirm

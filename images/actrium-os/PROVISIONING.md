@@ -48,6 +48,33 @@ public ASP HTTPS CA certificate as a PEM string with escaped line breaks.
 }
 ```
 
+Optionally add `capacity` to the same object to limit what this instance
+offers to the ASP scheduler. This example offers up to 16 vCPUs, 64 GiB
+of memory and 500 GiB of storage.
+
+```json
+{
+  "capacity": {
+    "cpu_millis": 16000,
+    "memory_bytes": 68719476736,
+    "storage_bytes": 536870912000
+  }
+}
+```
+
+Each field is optional. For example, `"capacity": {"cpu_millis": 4000}`
+limits only CPU. Omitting `capacity` or sending `{}` for it selects
+automatic discovery for all three fields. The lowest of the detected
+amount, any signed image limit and any instance limit wins. Storage
+follows the current writable space on `/data` up to the instance limit,
+even after cleanup. The limits affect scheduling and do not create
+cgroups or filesystem quotas.
+
+Supply positive integers up to 9223372036854775807. Explicit nulls,
+duplicates, unknown keys and overrides for `backend`, `architecture` or
+`profiles` are rejected. Supply the desired limits on every boot.
+Changing only these limits preserves the pool identity.
+
 Omitting `data_volume` selects system-disk storage and authorizes local
 creation of partition 6 in the unused tail of a verified factory disk.
 For a separate data disk, include this member in the same object. Replace
@@ -171,7 +198,9 @@ checks the following capacity settings before registration.
 | `architecture` | Guest kernel machine name from `uname`, normalized to the ASP spelling, such as `x86_64` or `aarch64`. The current OS image still targets Linux x86-64. |
 | `backend` | Fixed to `vm`. |
 | `profiles` | Exactly `["actr.container/1"]` on registration and every poll. |
-| `storage_bytes` | Writable space on the selected `/data` filesystem. Zero when missing or unusable. |
+| `cpu_millis` | Guest parallelism times 1000, bounded by image and instance CPU limits. |
+| `memory_bytes` | Linux `MemTotal` in bytes, bounded by image and instance memory limits. |
+| `storage_bytes` | Writable space on `/data`, bounded by the instance storage limit. Zero when missing or unusable. |
 
 The boot-specific Agent configuration lives in `/run/actrium/agent/config.toml`.
 The Agent observes free space on every poll, including increases after

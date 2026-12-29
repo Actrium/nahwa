@@ -50,8 +50,7 @@ pub(super) struct Enrollment {
     pub provider: String,
     pub port: u16,
     pub ca_pem: String,
-    pub cpu_millis: u64,
-    pub memory_bytes: u64,
+    pub budget: vm_capacity::Budget,
     pub storage_bytes: u64,
     pub tools: BTreeMap<String, String>,
 }
@@ -148,13 +147,7 @@ impl Enrollment {
                 && crate::asp_endpoint::is_valid_domain(&self.provider),
             "invalid provider"
         );
-        ensure!(
-            self.storage_bytes <= i64::MAX as u64
-                && [self.cpu_millis, self.memory_bytes]
-                    .into_iter()
-                    .all(|n| (1..=i64::MAX as u64).contains(&n)),
-            "invalid VM budget"
-        );
+        self.budget.validate(self.storage_bytes)?;
         ensure!(
             self.tools.len() == TOOLS.len()
                 && TOOLS
@@ -171,9 +164,14 @@ impl Enrollment {
         Path::new(DATA).join(format!("nahwa-{}", self.service.simple()))
     }
 
-    fn config(&self) -> Result<String> {
+    pub(super) fn config(&self) -> Result<String> {
         use vm_capacity::{BACKEND, OCI_TEMPLATE, PROFILE};
         let architecture = vm_capacity::architecture()?;
+        let limit = self
+            .budget
+            .storage_limit_bytes
+            .map(|bytes| format!("storage_limit_bytes = {bytes}\n"))
+            .unwrap_or_default();
         Ok(format!(
             r#"asp_url = "https://{}:{}/"
 ca_certificate = "{POOL}/agent/asp-ca.pem"
@@ -188,8 +186,12 @@ profiles = ["{PROFILE}"]
 cpu_millis = {}
 memory_bytes = {}
 storage_bytes = {}
-"#,
-            self.provider, self.port, self.cpu_millis, self.memory_bytes, self.storage_bytes
+{limit}"#,
+            self.provider,
+            self.port,
+            self.budget.cpu_millis,
+            self.budget.memory_bytes,
+            self.storage_bytes
         ))
     }
 
@@ -379,14 +381,16 @@ pub(super) fn read_boot_binding(root: &Path) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn read_fresh_endpoint(root: &Path) -> Result<(String, u16, String)> {
+pub(super) fn read_fresh_endpoint(
+    root: &Path,
+) -> Result<(String, u16, String, vm_capacity::Budget)> {
     let agent = install::identity("asp-agent")?;
     let raw = install::read(&root.join("agent/provider"), (0, agent.1), 0o640, 255)?;
     let provider = String::from_utf8(raw)?.trim().to_owned();
     ensure!(!provider.is_empty(), "missing enrolled ASP provider");
     let config_raw = install::read(Path::new(vm_capacity::CONFIG), (0, agent.1), 0o640, 65536)?;
     let config: toml::Value = toml::from_str(std::str::from_utf8(&config_raw)?)?;
-    vm_capacity::validate(&config)?;
+    let budget = vm_capacity::validate(&config)?;
     let asp_url = config
         .get("asp_url")
         .and_then(|v| v.as_str())
@@ -404,7 +408,7 @@ pub(super) fn read_fresh_endpoint(root: &Path) -> Result<(String, u16, String)> 
         root == Path::new(POOL),
         "unexpected Agent configuration root"
     );
-    Ok((provider, port, ca_pem))
+    Ok((provider, port, ca_pem, budget))
 }
 
 #[cfg(target_os = "linux")]

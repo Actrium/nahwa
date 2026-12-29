@@ -77,7 +77,7 @@ fn provision(phase: &mut &'static str) -> Result<&'static str> {
     // enrollment available without selecting another disk or starting work.
     let storage = crate::volume::prepare(registration.data_volume);
     registration.enrollment.storage_bytes = match storage {
-        Ok(free) => free,
+        Ok(free) => registration.enrollment.budget.storage_bytes(free),
         Err(_) => {
             eprintln!("ACTRIUM_DATA_UNAVAILABLE");
             0

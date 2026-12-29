@@ -100,7 +100,7 @@ fn client(ca_pem: &str, identity: &reqwest::Identity) -> Result<reqwest::Client>
 }
 
 pub(crate) fn confirm_agent(root: &Path, pool: Uuid, tls: &reqwest::Identity) -> Result<()> {
-    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(root)?;
+    let (provider, port, ca_pem, _) = enrollment::read_fresh_endpoint(root)?;
     let url = format!("https://{provider}:{port}/v1/agent/{pool}/identity");
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -191,7 +191,7 @@ pub(crate) fn sync_boot() -> Result<()> {
     ensure!(free_bytes > 0, "no local storage capacity");
     let profile = load()?.context("missing measured fresh ASP profile")?;
     let registration = Path::new(POOL);
-    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(registration)?;
+    let (provider, port, ca_pem, mut budget) = enrollment::read_fresh_endpoint(registration)?;
     let identity = local_identity(registration)?;
     let query = json!({"rootfs_sha256":identity.rootfs,"host_identity_sha256":identity.host,"nonce":nonce()?});
     let approval = request(&ca_pem, &provider, port, &identity, "boot-binding", &query)?;
@@ -206,6 +206,8 @@ pub(crate) fn sync_boot() -> Result<()> {
     );
     let record = serde_json::to_vec(&binding)?;
     let (cpu_millis, memory_bytes) = profile.capacity()?;
+    budget.cpu_millis = budget.cpu_millis.min(cpu_millis);
+    budget.memory_bytes = budget.memory_bytes.min(memory_bytes);
     let enrollment = Enrollment {
         service: binding.service_id,
         registration_profile: placement_digest(&record)?,
@@ -213,9 +215,8 @@ pub(crate) fn sync_boot() -> Result<()> {
         provider,
         port,
         ca_pem,
-        cpu_millis,
-        memory_bytes,
-        storage_bytes: free_bytes,
+        budget,
+        storage_bytes: budget.storage_bytes(free_bytes),
         tools: profile.tools,
     };
     enrollment::prepare_service(&enrollment, binding.pool_id, &identity.agent, &record)
@@ -225,7 +226,7 @@ pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64)
     load()?.context("missing measured fresh ASP profile")?;
     crate::vm_capacity::mounted_data()?;
     let root = PathBuf::from(format!("/data/nahwa-{}", service.simple()));
-    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(Path::new(POOL))?;
+    let (provider, port, ca_pem, _) = enrollment::read_fresh_endpoint(Path::new(POOL))?;
     let identity = local_identity(Path::new(POOL))?;
     let raw = enrollment::read_boot_binding(&root)?;
     let local: Binding = serde_json::from_slice(&raw)?;
@@ -267,7 +268,7 @@ pub(crate) fn accelerator_slot(op: &str, service: Uuid, request_raw: &[u8]) -> R
     load()?.context("missing measured fresh ASP profile")?;
     crate::vm_capacity::mounted_data()?;
     let root = PathBuf::from(format!("/data/nahwa-{}", service.simple()));
-    let (provider, port, ca_pem) = enrollment::read_fresh_endpoint(Path::new(POOL))?;
+    let (provider, port, ca_pem, _) = enrollment::read_fresh_endpoint(Path::new(POOL))?;
     let identity = local_identity(Path::new(POOL))?;
     let raw = enrollment::read_boot_binding(&root)?;
     let local: Binding = serde_json::from_slice(&raw)?;
