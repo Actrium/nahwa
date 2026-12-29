@@ -1,5 +1,5 @@
 //! Privileged fresh-boot requests to the measured ASP mTLS authority.
-use super::{Binding, load, placement_digest};
+use super::{Binding, load};
 use crate::enrollment::{self, Enrollment};
 use anyhow::{Context, Result, ensure};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -238,13 +238,12 @@ pub(crate) fn sync_boot() -> Result<()> {
             && !binding.service_id.is_nil(),
         "ASP confirmation does not match this boot"
     );
-    let record = serde_json::to_vec(&binding)?;
     let (cpu_millis, memory_bytes) = profile.capacity()?;
     budget.cpu_millis = budget.cpu_millis.min(cpu_millis);
     budget.memory_bytes = budget.memory_bytes.min(memory_bytes);
     let enrollment = Enrollment {
         service: binding.service_id,
-        registration_profile: placement_digest(&record)?,
+        registration_profile: binding.placement_digest()?,
         invitation: None,
         provider,
         port,
@@ -253,7 +252,7 @@ pub(crate) fn sync_boot() -> Result<()> {
         storage_bytes: budget.storage_bytes(free_bytes),
         tools: profile.tools,
     };
-    enrollment::prepare_service(&enrollment, binding.pool_id, &identity.agent, &record)
+    enrollment::prepare_service(&enrollment, &binding)
 }
 
 pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64) -> Result<Value> {
@@ -262,8 +261,7 @@ pub(crate) fn deployment_approval(service: Uuid, operation: Uuid, revision: u64)
     let root = PathBuf::from(format!("/data/nahwa-{}", service.simple()));
     let (provider, port, ca_pem, _) = enrollment::read_fresh_endpoint(Path::new(POOL))?;
     let identity = local_identity(Path::new(POOL))?;
-    let raw = enrollment::read_boot_binding(&root)?;
-    let local: Binding = serde_json::from_slice(&raw)?;
+    let local = enrollment::read_boot_binding(&root)?;
     ensure!(
         local.service_id == service
             && local.pool_id == identity.pool
@@ -304,8 +302,7 @@ pub(crate) fn accelerator_slot(op: &str, service: Uuid, request_raw: &[u8]) -> R
     let root = PathBuf::from(format!("/data/nahwa-{}", service.simple()));
     let (provider, port, ca_pem, _) = enrollment::read_fresh_endpoint(Path::new(POOL))?;
     let identity = local_identity(Path::new(POOL))?;
-    let raw = enrollment::read_boot_binding(&root)?;
-    let local: Binding = serde_json::from_slice(&raw)?;
+    let local = enrollment::read_boot_binding(&root)?;
     ensure!(
         local.service_id == service
             && local.pool_id == identity.pool

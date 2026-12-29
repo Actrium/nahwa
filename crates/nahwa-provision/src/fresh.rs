@@ -106,44 +106,39 @@ fn present_invitation<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Binding {
-    pool_id: Uuid,
-    service_id: Uuid,
-    agent_spki_sha256: [u8; 32],
-    host_identity_sha256: [u8; 32],
+pub(super) struct Binding {
+    pub(super) pool_id: Uuid,
+    pub(super) service_id: Uuid,
+    pub(super) agent_spki_sha256: [u8; 32],
+    pub(super) host_identity_sha256: [u8; 32],
     rootfs_sha256: [u8; 32],
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn confirmed_boot(
-    raw: &[u8],
-    pool: Uuid,
-    service: Uuid,
-    spki: &[u8; 32],
-) -> Result<[u8; 32]> {
-    let b: Binding = serde_json::from_slice(raw)?;
-    ensure!(
-        b.pool_id == pool
-            && b.service_id == service
-            && &b.agent_spki_sha256 == spki
-            && b.host_identity_sha256 != [0; 32],
-        "different boot assignment"
-    );
-    Ok(b.host_identity_sha256)
-}
-
-// The boot digest changes on every restart. Service state remains tied to
-// the authenticated pool key, approved OS and Service, independent of disks.
-pub(super) fn placement_digest(raw: &[u8]) -> Result<[u8; 32]> {
-    let b: Binding = serde_json::from_slice(raw)?;
-    Ok(Sha256::digest(serde_json::to_vec(&(
-        "nahwa.placement/2",
-        b.pool_id,
-        b.service_id,
-        b.agent_spki_sha256,
-        b.rootfs_sha256,
-    ))?)
-    .into())
+impl Binding {
+    pub(super) fn placement_digest(&self) -> Result<[u8; 32]> {
+        ensure!(
+            !self.pool_id.is_nil()
+                && !self.pool_id.is_max()
+                && !self.service_id.is_nil()
+                && !self.service_id.is_max()
+                && ![
+                    self.agent_spki_sha256,
+                    self.rootfs_sha256,
+                    self.host_identity_sha256
+                ]
+                .contains(&[0; 32]),
+            "incomplete boot binding"
+        );
+        // A reboot changes the host digest, not the approved placement.
+        Ok(Sha256::digest(serde_json::to_vec(&(
+            "nahwa.placement/2",
+            self.pool_id,
+            self.service_id,
+            self.agent_spki_sha256,
+            self.rootfs_sha256,
+        ))?)
+        .into())
+    }
 }
 
 pub(super) struct Registration {
@@ -284,10 +279,18 @@ mod tests {
             host_identity_sha256: [2; 32],
             rootfs_sha256: [3; 32],
         };
-        let digest = |b: &Binding| placement_digest(&serde_json::to_vec(b)?);
+        let digest = Binding::placement_digest;
         let mut next = prior.clone();
         next.host_identity_sha256 = [4; 32];
         assert_eq!(digest(&prior)?, digest(&next)?);
+        assert!(
+            Binding {
+                host_identity_sha256: [0; 32],
+                ..next.clone()
+            }
+            .placement_digest()
+            .is_err()
+        );
         for invalid in [
             Binding {
                 pool_id: Uuid::new_v4(),

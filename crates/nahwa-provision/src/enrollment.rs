@@ -1,6 +1,6 @@
 //! Retain one Agent on the OS state partition across workload activations.
 //! ASP issues the identity. Neither disk state nor these checks grant admission.
-use crate::{state::POOL, vm_capacity};
+use crate::{fresh::Binding, state::POOL, vm_capacity};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
@@ -376,8 +376,9 @@ pub(super) fn save_disk_pin(path: &Path, raw: &[u8]) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn read_boot_binding(root: &Path) -> Result<Vec<u8>> {
-    install::read(&root.join("control/boot-binding.json"), (0, 0), 0o600, 8192)
+pub(super) fn read_boot_binding(root: &Path) -> Result<Binding> {
+    let bytes = install::read(&root.join("control/boot-binding.json"), (0, 0), 0o600, 8192)?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[cfg(target_os = "linux")]
@@ -476,21 +477,18 @@ fn clear_placement(pool: &Path, root: &Path, service: Uuid, owner: (u32, u32)) -
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn prepare_service(
-    e: &Enrollment,
-    pool: Uuid,
-    spki: &[u8; 32],
-    binding: &[u8],
-) -> Result<()> {
+pub(super) fn prepare_service(e: &Enrollment, binding: &Binding) -> Result<()> {
     authority(e)?;
     ensure!(
-        !e.service.is_nil() && e.registration_profile == crate::fresh::placement_digest(binding)?,
+        binding.service_id == e.service && e.registration_profile == binding.placement_digest()?,
         "missing boot approval"
     );
+    let principal = (binding.pool_id, binding.agent_spki_sha256);
+    let record = serde_json::to_vec(binding)?;
     let enrollment_lock = File::open(POOL)?;
     enrollment_lock.try_lock().context("pool enrollment busy")?;
     ensure!(
-        registered_pool()? == (pool, *spki),
+        registered_pool()? == principal,
         "fresh registration changed"
     );
     for unit in ["actrium-check.service", "actrium-h20.service"] {
@@ -520,25 +518,22 @@ pub(super) fn prepare_service(
     if resume {
         let previous = read_boot_binding(&e.root())?;
         ensure!(
-            crate::fresh::placement_digest(&previous)? == e.registration_profile,
+            previous.placement_digest()? == e.registration_profile,
             "different stored service placement"
         );
         crate::boot::store(
             &e.root().join("control"),
             "boot-binding.json",
-            binding,
+            &record,
             0o600,
         )?;
     } else {
-        install::exact(&current, binding, 0o600, 0, true)?;
+        install::exact(&current, &record, 0o600, 0, true)?;
         install::exact(&pin, &placement, 0o600, 0, true)?;
     }
     ensure!(
-        registered_pool()? == (pool, *spki),
+        registered_pool()? == principal,
         "Agent changed during activation"
     );
-    agent::activate_broker(
-        e,
-        crate::fresh::confirmed_boot(binding, pool, e.service, spki)?,
-    )
+    agent::activate_broker(e, binding.host_identity_sha256)
 }
