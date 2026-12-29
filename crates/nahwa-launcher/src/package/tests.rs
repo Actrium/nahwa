@@ -6,6 +6,20 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
 };
 
+#[test]
+fn spooled_archive_only_requires_free_space_for_unpack_and_runtime() -> Result<()> {
+    let archive = 12 << 30;
+    let runtime = 1 << 30;
+    let extra = runtime + (512 << 20);
+    let limit = archive + extra;
+    check_launch_space(archive, runtime, limit, extra)?;
+    assert!(check_launch_space(archive, runtime, limit, extra - 1).is_err());
+    assert!(check_launch_space(archive, runtime, limit - 1, u64::MAX).is_err());
+    assert!(check_launch_space(archive, u64::MAX, u64::MAX, u64::MAX).is_err());
+    assert!(check_launch_space(u64::MAX, runtime, u64::MAX, u64::MAX).is_err());
+    Ok(())
+}
+
 fn workload() -> Workload {
     Workload {
         service: "example.org/caption-worker@3.2.1".into(),

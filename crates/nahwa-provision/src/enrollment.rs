@@ -16,7 +16,6 @@ use std::{
 use uuid::Uuid;
 
 mod agent;
-mod cache;
 mod install;
 #[cfg(test)]
 mod tests;
@@ -343,8 +342,6 @@ pub(super) fn start_pool(e: &Enrollment) -> Result<()> {
         agent.1,
         true,
     )?;
-    #[cfg(target_os = "linux")]
-    refresh_cache();
     agent::start(e)
 }
 
@@ -426,26 +423,6 @@ pub(super) fn assigned_service() -> Result<Option<Uuid>> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn refresh_cache() {
-    // A missing or ambiguous hint costs a cache hit, never enrollment.
-    let hint = assigned_service().ok().flatten().and_then(|id| {
-        let (device, _) = vm_capacity::mounted_data().ok()?;
-        let root = Path::new(DATA).join(format!("nahwa-{}", id.simple()));
-        cache::observe(&root, id, device, (0, 0)).ok()
-    });
-    let path = Path::new(vm_capacity::CACHE);
-    if let Some(data) = hint
-        && (fs::read(path).is_ok_and(|old| old == data)
-            || path
-                .parent()
-                .is_some_and(|dir| crate::boot::store(dir, "cache.json", &data, 0o644).is_ok()))
-    {
-        return;
-    }
-    let _ = fs::remove_file(path);
-}
-
-#[cfg(target_os = "linux")]
 pub(super) fn release_service(service: Uuid) -> Result<()> {
     let guard = File::open(POOL)?;
     guard.try_lock().context("pool enrollment busy")?;
@@ -460,7 +437,6 @@ pub(super) fn release_service(service: Uuid) -> Result<()> {
     crate::boot::report("registered-awaiting-boot", "on")?;
     // Remove the retry marker last, including after a partial cleanup.
     fs::remove_file(pool_control.join("assigned-service.id"))?;
-    refresh_cache();
     File::open(pool_control)?.sync_all()?;
     Ok(())
 }

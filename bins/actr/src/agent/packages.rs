@@ -4,7 +4,7 @@ use super::{POOL, Workload};
 use anyhow::{Result, ensure};
 use asp_protocol::Deployment;
 use rustix::{
-    fs::{Mode, OFlags, StatVfsMountFlags, fstatvfs, open, openat},
+    fs::{Mode, OFlags, open, openat},
     process::geteuid,
 };
 use serde::Deserialize;
@@ -87,23 +87,6 @@ fn download_root(root: &Path) -> Result<File> {
         "download directory is not on the selected data volume"
     );
     Ok(state)
-}
-
-fn capacity(blocks: u64, available: u64, unit: u64, writable: bool) -> Option<u64> {
-    if !writable || available > blocks || unit == 0 {
-        return None;
-    }
-    available.checked_mul(unit)
-}
-
-pub(super) fn available(root: &Path) -> Option<u64> {
-    let space = fstatvfs(download_root(root).ok()?).ok()?;
-    capacity(
-        space.f_blocks,
-        space.f_bavail,
-        space.f_frsize,
-        !space.f_flag.contains(StatVfsMountFlags::RDONLY),
-    )
 }
 
 fn deployment(state: &File, service: Uuid) -> Result<Vec<u8>> {
@@ -251,10 +234,8 @@ pub(super) async fn prepare(
     let state = state()?;
     let bytes = deployment(&state, service)?;
     let task = assigned(&bytes, service, operation, revision, control.asp_origin)?;
-    ensure!(
-        available(&control.root).is_some_and(|space| space >= task.storage_bytes),
-        "insufficient Agent storage"
-    );
+    // The Broker checked the approved archive size on this volume.
+    // The deployment's storage limit still bounds the transfer itself.
     let agent = control.root.join("agent");
     let origin = root_text(&agent.join("package-origin"), 1024)?;
     let ca = agent.join("package-ca.pem");
@@ -312,15 +293,6 @@ mod tests {
         ] {
             assert!(cached(invalid).is_err());
         }
-    }
-
-    #[test]
-    fn storage_uses_only_available_writable_blocks() {
-        assert_eq!(capacity(12, 5, 4096, true), Some(20480));
-        assert_eq!(capacity(12, 0, 4096, true), Some(0));
-        assert_eq!(capacity(12, 13, 4096, true), None);
-        assert_eq!(capacity(12, 5, 4096, false), None);
-        assert_eq!(capacity(u64::MAX, u64::MAX, 4096, true), None);
     }
 
     #[test]

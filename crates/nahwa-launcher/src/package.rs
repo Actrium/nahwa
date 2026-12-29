@@ -48,6 +48,27 @@ pub use unpack::Unpack;
 #[cfg(test)]
 mod tests;
 
+// The authenticated archive is already in the spool. Count it against
+// the signed deployment limit, but only require free space for new writes.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn check_launch_space(archive: u64, runtime: u64, limit: u64, free: u64) -> Result<()> {
+    const UNPACK_RESERVE: u64 = 512 << 20;
+    let extra = runtime
+        .checked_add(UNPACK_RESERVE)
+        .context("runtime size overflow")?;
+    ensure!(
+        archive
+            .checked_add(extra)
+            .is_some_and(|total| total <= limit),
+        "insufficient deployment storage limit"
+    );
+    ensure!(
+        extra <= free,
+        "insufficient local space for unpack and runtime"
+    );
+    Ok(())
+}
+
 /// These pins come from the independently authenticated deployment.
 pub struct Expected<'a> {
     pub spec: &'a Workload,

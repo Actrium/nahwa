@@ -1,7 +1,7 @@
 //! Privileged VM control for one pre-approved Service. Peer credentials
 //! authenticate the Agent. Only the measured workload can publish readiness.
 mod files;
-pub(crate) use files::check_budget;
+pub(crate) use files::available_storage;
 mod unit;
 
 #[cfg(test)]
@@ -360,6 +360,14 @@ impl Broker {
                 )?;
                 // Presence is only a transfer hint. Launch still authenticates the archive.
                 let cached = crate::package::incoming::present(&self.root, archive, size)?;
+                // Only a miss needs a download. Import checks again if a
+                // private copy is needed instead of a filesystem clone.
+                if !cached {
+                    ensure!(
+                        available_storage(&self.root)? >= size,
+                        "insufficient download space"
+                    );
+                }
                 return Ok(json!({"ok":true,"cached":cached}));
             }
             Action::Start => self.start(&req, uid).await?,

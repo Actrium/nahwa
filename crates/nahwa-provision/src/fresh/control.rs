@@ -211,7 +211,6 @@ fn released(
 }
 
 pub(crate) fn sync_boot() -> Result<()> {
-    enrollment::refresh_cache();
     let (_, free_bytes) = crate::vm_capacity::mounted_data()?;
     let profile = load()?.context("missing measured fresh ASP profile")?;
     let registration = Path::new(POOL);

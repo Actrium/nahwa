@@ -543,16 +543,15 @@ impl Boot {
             "direct deployment changed"
         );
         ensure!(
-            package.model_digest() == d.model
-                && package.model_bytes() > 0
-                && package
-                    .runtime_bytes()
-                    .checked_add(r.size)
-                    .and_then(|n| n.checked_add(512 << 20))
-                    .is_some_and(|n| n <= r.resources.storage_bytes),
-            "insufficient local disk budget"
+            package.model_digest() == d.model && package.model_bytes() > 0,
+            "invalid model contents"
         );
-        control::check_budget(&self.root, r)?;
+        package::check_launch_space(
+            r.size,
+            package.runtime_bytes(),
+            r.resources.storage_bytes,
+            control::available_storage(&self.root)?,
+        )?;
         self.check()?;
         eprintln!("Archive metadata authenticated. Extracting the verified Guest code layer");
         package

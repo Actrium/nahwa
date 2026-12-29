@@ -6,8 +6,6 @@ pub(crate) const PROFILE: &str = "actr.container/1";
 pub(crate) const OCI_TEMPLATE: &str = "/run/actrium/agent/oci.toml";
 pub(crate) const WORKLOAD: &str = "/run/actrium/agent/workload";
 
-#[cfg(target_os = "linux")]
-pub(crate) const CACHE: &str = "/run/actrium/agent/cache.json";
 pub(crate) const CONFIG: &str = "/run/actrium/agent/config.toml";
 pub(crate) const DATA_DEVICE: &str = "/run/actrium/data-device";
 
@@ -41,6 +39,13 @@ impl Budget {
     }
 }
 
+fn capacity(blocks: u64, available: u64, unit: u64, writable: bool) -> Option<u64> {
+    if !writable || available > blocks || unit == 0 {
+        return None;
+    }
+    available.checked_mul(unit)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn mounted_data() -> Result<(u64, u64)> {
     use rustix::fs::{Mode, OFlags, StatVfsMountFlags, fstatvfs, open};
@@ -70,16 +75,13 @@ pub(crate) fn mounted_data() -> Result<(u64, u64)> {
         "wrong data filesystem"
     );
     let space = fstatvfs(&root)?;
-    ensure!(
-        !space.f_flag.contains(StatVfsMountFlags::RDONLY)
-            && space.f_bavail <= space.f_blocks
-            && space.f_frsize > 0,
-        "unavailable data storage"
-    );
-    let free = space
-        .f_bavail
-        .checked_mul(space.f_frsize)
-        .ok_or_else(|| anyhow::anyhow!("invalid filesystem capacity"))?;
+    let free = capacity(
+        space.f_blocks,
+        space.f_bavail,
+        space.f_frsize,
+        !space.f_flag.contains(StatVfsMountFlags::RDONLY),
+    )
+    .ok_or_else(|| anyhow::anyhow!("unavailable data storage"))?;
     Ok((device, free))
 }
 
@@ -123,4 +125,18 @@ pub(crate) fn validate(config: &toml::Value) -> Result<Budget> {
         "invalid confidential VM capacity or OCI template"
     );
     Ok(budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capacity;
+
+    #[test]
+    fn storage_uses_only_available_writable_blocks() {
+        assert_eq!(capacity(12, 5, 4096, true), Some(20480));
+        assert_eq!(capacity(12, 0, 4096, true), Some(0));
+        assert_eq!(capacity(12, 13, 4096, true), None);
+        assert_eq!(capacity(12, 5, 4096, false), None);
+        assert_eq!(capacity(u64::MAX, u64::MAX, 4096, true), None);
+    }
 }

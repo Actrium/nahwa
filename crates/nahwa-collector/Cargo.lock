@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "actr-protocol"
 version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=842325e966657f7a272383f92ab885d476286dd6#842325e966657f7a272383f92ab885d476286dd6"
+source = "git+https://github.com/Actrium/actrium.git?rev=009ea7b6ae6ef18874697ea7dcd7155585d5bf41#009ea7b6ae6ef18874697ea7dcd7155585d5bf41"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

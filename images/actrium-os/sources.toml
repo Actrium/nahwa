@@ -12,9 +12,9 @@ url = "https://codeload.github.com/systemd/mkosi/tar.gz/{version}"
 sha256 = "dc45a20d3437738d7cbc8317b383ad4073d85832fad90f2793893eb6f0a433e8"
 
 [archives.sdk]
-version = "842325e966657f7a272383f92ab885d476286dd6"
+version = "009ea7b6ae6ef18874697ea7dcd7155585d5bf41"
 url = "https://codeload.github.com/Actrium/actrium/tar.gz/{version}"
-sha256 = "d21a907109f81ad464e6ac6a65202985e33993197cda10de5044ac70db73459e"
+sha256 = "cd131e2e98ebe784114b3c2eabaeff96da7e8dc9a793e96fc71dec0eaab63eab"
 
 # SHA-256 of the canonical relative path to file digest map, including notices.
 [vendored.dstack]

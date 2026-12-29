@@ -212,15 +212,17 @@ checks that observation against the independently approved binding before
 accepting an existing Service start or restart. The guest enables the OCI
 workload path only after verifying the boot binding and starting the Broker.
 
-ASP checks the current CPU, memory and storage budget again on approval,
-start, restart and task dispatch. A single read-only archive in the assigned
-Service's private spool can reduce the extra space required on that disk.
-ASP credits its bytes only when the Service, digest and signed size match.
-The instance storage limit still bounds the entire request. The Agent checks
-the budget before execution, and the launcher rechecks it after authenticating
-the package and before extraction and GPU acquisition. Missing or ambiguous
-cache metadata gives no credit. Stop and Delete remain available when a
-budget shrinks.
+ASP uses the reported CPU, memory, storage and profile for new placements.
+Start, Restart and boot reauthorization keep the existing Service's approved
+resource limits even when a later boot reports less capacity. Every boot
+still requires independent approval. Stop and Delete have no budget gate.
+
+Cache reuse is local to the guest. On a miss the Broker checks space for
+the approved download, and import checks space again if it must copy the
+archive. After authenticating the spooled package, the launcher checks the
+original deployment limit against the archive, runtime and 512 MiB unpack
+reserve. Only the runtime and unpack reserve need additional free space on
+the selected volume. Insufficient local space prevents launch.
 
 ## Confirm a boot
 
