@@ -253,6 +253,17 @@ workload link and boot record, then clears the assignment last. A returning
 VM clears a released Service before querying for its replacement. The pool
 identity, disk selection, logs, caches and device fences survive.
 
+### Interrupted workload installation
+
+The provisioner creates an empty `.installing` directory on the selected
+volume before atomically pinning the Service ID and placement digest on P5.
+Only that assignment may complete the private tree. A retry verifies existing
+files, completes missing unsealed files, checks the seal and boot record,
+then publishes the directory with a non-replacing rename. A published tree
+must pass all checks without repair. Missing device fences, conflicting
+identities and ambiguous trees stop installation. The retry does not
+repartition a disk or automatically restart a Service.
+
 ### Reboot with the same pool
 
 1. Stop the Service, confirm GPU release and retain the original disks.

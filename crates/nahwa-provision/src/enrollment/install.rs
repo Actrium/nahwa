@@ -238,8 +238,7 @@ pub(super) fn identity(name: &str) -> Result<Owner> {
     Ok((uid, gid))
 }
 
-fn tools(e: &Enrollment, agent: Owner, unpack: Owner, create: bool) -> Result<()> {
-    let root = e.root();
+fn tools(e: &Enrollment, root: &Path, agent: Owner, unpack: Owner, create: bool) -> Result<()> {
     let base = root.join("tools");
     let dirs = [
         "agent",
@@ -356,14 +355,149 @@ fn unbound(root: &Path, owner: Owner) -> Result<bool> {
     Ok(true)
 }
 
+// Only an unpublished tree may be completed. Its initial empty directory
+// is durable before the P5 pin, so a missing published tree cannot be reset.
+pub(super) fn install_assignment(
+    pool: &Path,
+    root: &Path,
+    owner: Owner,
+    assignment: Assignment,
+    binding: &Binding,
+    populate: impl FnOnce(&Path, bool) -> Result<()>,
+) -> Result<bool> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    let data = root.parent().context("missing volume")?;
+    let pending = root.with_extension("installing");
+    let leases = data.join("nahwa-device-leases");
+    let id = &assignment.placement_sha256;
+    ensure!(
+        binding.service_id == assignment.service_id,
+        "unrelated boot"
+    );
+    let placement = binding.placement_digest()?;
+    match Assignment::load(pool, owner)? {
+        Some(saved) => ensure!(saved == assignment, "different pinned assignment"),
+        None => {
+            ensure!(
+                !exists(root)? && unbound(&pending, owner)?,
+                "unrecognized workload tree"
+            );
+            if !exists(&leases)? {
+                // Only a new volume can start with no GPU fence history.
+                for entry in data.read_dir()? {
+                    let entry = entry?;
+                    ensure!(
+                        entry.path() == pending
+                            || !entry.file_name().as_encoded_bytes().starts_with(b"nahwa-"),
+                        "missing prior device fences"
+                    );
+                }
+                prepare_dir(&leases, owner, 0o700, true, owner)?;
+            }
+            directory(&leases, owner, 0o700, false)?;
+            prepare_dir(&pending, owner, 0o711, true, owner)?;
+            assignment.pin(pool, owner)?;
+        }
+    }
+    directory(&leases, owner, 0o700, false)?;
+    let staging = exists(&pending)?;
+    ensure!(
+        staging != exists(root)?,
+        "missing or ambiguous workload tree"
+    );
+    let dir = if staging { pending.as_path() } else { root };
+    directory(dir, owner, 0o711, false)?;
+    let empty = unbound(dir, owner)?;
+    ensure!(staging || !empty, "missing enrollment");
+    exact_owned(&dir.join(".enrollment"), id, 0o600, owner, empty)?;
+    let seal = dir.join(".prepared");
+    let create = staging && !exists(&seal)?;
+    if !create {
+        exact_owned(&seal, id, 0o600, owner, false)?;
+    }
+    let control = dir.join("control");
+    if staging {
+        check_staging(dir, owner, create)?;
+    }
+    populate(dir, create)?;
+    if create {
+        exact_owned(&seal, id, 0o600, owner, true)?;
+    }
+    let boot = control.join("boot-binding.json");
+    let refresh = if exists(&boot)? {
+        let prior: Binding = serde_json::from_slice(&read(&boot, owner, 0o600, 8192)?)?;
+        ensure!(
+            prior.placement_digest()? == placement,
+            "different stored service placement"
+        );
+        prior != *binding
+    } else {
+        ensure!(staging, "missing sealed boot binding");
+        exact_owned(&boot, &serde_json::to_vec(binding)?, 0o600, owner, true)?;
+        false
+    };
+    if staging {
+        let parent = File::open(data)?;
+        renameat_with(
+            &parent,
+            pending.file_name().context("invalid staging path")?,
+            &parent,
+            root.file_name().context("invalid workload path")?,
+            RenameFlags::NOREPLACE,
+        )?;
+        parent.sync_all()?;
+    }
+    Ok(refresh)
+}
+
+// Before first publication there can be no runtime or agent-generated files.
+// The installer independently checks owners, contents and pinned tool digests.
+fn check_staging(root: &Path, owner: Owner, create: bool) -> Result<()> {
+    for entry in root.read_dir()? {
+        let name = entry?.file_name();
+        ensure!(
+            matches!(
+                name.to_str(),
+                Some(
+                    ".enrollment"
+                        | ".prepared"
+                        | "control"
+                        | "home"
+                        | "server-tmp"
+                        | "logs"
+                        | "spool"
+                        | "tools"
+                        | "actor-state"
+                        | "agent"
+                )
+            ),
+            "unknown staged workload file"
+        );
+    }
+    let control = root.join("control");
+    if exists(&control)? {
+        directory(&control, owner, 0o700, false)?;
+        for entry in control.read_dir()? {
+            let name = entry?.file_name();
+            ensure!(
+                matches!(
+                    name.to_str(),
+                    Some("accounts.json" | "service.id" | "service-client")
+                ) || (!create && name == "boot-binding.json"),
+                "unexpected staged control file"
+            );
+        }
+    }
+    Ok(())
+}
+
 // Local storage is already mounted and ASP has confirmed the current boot.
-pub(super) fn prepare_workload(e: &Enrollment, resume: bool) -> Result<()> {
+pub(super) fn prepare_workload(e: &Enrollment, root: &Path, create: bool) -> Result<()> {
     e.validate()?;
     ensure!(
         !e.service.is_nil() && e.storage_bytes > 0 && e.invitation.is_none(),
         "invalid workload enrollment"
     );
-    let root = e.root();
     let agent = identity("asp-agent")?;
     let hyper = identity("asp-service")?;
     let guest = identity("asp-sandbox")?;
@@ -385,20 +519,6 @@ pub(super) fn prepare_workload(e: &Enrollment, resume: bool) -> Result<()> {
         "service identities overlap"
     );
 
-    let leases = Path::new("/data/nahwa-device-leases");
-    let fresh = unbound(&root, ROOT)?;
-    ensure!(fresh != resume, "unexpected existing service state");
-    directory(&root, ROOT, 0o711, fresh)?;
-    let identity = e.binding()?;
-    exact(&root.join(".enrollment"), &identity, 0o600, 0, fresh)?;
-    let seal = root.join(".prepared");
-    if resume {
-        exact(&seal, &identity, 0o600, 0, false)?;
-    }
-    let create = !resume;
-    // Device fences belong to the VM, not a single Service. Validate an
-    // existing directory without repairing or resetting its lease state.
-    directory(leases, ROOT, 0o700, create && !exists(leases)?)?;
     for d in [
         "control",
         "control/service-client",
@@ -427,8 +547,29 @@ pub(super) fn prepare_workload(e: &Enrollment, resume: bool) -> Result<()> {
     directory(&root.join("agent"), ROOT, 0o711, create)?;
     // Only large package downloads and OCI scratch use the service volume.
     directory(&root.join("agent/work"), agent, 0o700, create)?;
-    tools(e, agent, unpack, create)?;
-    exact(&seal, &identity, 0o600, 0, create)
+    if root.extension().is_some_and(|ext| ext == "installing") {
+        for subdir in [
+            "home",
+            "server-tmp",
+            "logs",
+            "spool",
+            "actor-state",
+            "agent/work",
+            "control/service-client",
+        ] {
+            ensure!(
+                root.join(subdir).read_dir()?.next().is_none(),
+                "unexpected staged data"
+            );
+        }
+        for entry in root.join("agent").read_dir()? {
+            ensure!(
+                entry?.file_name() == "work",
+                "unexpected staged Agent state"
+            );
+        }
+    }
+    tools(e, root, agent, unpack, create)
 }
 
 fn agent_files(e: &Enrollment, root: &Path, agent: Owner, create: bool) -> Result<()> {
@@ -539,10 +680,10 @@ mod tests {
     #[test]
     fn promotion_rejects_registration_invitations_and_zero_storage_before_io() -> Result<()> {
         let mut e = super::super::tests::enrollment();
-        assert!(prepare_workload(&e, false).is_err());
+        assert!(prepare_workload(&e, &e.root(), false).is_err());
         e.invitation = None;
         e.service = Uuid::from_u128(1);
-        assert!(prepare_workload(&e, false).is_err());
+        assert!(prepare_workload(&e, &e.root(), false).is_err());
         Ok(())
     }
 

@@ -480,7 +480,14 @@ fn clear_placement(
         "Service changed during release"
     );
     let service = expected.service_id;
-    // Enrollment may have stopped before the workload directory was created.
+    // A release can arrive before publication of an interrupted installation.
+    let pending = root.with_extension("installing");
+    let root = if install::exists(&pending)? {
+        ensure!(!install::exists(root)?, "ambiguous workload during release");
+        pending.as_path()
+    } else {
+        root
+    };
     let control = root.join("control");
     if install::exists(root)? {
         install::directory(root, owner, 0o711, false)?;
@@ -525,7 +532,6 @@ pub(super) fn prepare_service(e: &Enrollment, binding: &Binding) -> Result<()> {
         "missing boot approval"
     );
     let principal = (binding.pool_id, binding.agent_spki_sha256);
-    let record = serde_json::to_vec(binding)?;
     let enrollment_lock = File::open(POOL)?;
     enrollment_lock.try_lock().context("pool enrollment busy")?;
     ensure!(
@@ -545,24 +551,22 @@ pub(super) fn prepare_service(e: &Enrollment, binding: &Binding) -> Result<()> {
         service_id: e.service,
         placement_sha256: e.binding()?,
     };
-    let resume = assignment()?.is_some();
-    local.pin(&Path::new(POOL).join("control"), (0, 0))?;
-    install::prepare_workload(e, resume)?;
-    let current = e.root().join("control/boot-binding.json");
-    if resume {
-        let previous = read_boot_binding(&e.root())?;
-        ensure!(
-            previous.placement_digest()? == e.registration_profile,
-            "different stored service placement"
-        );
+    let root = e.root();
+    let refresh = install::install_assignment(
+        &Path::new(POOL).join("control"),
+        &root,
+        (0, 0),
+        local,
+        binding,
+        |dir, create| install::prepare_workload(e, dir, create),
+    )?;
+    if refresh {
         crate::boot::store(
-            &e.root().join("control"),
+            &root.join("control"),
             "boot-binding.json",
-            &record,
+            &serde_json::to_vec(binding)?,
             0o600,
         )?;
-    } else {
-        install::exact(&current, &record, 0o600, 0, true)?;
     }
     ensure!(
         registered_pool()? == principal,

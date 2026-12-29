@@ -360,3 +360,175 @@ fn release_only_clears_matching_live_pins_and_can_retry() -> Result<()> {
     assert!(local.exists());
     Ok(())
 }
+
+fn test_binding(service: Uuid) -> Result<Binding> {
+    Ok(serde_json::from_value(serde_json::json!({
+        "pool_id":Uuid::new_v4(), "service_id":service, "agent_spki_sha256":vec![1_u8;32],
+        "rootfs_sha256":vec![2_u8;32], "host_identity_sha256":vec![3_u8;32],
+    }))?)
+}
+
+fn test_assignment(binding: &Binding) -> Result<Assignment> {
+    let mut e = enrollment();
+    e.registration_profile = binding.placement_digest()?;
+    Ok(Assignment {
+        service_id: binding.service_id,
+        placement_sha256: e.binding()?,
+    })
+}
+
+#[test]
+fn retry_each_durable_install_boundary_and_validate_sealed_state() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let binding = test_binding(Uuid::new_v4())?;
+    let a = test_assignment(&binding)?;
+    for cut in 0..=8 {
+        let tmp = tempdir()?;
+        let data = tmp.path().canonicalize()?;
+        let pool = data.join("pool");
+        let root = data.join("service");
+        let pending = root.with_extension("installing");
+        let leases = data.join("nahwa-device-leases");
+        let md = data.metadata()?;
+        let owner = (md.uid(), md.gid());
+        let dir = |path: &Path, mode| -> Result<()> {
+            fs::create_dir(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            Ok(())
+        };
+        dir(&pool, 0o700)?;
+        dir(&leases, 0o700)?;
+        let fence = leases.join("device.lease");
+        fs::write(&fence, b"history")?;
+        let pin = |file: &Path, bytes: &[u8]| install::exact_owned(file, bytes, 0o600, owner, true);
+        let control = pending.join("control");
+        if cut >= 1 {
+            dir(&pending, 0o711)?;
+        }
+        if cut >= 2 {
+            a.pin(&pool, owner)?;
+        }
+        if cut >= 3 {
+            pin(&pending.join(".enrollment"), &a.placement_sha256)?;
+        }
+        if cut >= 4 {
+            dir(&control, 0o700)?;
+        }
+        if cut >= 5 {
+            pin(
+                &control.join("service.id"),
+                a.service_id.to_string().as_bytes(),
+            )?;
+        }
+        if cut >= 6 {
+            pin(&pending.join(".prepared"), &a.placement_sha256)?;
+        }
+        if cut >= 7 {
+            pin(
+                &control.join("boot-binding.json"),
+                &serde_json::to_vec(&binding)?,
+            )?;
+        }
+        if cut >= 8 {
+            fs::rename(&pending, &root)?;
+        }
+        let retry = |b: &Binding| {
+            install::install_assignment(
+                &pool,
+                &root,
+                owner,
+                test_assignment(b)?,
+                b,
+                |path, create| {
+                    let control = path.join("control");
+                    install::directory(&control, owner, 0o700, create)?;
+                    install::exact_owned(
+                        &control.join("service.id"),
+                        b.service_id.to_string().as_bytes(),
+                        0o600,
+                        owner,
+                        create,
+                    )
+                },
+            )
+        };
+        if cut >= 2 {
+            let mut other = binding.clone();
+            other.pool_id = Uuid::new_v4();
+            assert!(retry(&other).is_err());
+            other = binding.clone();
+            other.service_id = Uuid::new_v4();
+            assert!(retry(&other).is_err());
+            other = binding.clone();
+            other.agent_spki_sha256 = [11; 32];
+            assert!(retry(&other).is_err());
+            assert_eq!(Assignment::load(&pool, owner)?, Some(a));
+        }
+        assert!(!retry(&binding)?, "cut {cut}");
+        assert!(!pending.exists());
+        assert!(!retry(&binding)?);
+        let mut reboot = binding.clone();
+        reboot.host_identity_sha256 = [9; 32];
+        assert!(retry(&reboot)?);
+        assert_eq!(fs::read(&fence)?, b"history");
+        let damaged = root.join(
+            [
+                ".enrollment",
+                ".prepared",
+                "control/service.id",
+                "control/boot-binding.json",
+            ][cut % 4],
+        );
+        fs::remove_file(&damaged)?;
+        assert!(retry(&binding).is_err());
+        assert!(!damaged.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_install_refuses_unknown_data_and_missing_device_fences() -> Result<()> {
+    let tmp = tempdir()?;
+    let data = tmp.path().canonicalize()?;
+    let pool = data.join("pool");
+    let root = data.join("service");
+    let pending = root.with_extension("installing");
+    let md = data.metadata()?;
+    let owner = (md.uid(), md.gid());
+    let b = test_binding(Uuid::new_v4())?;
+    let a = test_assignment(&b)?;
+    fs::create_dir(&pool)?;
+    let attempt = || {
+        install::install_assignment(&pool, &root, owner, a, &b, |_, _| {
+            anyhow::bail!("interrupted after enrollment")
+        })
+    };
+    assert!(attempt().is_err());
+    assert_eq!(Assignment::load(&pool, owner)?, Some(a));
+    let file = pending.join(".enrollment");
+    assert_eq!(fs::read(&file)?, a.placement_sha256);
+    fs::write(&file, [8; 32])?;
+    assert!(attempt().unwrap_err().to_string().contains("differs"));
+    fs::write(&file, a.placement_sha256)?;
+    let unknown = pending.join("foreign");
+    fs::write(&unknown, b"saved")?;
+    assert!(
+        attempt()
+            .unwrap_err()
+            .to_string()
+            .contains("unknown staged")
+    );
+    assert_eq!(fs::read(&unknown)?, b"saved");
+    fs::remove_file(unknown)?;
+    let leases = data.join("nahwa-device-leases");
+    fs::remove_dir(&leases)?;
+    assert!(attempt().is_err());
+    assert!(!leases.exists());
+    assert!(!root.exists());
+    // Explicit release after a partial install can itself be interrupted.
+    clear_placement(&pool, &root, a, owner, || Ok(()), || Ok(()))?;
+    assert_eq!(Assignment::load(&pool, owner)?, None);
+    assert!(attempt().is_err());
+    assert!(!leases.exists());
+    Ok(())
+}
