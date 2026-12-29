@@ -83,7 +83,7 @@ personal token or manually prepared seed is required.
 | Ubuntu, kernel, host tools, QEMU and OVMF | [Ubuntu snapshot](https://snapshot.ubuntu.com/) with independent SHA-256 pins for the three signed InRelease files. The Ubuntu keyring verifies their signatures. They pin six Packages indexes, which in turn pin the version, path and SHA-256 of each package. |
 | Driver and accelerator tooling | Original NVIDIA installer and three distribution packages. Extract only approved payloads. Compile the matching kernel interfaces against the pinned guest headers. |
 | Syd and libseccomp | Compile the pinned crates.io source and upstream libseccomp release in a networkless build namespace. |
-| Metadata provider | Extract only public protocol constants from a pinned Ubuntu package as text. No package code runs and the guest does not install cloud-init. |
+| Metadata provider | The provisioner selects the built-in ECS or EC2 IMDSv2 protocol by DMI. The build needs no cloud-init package or separate provider profile. |
 
 The Ubuntu package resolver uses a temporary loopback mirror on the isolated
 runner. It serves only the signed indexes and the exact package files selected

@@ -131,8 +131,6 @@ def sign_and_build(work, release, tag):
         build = dict(seed=data / "seed", tools=components, modules=data / "modules",
                      actrium=data / "sdk", driver_root=data / "driver", pins=manifest,
                      mkosi=data / "mkosi/bin/mkosi", keys=keys, output=work / "delivery", jobs=3)
-        if (data / "metadata.toml").is_file():
-            build["metadata_profile"] = data / "metadata.toml"
         config = work / "build.toml"
         config.write_text("".join(
             f"[{group}]\n" + "".join(f"{k}={json.dumps(v, default=str)}\n" for k, v in obj.items())

@@ -25,9 +25,10 @@ mkosi 26 offline, seals both filesystems, signs the Runtime manifest,
 builds an unsigned UKI and assembles a GPT disk with a signed release manifest. It then verifies
 the candidate, runs the [isolated QEMU matrix](README.md#disposable-boots)
 and creates three local candidate files after independent compact readback.
-The 11 baseline cases use public anchors. Builds with `metadata_profile`
-also run five isolated user-data cases covering absent and rejected
-inputs. No external credentials are needed for these probes.
+Build and independent verification each run 11 baseline boots and 12
+isolated metadata probes. These exercise both built-in providers and
+verify that unknown and conflicting DMI cause no metadata traffic.
+No external credentials are needed for these probes.
 Keep disposable drives and private keys outside the export. A failed
 step returns nonzero. Leave failed work directories private. Never
 upload files obtained from a partially completed run.
@@ -53,9 +54,8 @@ from the installed tools. The optional `$KEYS/fresh-asp-profile.json`
 can supply a reviewed resource and network policy with matching tool pins.
 When overriding, pin `fresh_asp_profile` in the inspection output.
 Do not place CA certificates or instance credentials in the profile.
-Set `build.metadata_profile` to the TOML file with `address`,
-`ttl_header` and `token_header` matching the compiled metadata protocol.
-The builder uses it for the isolated metadata probes.
+The [metadata protocols](../PROVISIONING.md#select-the-metadata-service)
+are fixed in the provisioner. No provider configuration file is needed.
 
 For a fresh, private test signing set use new paths with existing parents.
 
@@ -93,8 +93,6 @@ driver_root = "/inputs/driver"
 pins = "/inputs/component-pins.json"
 mkosi = "/inputs/mkosi/bin/mkosi"
 keys = "/inputs/signing"
-# Match the metadata constants used to compile nahwa-provision.
-metadata_profile = "/inputs/metadata.toml"
 output = "/delivery/candidate-01"
 jobs = 4
 ```
@@ -209,9 +207,8 @@ and add the approved `[digests]` to the verification plan. Then run
 This command needs no signing keys or build inputs. It authenticates
 the signed manifests and inventories, reconstructs the sparse RAW
 disk when omitted, verifies the GPT, UKI and both dm-verity trees,
-extracts and checks both payloads offline, and repeats the 11
-[baseline boot checks](README.md#disposable-boots). It skips the
-build-only metadata probes. Reserve enough
+extracts and checks both payloads offline, and repeats the
+[baseline and metadata boot checks](README.md#disposable-boots). Reserve enough
 free space for the extracted trees, the sparse virtual disk and temporary
 QEMU data. The GPT capacity is at least 64 GiB and rounds up to a whole
 GiB when larger partition payloads require it. Check the signed

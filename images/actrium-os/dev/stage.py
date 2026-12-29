@@ -149,6 +149,8 @@ def kernel(tree, tools, drivers, keys):
         require(
             any(f"CONFIG_{key}={v}" in config for v in "ym"), f"missing CONFIG_{key}"
         )
+    for key in ("DMI", "DMIID"):
+        require(f"CONFIG_{key}=y" in config, f"missing built-in CONFIG_{key}")
     dest = tree / "usr/lib/modules" / KERNEL
     for name in ("modules.order", "modules.builtin", "modules.builtin.modinfo"):
         install(tools / "lib/modules" / KERNEL / name, dest / name)

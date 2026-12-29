@@ -2,10 +2,8 @@
 import contextlib
 import http.server
 import lzma
-from pathlib import Path
 import re
 import subprocess
-import tempfile
 import threading
 from urllib.parse import unquote
 
@@ -53,7 +51,7 @@ def packages(index):
 def indexes(cache, lock):
     ubuntu = lock["ubuntu"]
     base = f"{BASE}/{ubuntu['snapshot']}"
-    fixed = {**lock["metadata"], **lock["emulator"]}
+    fixed = lock["emulator"]
     files, selected = {}, {}
     for suite in SUITES:
         prefix = f"dists/{suite}/"
@@ -131,16 +129,11 @@ By-Hash: no
     return sources
 
 
-def build(cache, data, image, lock, metadata_constants):
+def build(cache, data, image, lock):
     base, files, selected = indexes(cache, lock)
-    for name, path in selected.items():
+    for path in selected.values():
         deb = cache.get(f"{base}/{path}", files[path])
-        if name in lock["metadata"]:
-            with tempfile.TemporaryDirectory(dir=data) as tmp:
-                run("dpkg-deb", "-x", deb, tmp)
-                metadata_constants(Path(tmp), data / "metadata.toml")
-        else:
-            run("dpkg-deb", "-x", deb, data / "emulator")
+        run("dpkg-deb", "-x", deb, data / "emulator")
     sandbox = data / "apt"
     with mirror(cache, base, files) as url:
         sources = apt_tree(sandbox, url)

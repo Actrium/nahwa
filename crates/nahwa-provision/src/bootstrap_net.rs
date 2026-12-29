@@ -682,6 +682,11 @@ mod tests {
         assert!(lease(&base, &addr, router)?.gateway.is_none());
         let text = format!("{base}ROUTER={router}\n");
         assert_eq!(lease(&text, &addr, remote)?.gateway, Some(router));
+        for provider in [crate::cloud::Cloud::Alibaba, crate::cloud::Cloud::Aws] {
+            let grant = lease(&text, &addr, provider.address())?;
+            assert_eq!(grant.gateway, Some(router));
+            assert_eq!(grant.endpoint, provider.address());
+        }
         for invalid in [
             base.clone(),
             format!("{text}ROUTER={router}"),

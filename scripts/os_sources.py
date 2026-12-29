@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
-import ipaddress
 import re
 import runpy
 import shutil
@@ -256,23 +255,6 @@ def accelerator(cache, data):
                 dest.chmod(0o755 if "/bin/" in target else 0o644)
 
 
-def metadata_constants(directory, output):
-    # Read protocol constants as text from the locked distribution source.
-    # The provider package is never executed or installed into the image.
-    matches = []
-    for path in directory.glob("usr/lib/python3/dist-packages/cloudinit/sources/DataSource*.py"):
-        text = path.read_text()
-        token = re.findall(r'return "(X-[A-Za-z0-9]+-ecs-metadata-token)"', text)
-        if token:
-            ip, = re.findall(r'metadata_urls = \["http://([0-9.]+)"\]', text)
-            require('return self.imdsv2_token_put_header + "-ttl-seconds"' in text, "header drift")
-            matches.append((ip, token[0]))
-    require(len(matches) == 1, "metadata protocol missing or ambiguous")
-    ip, token = matches[0]
-    require(str(ipaddress.IPv4Address(ip)) == ip, "invalid endpoint")
-    output.write_text(f'address="{ip}"\nttl_header="{token}-ttl-seconds"\ntoken_header="{token}"\n')
-
-
 def main():
     os.umask(0o022)
     validate()
@@ -292,7 +274,7 @@ def main():
     accelerator(cache, data)
     sys.path.insert(0, str(ROOT / "scripts"))
     from os_ubuntu import build
-    build(cache, data, IMAGE, LOCK, metadata_constants)
+    build(cache, data, IMAGE, LOCK)
 
 
 if __name__ == "__main__":

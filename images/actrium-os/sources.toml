@@ -64,7 +64,3 @@ libpixman-1-0 = "0.42.2-1build1"
 libasound2t64 = "1.2.11-1ubuntu0.6"
 libasound2-data = "1.2.11-1ubuntu0.6"
 libaio1t64 = "0.3.113-6build1.1"
-
-[metadata]
-# Only extract the public protocol constants. Never install or invoke cloud-init.
-cloud-init = "26.2-0ubuntu1~24.04.3"

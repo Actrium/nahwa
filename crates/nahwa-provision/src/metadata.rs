@@ -1,10 +1,11 @@
 //! A single-use token exchange with an image-pinned metadata endpoint.
 //! Transport success never authenticates provisioning data. The caller must
 //! validate the input against the measured Fresh ASP profile.
+use crate::cloud::Cloud;
 use anyhow::{Context, Result, ensure};
 use std::{
     io::{Read, Write},
-    net::{Ipv4Addr, SocketAddrV4, TcpStream},
+    net::{SocketAddrV4, TcpStream},
     time::{Duration, Instant},
 };
 
@@ -12,14 +13,6 @@ const HEADER_LIMIT: usize = 16 << 10;
 const TOKEN_LIMIT: usize = 4096;
 const DATA_LIMIT: usize = 32768;
 const TOTAL: Duration = Duration::from_secs(8);
-
-fn custom_header(name: &str) -> bool {
-    (3..=96).contains(&name.len())
-        && name.as_bytes()[..2].eq_ignore_ascii_case(b"x-")
-        && name[2..]
-            .split('-')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
-}
 
 fn remaining(until: Instant) -> Result<Duration> {
     let left = until.saturating_duration_since(Instant::now());
@@ -132,21 +125,11 @@ fn response(raw: &[u8], limit: usize) -> Result<Option<Vec<u8>>> {
     Ok(Some(body.to_vec()))
 }
 
-fn session(
-    addr: SocketAddrV4,
-    ttl_header: &str,
-    token_header: &str,
-    until: Instant,
-) -> Result<Option<Vec<u8>>> {
-    ensure!(
-        custom_header(ttl_header)
-            && custom_header(token_header)
-            && !ttl_header.eq_ignore_ascii_case(token_header),
-        "invalid metadata header policy"
-    );
+fn session(addr: SocketAddrV4, provider: Cloud, until: Instant) -> Result<Option<Vec<u8>>> {
+    let token_header = provider.token_header();
     let ip = addr.ip();
     let put = format!(
-        "PUT /latest/api/token HTTP/1.1\r\nHost: {ip}\r\n{ttl_header}: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "PUT /latest/api/token HTTP/1.1\r\nHost: {ip}\r\n{token_header}-ttl-seconds: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     eprintln!("ACTRIUM_USER_DATA stage=token");
     let token = exchange(addr, until, put.as_bytes(), TOKEN_LIMIT)?
@@ -163,17 +146,11 @@ fn session(
     exchange(addr, until, &get, DATA_LIMIT)
 }
 
-/// The measured OS supplies the IPv4 address and both custom header names.
-/// Treat authenticated absence and an explicitly zero-length response as no enrollment.
-pub(super) fn fetch(ip: Ipv4Addr, ttl_header: &str, token_header: &str) -> Result<Option<Vec<u8>>> {
-    ensure!(
-        !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast(),
-        "invalid metadata endpoint"
-    );
+#[cfg(target_os = "linux")]
+pub(super) fn fetch(provider: Cloud) -> Result<Option<Vec<u8>>> {
     session(
-        SocketAddrV4::new(ip, 80),
-        ttl_header,
-        token_header,
+        SocketAddrV4::new(provider.address(), 80),
+        provider,
         Instant::now() + TOTAL,
     )
 }
@@ -182,11 +159,19 @@ pub(super) fn fetch(ip: Ipv4Addr, ttl_header: &str, token_header: &str) -> Resul
 mod tests {
     use super::*;
     use std::{
-        net::{SocketAddr, TcpListener},
+        net::{Ipv4Addr, SocketAddr, TcpListener},
         thread,
     };
 
     fn run(replies: Vec<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+        run_for(Cloud::Alibaba, replies)
+    }
+
+    fn run_for(provider: Cloud, replies: Vec<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+        let header = match provider {
+            Cloud::Alibaba => "X-aliyun-ecs-metadata-token",
+            Cloud::Aws => "X-aws-ec2-metadata-token",
+        };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
             unreachable!()
@@ -216,11 +201,11 @@ mod tests {
                 let ip = address.ip();
                 let expected = if step == 0 {
                     format!(
-                        "PUT /latest/api/token HTTP/1.1\r\nHost: {ip}\r\nX-Session-Ttl: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        "PUT /latest/api/token HTTP/1.1\r\nHost: {ip}\r\n{header}-ttl-seconds: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     )
                 } else {
                     format!(
-                        "GET /latest/user-data HTTP/1.1\r\nHost: {ip}\r\nX-Session: a+/=\r\nConnection: close\r\n\r\n"
+                        "GET /latest/user-data HTTP/1.1\r\nHost: {ip}\r\n{header}: a+/=\r\nConnection: close\r\n\r\n"
                     )
                 };
                 assert!(bytes == expected.as_bytes(), "unexpected metadata request");
@@ -229,12 +214,7 @@ mod tests {
                 }
             }
         });
-        let result = session(
-            address,
-            "X-Session-Ttl",
-            "X-Session",
-            Instant::now() + TOTAL,
-        );
+        let result = session(address, provider, Instant::now() + TOTAL);
         server.join().unwrap();
         result
     }
@@ -319,7 +299,7 @@ mod tests {
         // A connection queued in the listener's backlog cannot return data.
         // It must time out rather than fall back to an anonymous request.
         let deadline = Instant::now() + Duration::from_millis(50);
-        assert!(session(address, "X-Session-Ttl", "X-Session", deadline).is_err());
+        assert!(session(address, Cloud::Aws, deadline).is_err());
         listener.set_nonblocking(true).unwrap();
         let (mut connection, _) = listener.accept().unwrap();
         connection.set_nonblocking(false).unwrap();
@@ -336,23 +316,36 @@ mod tests {
     }
 
     #[test]
-    fn header_policy_and_deadline_are_checked_before_io() {
-        for h in [
-            "",
-            "X-",
-            "Host",
-            "Connection",
-            "X-A: value",
-            "x-\r\n",
-            "X-Token\0",
-            "X-A B",
-            "X-Ü",
+    fn each_provider_uses_only_its_own_token_protocol() {
+        for (provider, ip) in [
+            (Cloud::Aws, "169.254.169.254"),
+            (Cloud::Alibaba, "100.100.100.200"),
         ] {
-            assert!(!custom_header(h));
+            assert_eq!(provider.address().to_string(), ip);
+            let token = reply(b"a+/=");
+            let missing = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec();
+            assert_eq!(
+                run_for(provider, vec![token.clone(), reply(b"data")]).unwrap(),
+                Some(b"data".to_vec())
+            );
+            assert!(
+                run_for(provider, vec![token.clone(), missing.clone()])
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(run_for(provider, vec![missing]).is_err());
+            let redirect =
+                b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n".to_vec();
+            assert!(run_for(provider, vec![redirect.clone()]).is_err());
+            assert!(run_for(provider, vec![token, redirect]).is_err());
+            assert!(
+                session(
+                    SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                    provider,
+                    Instant::now()
+                )
+                .is_err()
+            );
         }
-        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
-        assert!(fetch(Ipv4Addr::LOCALHOST, "X-Name", "X-Time").is_err());
-        assert!(session(addr, "X-Name", "x-name", Instant::now() + TOTAL).is_err());
-        assert!(session(addr, "X-Name", "X-Time", Instant::now()).is_err());
     }
 }

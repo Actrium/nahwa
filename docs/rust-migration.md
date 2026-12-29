@@ -231,7 +231,7 @@ Use [G0–G5](../images/actrium-os/BUILD.md#5-implementation-milestones-and-stop
 | Environment | Acceptable evidence | Still open |
 | --- | --- | --- |
 | G0 configuration and G1 staging | Pinned Ubuntu Noble package resolution, profile deltas, modules, users, units, loaders, permissions and clean unpack | Boot, attestation and physical GPU claims |
-| G2 disposable QEMU | 11 baseline boots for both paths. Builds with metadata constants add five checks for missing, empty and rejected metadata. |
+| G2 disposable QEMU | Build and verification each run 11 baseline boots and 12 metadata cases including both IMDSv2 protocols, unknown DMI and conflicting DMI. |
 | Extracted Ubuntu userspace on the existing CVM | Real host kernel, driver, device denial and grant, dependency checks and public inference when exercised | The quote describes the running host. The extracted image has no native boot proof. |
 | Existing Ubuntu CVM, Phase 1 | Real CPU and accelerator reports, one decision with signed warnings where applicable, and verified encrypted inference through an authenticated caller | Native OS references and deployment acceptance on a separately booted canary |
 | G3 native Actrium OS | New canary, fresh enrollment, externally approved boot references, CPU appraisal, identity rotation and rejection of old credentials | H20 assignment and protected operation on this release |

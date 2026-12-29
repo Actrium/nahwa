@@ -8,6 +8,8 @@ mod bootstrap;
 #[cfg(any(test, target_os = "linux"))]
 mod bootstrap_net;
 #[cfg(any(test, target_os = "linux"))]
+mod cloud;
+#[cfg(any(test, target_os = "linux"))]
 mod enrollment;
 #[cfg(any(test, target_os = "linux"))]
 mod fresh;

@@ -114,9 +114,9 @@ release and hardware evidence before model publication. See
 ## Image acceptance
 
 * **QEMU** covers boot mechanics, signatures, disk layout, both integrity
-  mappings and damaged inputs in 11 baseline cases. Builds with metadata
-  protocol constants also exercise five isolated metadata cases. Public
-  verification repeats the baseline. No QEMU case registers a pool.
+  mappings and damaged inputs in 11 baseline cases. Build and verification
+  also exercise 12 isolated ECS, EC2 and DMI selection cases. No QEMU
+  case registers a pool.
 * **Extracted userland** tests reuse the running host kernel and devices.
   Evidence collected there describes that existing boot.
 * **Native qualification** requires a new confidential VM, new boot

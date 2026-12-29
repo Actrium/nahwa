@@ -110,6 +110,20 @@ CASES = {
 }
 
 
+# Independent expectations for the measured guest. No endpoint, header
+# name or SMBIOS string comes from a release or a caller-provided profile.
+PROVIDERS = {
+    "alibaba": ("Alibaba Cloud", "Alibaba Cloud ECS", "100.100.100.200", "X-aliyun-ecs-metadata-token"),
+    "aws": ("Amazon EC2", "c7i.large", "169.254.169.254", "X-aws-ec2-metadata-token"),
+}
+OFFLINE = {
+    "unknown": ("QEMU", "KVM", "unenrolled", None),
+    "conflict": ("Amazon EC2", "Alibaba Cloud ECS", "denied", "metadata"),
+}
+MATRIX = [(provider, case) for provider in PROVIDERS for case in CASES]
+MATRIX += [(provider, "offline") for provider in OFFLINE]
+
+
 def network(ip):
     host = ipaddress.IPv4Address(ip)
     subnet = ipaddress.IPv4Network((host, 24), strict=False)
@@ -123,21 +137,21 @@ def network(ip):
 
 class Endpoint:
     def __init__(self, args, body):
+        require((args.provider, args.case) in MATRIX, "invalid metadata case")
+        self.provider = args.provider
         self.case = args.case
-        network(args.ip)
-        headers = args.ttl_header, args.token_header
-        require(headers[0].lower() != headers[1].lower()
-                and all(len(h) <= 96 and re.fullmatch(r"[Xx](?:-[a-zA-Z0-9]+)+", h)
-                        for h in headers), "invalid metadata header policy")
+        # A trap on an isolated NIC detects any unexpected traffic.
+        _, _, ip, header = PROVIDERS.get(args.provider, PROVIDERS["alibaba"])
         self.token = secrets.token_hex(24).encode()
         self.body = body
-        self.put = (f"PUT /latest/api/token HTTP/1.1\r\nHost: {args.ip}\r\n"
-                    f"{headers[0]}: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").encode()
-        self.get = (f"GET /latest/user-data HTTP/1.1\r\nHost: {args.ip}\r\n"
-                    f"{headers[1]}: ").encode() + self.token + b"\r\nConnection: close\r\n\r\n"
+        self.put = (f"PUT /latest/api/token HTTP/1.1\r\nHost: {ip}\r\n"
+                    f"{header}-ttl-seconds: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").encode()
+        self.get = (f"GET /latest/user-data HTTP/1.1\r\nHost: {ip}\r\n"
+                    f"{header}: ").encode() + self.token + b"\r\nConnection: close\r\n\r\n"
         self.count = 0
 
     def reply(self, request):
+        require(self.provider in PROVIDERS, "unexpected metadata traffic")
         code = b"200 OK"
         if not self.count:
             require(request == self.put, "expected token request")
@@ -166,27 +180,41 @@ class Endpoint:
             stream.sendall(self.reply(request))
 
     def complete(self):
-        require(self.count == (1 if self.case == "no-token" else 2), "incomplete metadata exchange")
+        expected = 0 if self.provider in OFFLINE else 1 if self.case == "no-token" else 2
+        require(self.count == expected, "incomplete metadata exchange")
 
 
-def command(case, work, ip):
+def command(case, work, provider):
+    require((provider, case) in MATRIX, "unknown cloud probe")
+    if provider in PROVIDERS:
+        vendor, product, ip, _ = PROVIDERS[provider]
+    else:
+        vendor, product, _, _ = OFFLINE[provider]
+        ip = PROVIDERS["alibaba"][2]
     args = SimpleNamespace(
         release=Path("/inputs"), ovmf=Path("/tools/usr/share/OVMF"),
         secure_vars=None, data_dir=Path("/tools/usr/share/qemu"),
         case="nvme", prerelease=True, qcow2=True, cpus=2,
     )
     base = boot.prepare(args, work)
-    require(case in CASES and base[-2:] == ["-nic", "none"]
-            and not set(base[:-2]).intersection({"-nic", "-netdev", "-net"}),
+    require(base[-2:] == ["-nic", "none"]
+            and not set(base[:-2]).intersection({"-nic", "-netdev", "-net", "-smbios"}),
             "unexpected QEMU network")
-    devices = ["-netdev", network(ip), "-device", "virtio-net-pci,netdev=metadata,romfile="]
+    devices = ["-smbios", f"type=1,manufacturer={vendor},product={product}", "-netdev", network(ip), "-device", "virtio-net-pci,netdev=metadata,romfile="]
     return base[:-2] + devices
 
 
 def verdict(serial, case, endpoint):
-    _, state, phase = CASES[case]
+    if endpoint.provider in OFFLINE:
+        _, _, state, phase = OFFLINE[endpoint.provider]
+    else:
+        _, state, phase = CASES[case]
     if not check(serial, state):
         return False
+    if endpoint.provider in OFFLINE:
+        require(f"ACTRIUM_USER_DATA stage=dmi result={endpoint.provider}" in serial
+                and not re.search(r"ACTRIUM_USER_DATA stage=(interface|token|fetch)", serial),
+                "unknown or conflicting DMI must stay offline")
     rejected = re.findall(r"ACTRIUM_PROVISION_REJECTED step=([^\r\n ]+)", serial)
     require(rejected == ([phase] if phase else []), "unexpected rejection phase")
     endpoint.complete()
@@ -196,9 +224,9 @@ def verdict(serial, case, endpoint):
 def exercise(args):
     require(Path.cwd() == Path("/state") and isolated(), "expected unprivileged QA sandbox")
     work = Path("/state/run")
-    endpoint = Endpoint(args, CASES[args.case][0])
+    endpoint = Endpoint(args, CASES[args.case][0] if args.case in CASES else b"")
     work.mkdir(mode=0o700)
-    cmd = command(args.case, work, args.ip)
+    cmd = command(args.case, work, args.provider)
     serial = work / "serial.log"
     serial.touch(mode=0o600, exist_ok=False)
     try:
@@ -238,9 +266,8 @@ def exercise(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("action", choices=("probe",))
-    parser.add_argument("--case", choices=tuple(CASES), required=True)
-    for name in ("ip", "ttl-header", "token-header"):
-        parser.add_argument("--" + name, required=True)
+    parser.add_argument("--provider", choices=(*PROVIDERS, *OFFLINE), required=True)
+    parser.add_argument("--case", choices=(*CASES, "offline"), required=True)
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -249,7 +276,7 @@ def main():
         raise SystemExit(f"Metadata probe failed ({exc})") from None
     except Exception:
         raise SystemExit("Metadata probe failed") from None
-    print(f"PASS metadata {args.case} secure_boot=False")
+    print(f"PASS metadata {args.provider} {args.case} secure_boot=False")
 
 
 if __name__ == "__main__":

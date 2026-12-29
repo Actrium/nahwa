@@ -34,7 +34,7 @@ Actrium OS `0.1.0-alpha.34` uses Ubuntu 24.04 and mkosi 26 for offline assembly.
 | --- | --- |
 | G0 · Inputs | Verify the pinned Ubuntu Noble packages, mkosi tools, build configuration, independently approved signing anchors and complete component inventory. |
 | G1 · Assembly | Rebuild the root offline and verify users, units, libraries, policy, signed Runtime and release boundary. Inspect files and read back the signed disk independently. |
-| G2 · QEMU | Require 11 baseline boots. Builds with metadata constants exercise five additional absent, empty and rejected user-data cases. QEMU makes no registration or hardware claim. |
+| G2 · QEMU | Require 11 baseline boots and 12 metadata cases for ECS, EC2, unknown and conflicting DMI on both build and verification. QEMU makes no registration or hardware claim. |
 | G3 · Native CVM | Boot the exact image on a fresh canary. Verify trusted boot, quote references, the measured Fresh ASP profile, local storage, enrollment and rejection of prior keys and references. Check registration without storage separately from workload-capable enrollment. |
 | G4 · Native accelerator | Qualify direct device grants, attributed inference, real evidence, encrypted RPC and cleanup on that natively booted image. |
 | G5 · Release | Repeat approved clean builds, pin signed artifacts and references, check whole-image recovery and rollback without reviving stale authority. Complete privacy and redistribution reviews before distributing binaries. |

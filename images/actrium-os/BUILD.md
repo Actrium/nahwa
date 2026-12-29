@@ -230,7 +230,7 @@ evidence. Only Loran Verifier can make a live decision.
 | --- | --- |
 | G0 · Configuration | Pinned mkosi and Ubuntu snapshot, matching package and build-tool inventories, rejected input substitutions. |
 | G1 · Staging | Reviewed binary digests, driver ABI, target loader checks, separate Runtime, locked identities and credential exclusions. |
-| G2 · Isolated boot | Independent disk readback and the [QEMU matrix](dev/README.md#disposable-boots). Check missing, empty and rejected metadata on builds with metadata support. No real enrollment or inference occurs. |
+| G2 · Isolated boot | Independent disk readback and the [QEMU matrix](dev/README.md#disposable-boots). Check both IMDSv2 protocols, absent or rejected metadata and unsupported or conflicting DMI in build and verification. No real enrollment or inference occurs. |
 | G3 · Native CVM | A new candidate boot, externally approved firmware and measurements, fresh enrollment and authenticated CPU evidence. Reject earlier credentials and references. |
 | G4 · Native accelerator | Verified device assignment, CUDA, lease fencing and a complete signed workload through ASP. Check readiness without a client, then verify encrypted inference from a separately authenticated caller. Repeat renewal, cancellation, revocation and teardown. |
 | G5 · Promotion | Independent clean rebuild comparison, approved OS and Runtime pair, tested revocation and rollback, license review and explicit distribution approval. |

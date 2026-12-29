@@ -15,7 +15,7 @@ and its expected manifest digest before switching to systemd.
 `ACTRIUM_VERITY_OK` identifies this transition. A second marker,
 `ACTRIUM_OS_READY prerelease admission=none`, indicates the image's
 local checks completed. The root-only `nahwa-provision boot` service
-then queries the configured metadata service. Without input, expect
+then selects the ECS or EC2 protocol from local DMI. Without input, expect
 `ACTRIUM_PROVISIONED state=unenrolled network=off`. See the
 [Fresh ASP procedure](../PROVISIONING.md) before first use.
 None of the local markers establishes workload admission.
@@ -184,9 +184,10 @@ forwarded port or option for a host data disk.
 | Build and verify | Two UEFI starts on NVMe and VirtIO | Confirm verity, local readiness and an unenrolled, offline boot. |
 | Build and verify | Five UEFI rejection cases | Reject a damaged root, Runtime or Runtime hash tree, a missing Runtime partition and a duplicate root label. |
 | Build and verify | Four embedded UKI fault cases | Reject an incorrect digest, offset, repeated parameter or invalid Runtime signature at the expected layer. |
-| Build with metadata constants | Five token-protected metadata cases | Missing and empty data leave the guest unenrolled. Legacy envelopes, invalid invitations and token refusal must produce `denied` at the expected phase with networking off. |
+| Build and verify | Five token-protected cases each for ECS and EC2 | Missing and empty data leave the guest unenrolled. Legacy envelopes, invalid invitations and token refusal must produce `denied` at the expected phase with networking off. |
+| Build and verify | Unknown and conflicting SMBIOS identifiers | Neither case may start a metadata exchange. Unknown stays unenrolled and conflict is denied. |
 
-Both paths run **11 baseline boots**. The [metadata suite](metadata_probe.py)
+Both paths run **11 baseline boots and 12 metadata boots**. The [metadata suite](metadata_probe.py)
 uses a restricted virtual NIC and an isolated synthetic HTTP endpoint.
 No signing key, usable invitation, writable data disk or ASP enters these
 cases. Native checks must cover real enrollment, local storage setup,

@@ -23,28 +23,14 @@ pub(super) fn select(
 
 #[cfg(target_os = "linux")]
 pub(super) fn metadata() -> Result<Option<Vec<u8>>> {
-    // Only the measured build can supply these protocol constants.
-    let profile = (
-        option_env!("ACTRIUM_IMDS_IPV4"),
-        option_env!("ACTRIUM_IMDS_TTL_HEADER"),
-        option_env!("ACTRIUM_IMDS_TOKEN_HEADER"),
-    );
-    if profile == (None, None, None) {
-        return Ok(None);
-    }
-    let (Some(addr), Some(ttl), Some(token)) = profile else {
-        anyhow::bail!("incomplete metadata profile")
-    };
-    let count = std::fs::read_dir("/sys/class/net")?.try_fold(0usize, |n, e| {
-        Ok::<_, std::io::Error>(n + usize::from(e?.path().join("device").try_exists()?))
-    })?;
-    eprintln!("ACTRIUM_USER_DATA stage=interface count={count}");
-    if count == 0 {
-        return Ok(None);
-    }
-    ensure!(count == 1, "ambiguous metadata interface");
-    let ip = addr.parse()?;
-    crate::bootstrap_net::with_uplink(ip, || crate::metadata::fetch(ip, ttl, token))
+    crate::cloud::with_provider(std::path::Path::new("/sys/class/dmi/id"), |provider| {
+        let count = std::fs::read_dir("/sys/class/net")?.try_fold(0usize, |n, e| {
+            Ok::<_, std::io::Error>(n + usize::from(e?.path().join("device").try_exists()?))
+        })?;
+        eprintln!("ACTRIUM_USER_DATA stage=interface count={count}");
+        ensure!(count == 1, "metadata requires one network interface");
+        crate::bootstrap_net::with_uplink(provider.address(), || crate::metadata::fetch(provider))
+    })
 }
 
 #[cfg(test)]

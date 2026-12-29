@@ -1,6 +1,5 @@
 """Synthetic tests for restricted metadata provisioning. No real network."""
 import io
-import ipaddress
 import socket
 import tempfile
 import threading
@@ -12,10 +11,8 @@ from unittest.mock import patch
 import metadata_probe as mock
 
 
-def settings(case):
-    # A documentation-only network. No interface or TCP listener is created.
-    ip = str(ipaddress.IPv4Address(bytes([192, 0, 2, 42])))
-    return SimpleNamespace(case=case, ip=ip, ttl_header="X-Session-Ttl", token_header="X-Session")
+def settings(case, provider="alibaba"):
+    return SimpleNamespace(case=case, provider=provider)
 
 
 class MetadataTests(unittest.TestCase):
@@ -26,10 +23,14 @@ class MetadataTests(unittest.TestCase):
                 mock.exercise(settings("invalid-fresh"))
             start.assert_not_called()
             self.assertEqual(mock.relay(), 1)
-        for case in mock.CASES:
-            ip = settings(case).ip
+        for provider, case in mock.MATRIX:
+            vendor, product, ip, _ = mock.PROVIDERS.get(provider, mock.PROVIDERS["alibaba"])
+            if provider in mock.OFFLINE:
+                vendor, product, _, _ = mock.OFFLINE[provider]
             with patch.object(mock.boot, "prepare", return_value=["qemu", "-nic", "none"]) as boot:
-                cmd = mock.command(case, Path("/state/run"), ip)
+                cmd = mock.command(case, Path("/state/run"), provider)
+            self.assertEqual(cmd[cmd.index("-smbios") + 1],
+                             f"type=1,manufacturer={vendor},product={product}")
             args = boot.call_args.args[0]
             self.assertTrue(args.prerelease and args.qcow2 and args.secure_vars is None)
             self.assertEqual(cmd.count("-netdev"), 1)
@@ -43,13 +44,19 @@ class MetadataTests(unittest.TestCase):
             self.assertNotIn("drive=config", " ".join(cmd))
         with patch.object(mock.boot, "prepare", return_value=["qemu", "-net", "user", "-nic", "none"]):
             with self.assertRaises(mock.ProbeError):
-                mock.command("invalid-fresh", Path("/state/run"), settings("invalid-fresh").ip)
+                mock.command("invalid-fresh", Path("/state/run"), "aws")
         with self.assertRaises(ValueError):
-            mock.network(settings("invalid-fresh").ip + ",restrict=off")
+            mock.network("192.0.2.42,restrict=off")
 
     def test_faults_need_the_correct_exchange_and_the_correct_phase(self):
-        for case, (_, state, phase) in mock.CASES.items():
-            endpoint = mock.Endpoint(settings(case), b"sample")
+        for provider, case in mock.MATRIX:
+            if provider in mock.OFFLINE:
+                continue
+            _, state, phase = mock.CASES[case]
+            endpoint = mock.Endpoint(settings(case, provider), b"sample")
+            prefix = b"X-aliyun-ecs" if provider == "alibaba" else b"X-aws-ec2"
+            self.assertIn(prefix + b"-metadata-token-ttl-seconds: 60", endpoint.put)
+            self.assertIn(prefix + b"-metadata-token: " + endpoint.token, endpoint.get)
             lines = ["secureboot: Secure boot enabled", "ACTRIUM_VERITY_OK", "ACTRIUM_NO_TDX",
                      "ACTRIUM_OS_READY prerelease admission=none", "multi-user.target"]
             if phase:
@@ -82,6 +89,22 @@ class MetadataTests(unittest.TestCase):
                     mock.verdict(serial.replace("step=" + phase, "step=other"), case, endpoint)
             with self.assertRaises(mock.ProbeError):
                 mock.verdict(serial.replace("network=off", "network=on"), case, endpoint)
+
+    def test_unknown_and_conflicting_dmi_must_not_open_a_session(self):
+        for provider, (_, _, state, phase) in mock.OFFLINE.items():
+            endpoint = mock.Endpoint(settings("offline", provider), b"")
+            serial = ("ACTRIUM_VERITY_OK\nACTRIUM_NO_TDX\nACTRIUM_OS_READY prerelease admission=none\n"
+                      f"ACTRIUM_USER_DATA stage=dmi result={provider}\n"
+                      f"ACTRIUM_PROVISIONED state={state} network=off\nmulti-user.target\n")
+            if phase:
+                serial += f"ACTRIUM_PROVISION_REJECTED step={phase}\n"
+            self.assertTrue(mock.verdict(serial, "offline", endpoint))
+            with self.assertRaises(mock.ProbeError):
+                endpoint.reply(endpoint.put)
+            with self.assertRaises(mock.ProbeError):
+                mock.verdict(serial + "ACTRIUM_USER_DATA stage=token\n", "offline", endpoint)
+            with self.assertRaises(mock.ProbeError):
+                mock.verdict(serial.replace("stage=dmi", "stage=other"), "offline", endpoint)
 
     def test_uds_relay_carries_only_the_single_http_exchange(self):
         endpoint = mock.Endpoint(settings("invalid-fresh"), b"sample")

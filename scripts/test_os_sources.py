@@ -133,19 +133,11 @@ class SourceTests(unittest.TestCase):
             sources["unpack"](archive, self.root / "tree")
         self.assertFalse((self.root / "outside").exists())
 
-    def test_metadata_is_text_only(self):
-        path = self.root / "usr/lib/python3/dist-packages/cloudinit/sources"
-        path.mkdir(parents=True)
-        script = path / "DataSourceExample.py"
-        script.write_text('raise Exception("never import this file")\nmetadata_urls = ["http://192.0.2.1"]\n'
-                          'return "X-example-ecs-metadata-token"\n'
-                          'return self.imdsv2_token_put_header + "-ttl-seconds"\n')
-        output = self.root / "metadata.toml"
-        sources["metadata_constants"](self.root, output)
-        self.assertIn("X-example-ecs-metadata-token-ttl-seconds", output.read_text())
-        (path / "DataSourceSecond.py").write_bytes(script.read_bytes())
-        with self.assertRaises(ValueError):
-            sources["metadata_constants"](self.root, output)
+    def test_metadata_needs_no_ubuntu_provider_package(self):
+        lock = sources["LOCK"]
+        self.assertNotIn("metadata", lock)
+        self.assertNotIn("cloud-init", lock["emulator"])
+        self.assertNotIn("cloud-init", ubuntu["HOST"])
 
     def test_one_signing_secret_produces_stable_anchor(self):
         from cryptography.hazmat.primitives import serialization as enc

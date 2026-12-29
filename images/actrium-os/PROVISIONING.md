@@ -8,8 +8,8 @@ owner's intent.
 
 ## Build the reusable image
 
-The [builder](dev/PRERELEASE.md) compiles the metadata protocol constants
-into `nahwa-provision`. During assembly it generates
+The [builder](dev/PRERELEASE.md) includes both IMDSv2 protocols in
+`nahwa-provision`. During assembly it generates
 `/etc/actrium/fresh-asp-profile.json` from installed components.
 The default `actrium.fresh-asp-profile/2` uses one automatically selected
 NIC, DHCPv4 DNS and NTP, guest CPU parallelism and Linux `MemTotal`.
@@ -31,6 +31,34 @@ binds the shared profile digest and tool pins. Check both files against
 the verified readback and the [independent verifier baseline](../../docs/measured-boot.md#provisioning-capable-release-baselines).
 Neither CA, the provider, invitations, pool credentials, deployment
 approvals nor disk identities belong in the image.
+
+## Select the metadata service
+
+Before opening the temporary network, the provisioner reads the local
+`product_name` and `sys_vendor` files in `/sys/class/dmi/id/`. Only the
+following exact identifiers select a protocol.
+
+| Cloud | DMI field and value | Fixed IPv4 endpoint | Token header |
+| --- | --- | --- | --- |
+| [Alibaba Cloud ECS](https://www.alibabacloud.com/help/en/ecs/user-guide/view-instance-metadata) | `product_name` equals `Alibaba Cloud ECS` | `100.100.100.200` | `X-aliyun-ecs-metadata-token` |
+| [AWS EC2](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instancedata-data-retrieval.html) | `sys_vendor` equals `Amazon EC2` | `169.254.169.254` | `X-aws-ec2-metadata-token` |
+
+These identifiers follow the platform markers in [cloud-init](https://github.com/canonical/cloud-init/blob/main/tools/ds-identify)
+and [systemd](https://github.com/systemd/systemd/blob/main/src/basic/virt.c).
+DMI selects the transport only. It supplies no proof of identity. A generic
+hypervisor name or UUID prefix is insufficient. Unknown DMI leaves the VM
+unenrolled. Conflicting markers or unreadable fields deny provisioning.
+Neither path contacts an endpoint. Inspect the fixed `ACTRIUM_USER_DATA`
+and `ACTRIUM_PROVISION_REJECTED` diagnostics without logging metadata.
+
+On a recognized platform the provisioner requires one NIC and a temporary
+route to the selected address. It sends `PUT /latest/api/token` with the
+corresponding `-ttl-seconds` header set to 60, then uses the returned token
+for `GET /latest/user-data`. Only an authenticated GET returning 404 or
+explicitly empty or blank data means no input. No redirects, anonymous
+retry, alternative provider or caller-selected endpoint are allowed.
+Protocol and transport failures deny registration. Verify real DMI, network,
+TDX and GPU support on each target instance family independently.
 
 ## Supply instance metadata
 

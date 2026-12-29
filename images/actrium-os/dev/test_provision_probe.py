@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from metadata_probe import CASES
+from metadata_probe import MATRIX
 from stage import digest, document
 
 cli = runpy.run_path(str(Path(__file__).resolve().parents[1] / "actrium-os"))
@@ -86,7 +86,7 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             check(readback, release, keys, approved_fresh)
 
-    def test_metadata_probes_need_only_the_protocol_constants(self):
+    def test_metadata_probes_are_mandatory_without_provider_inputs(self):
         release = self.root / "release"
         release.mkdir()
         boot_files = ("release.json", "boot/BOOTX64.EFI", "boot/initramfs.cpio.gz",
@@ -101,8 +101,6 @@ class ProbeTests(unittest.TestCase):
         raw.chmod(0o644)
         tools = self.root / "tools"
         tools.mkdir()
-        profile = self.root / "metadata.toml"
-        profile.write_text('address = "192.0.2.5"\nttl_header = "X-Ttl"\ntoken_header = "X-Token"\n')
         calls = []
 
         def fake_run(*args):
@@ -118,12 +116,9 @@ class ProbeTests(unittest.TestCase):
                 patch("builtins.print"):
             host = {"work": self.root / "work-without-key", "qemu_user": "test", "qemu_tools": tools}
             host["work"].mkdir()
-            self.assertFalse(boot(host, release, raw))
-            self.assertFalse(any("metadata_probe.py" in " ".join(c) for c in calls))
-            calls.clear()
-            host["work"] = self.root / "with-metadata"
-            host["work"].mkdir()
-            self.assertTrue(boot(host, release, raw, profile))
-            self.assertEqual({c[c.index("--case") + 1] for c in calls if "/sdk/dev/metadata_probe.py" in c},
-                             set(CASES))
-            self.assertFalse(any("fixtures" in c for c in calls))
+            boot(host, release, raw)
+            probes = [c for c in calls if "/sdk/dev/metadata_probe.py" in c]
+            self.assertEqual(len(probes), 12)
+            self.assertEqual({(c[c.index("--provider") + 1], c[c.index("--case") + 1]) for c in probes},
+                             set(MATRIX))
+            self.assertFalse(any("--ip" in c or "--token-header" in c or "fixtures" in c for c in calls))

@@ -80,13 +80,6 @@ for role in runtime agent launcher; do
     build_role "$role" actr "$name" -p nahwa-runtime --no-default-features --features "$role" --bins
 done
 install -m0755 "$CARGO_TARGET_DIR/release/jit-guard" "$work/components/jit-guard"
-read_profile() {
-    python3 -IB -c 'import sys,tomllib; print(tomllib.load(open("/inputs/metadata.toml","rb"))[sys.argv[1]])' "$1"
-}
-ACTRIUM_IMDS_IPV4=$(read_profile address)
-ACTRIUM_IMDS_TTL_HEADER=$(read_profile ttl_header)
-ACTRIUM_IMDS_TOKEN_HEADER=$(read_profile token_header)
-export ACTRIUM_IMDS_IPV4 ACTRIUM_IMDS_TTL_HEADER ACTRIUM_IMDS_TOKEN_HEADER
 build_role provision nahwa-provision nahwa-provision -p nahwa-provision --bin nahwa-provision
 echo "Building libseccomp and Syd" >&3
 # Keep the upstream autotools timestamps so make uses the shipped configure files.
