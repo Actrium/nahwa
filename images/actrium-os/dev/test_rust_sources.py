@@ -266,7 +266,7 @@ version="1.0.0"
         (self.root / "Cargo.lock").write_bytes(lock)
         (self.root / "crates/nahwa-collector").mkdir(parents=True)
         sdk = "git+https://github.com/Actrium/actrium.git?rev=" + "a" * 40
-        protocol_version = "0.16.0"
+        protocol_version = "0.17.0"
         protocol = (f'[[package]]\nname="actr-protocol"\nversion="{protocol_version}"\n'
                     f'source="{sdk}#{"a"*40}"\n')
         version = rs.vendored_dstack(self.root, revision)["version"]

@@ -4,8 +4,8 @@ version = 4
 
 [[package]]
 name = "actr-cli"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "anyhow",
  "clap",
@@ -14,8 +14,8 @@ dependencies = [
 
 [[package]]
 name = "actr-config"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-protocol",
  "chrono",
@@ -29,8 +29,8 @@ dependencies = [
 
 [[package]]
 name = "actr-framework"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -47,8 +47,8 @@ dependencies = [
 
 [[package]]
 name = "actr-hyper"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-config",
  "actr-framework",
@@ -112,8 +112,8 @@ dependencies = [
 
 [[package]]
 name = "actr-pack"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-config",
  "actr-framework",
@@ -143,8 +143,8 @@ dependencies = [
 
 [[package]]
 name = "actr-platform-traits"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "async-trait",
  "hex",
@@ -153,8 +153,8 @@ dependencies = [
 
 [[package]]
 name = "actr-protocol"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -180,8 +180,8 @@ dependencies = [
 
 [[package]]
 name = "actr-relay-security"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "chacha20poly1305",
  "curve25519-dalek 5.1.0",
@@ -198,8 +198,8 @@ dependencies = [
 
 [[package]]
 name = "actr-runtime"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-framework",
  "actr-protocol",
@@ -211,8 +211,8 @@ dependencies = [
 
 [[package]]
 name = "actr-runtime-mailbox"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -229,8 +229,8 @@ dependencies = [
 
 [[package]]
 name = "actr-service-compat"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -249,8 +249,8 @@ dependencies = [
 
 [[package]]
 name = "actrium-core"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-config",
  "actr-pack",
@@ -259,20 +259,24 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "ed25519-dalek 3.0.0",
+ "libc",
  "rand 0.8.8",
  "rusqlite",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "uniffi 0.29.5",
  "url",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "actrium-runtime"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actrium-core",
  "async-trait",
@@ -558,8 +562,8 @@ checksum = "4858a9d740c5007a9069007c3b4e91152d0506f13c1b31dd49051fd537656156"
 
 [[package]]
 name = "asp-agent"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-config",
  "actr-pack",
@@ -591,8 +595,8 @@ dependencies = [
 
 [[package]]
 name = "asp-protocol"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-config",
  "actr-pack",
@@ -3059,8 +3063,8 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "loran-admin"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-protocol",
  "chrono",
@@ -3083,8 +3087,8 @@ dependencies = [
 
 [[package]]
 name = "loran-asp"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-config",
  "actr-hyper",
@@ -3129,8 +3133,8 @@ dependencies = [
 
 [[package]]
 name = "loran-issuer"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-pack",
  "actr-protocol",
@@ -3169,8 +3173,8 @@ dependencies = [
 
 [[package]]
 name = "loran-packages"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-pack",
  "actr-protocol",
@@ -3191,8 +3195,8 @@ dependencies = [
 
 [[package]]
 name = "loran-platform"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -3239,8 +3243,8 @@ dependencies = [
 
 [[package]]
 name = "loran-proto"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "prost",
  "prost-types",
@@ -3251,8 +3255,8 @@ dependencies = [
 
 [[package]]
 name = "loran-publisher-registry"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-protocol",
  "axum",
@@ -3272,8 +3276,8 @@ dependencies = [
 
 [[package]]
 name = "loran-relay"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "async-trait",
  "axum",
@@ -3290,8 +3294,8 @@ dependencies = [
 
 [[package]]
 name = "loran-relay-protocol"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "bytes",
  "serde",
@@ -3301,16 +3305,16 @@ dependencies = [
 
 [[package]]
 name = "loran-sdk"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "loran-admin",
 ]
 
 [[package]]
 name = "loran-server"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-pack",
  "actr-protocol",
@@ -3383,8 +3387,8 @@ dependencies = [
 
 [[package]]
 name = "loran-signaling"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-protocol",
  "anyhow",
@@ -3408,8 +3412,8 @@ dependencies = [
 
 [[package]]
 name = "loran-signer"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3442,8 +3446,8 @@ dependencies = [
 
 [[package]]
 name = "loran-stun"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3456,8 +3460,8 @@ dependencies = [
 
 [[package]]
 name = "loran-turn"
-version = "0.16.0"
-source = "git+https://github.com/Actrium/actrium.git?rev=2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e#2dd780eb1432e3e24dfe5ce54a2ae6143c5bbf8e"
+version = "0.17.0"
+source = "git+https://github.com/Actrium/actrium.git?rev=7e040a2afb044f824b002501f66d513736555e52#7e040a2afb044f824b002501f66d513736555e52"
 dependencies = [
  "actr-protocol",
  "anyhow",

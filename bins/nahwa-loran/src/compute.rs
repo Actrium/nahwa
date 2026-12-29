@@ -52,6 +52,7 @@ pub(super) async fn authority(
             signaling: vec![],
             ice: vec![],
             apps_base: format!("https://{audience}/actr/apps/"),
+            observability_defaults: Default::default(),
         },
         signer,
         600,
