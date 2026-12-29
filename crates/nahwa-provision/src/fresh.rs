@@ -114,6 +114,24 @@ struct Binding {
     rootfs_sha256: [u8; 32],
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn confirmed_boot(
+    raw: &[u8],
+    pool: Uuid,
+    service: Uuid,
+    spki: &[u8; 32],
+) -> Result<[u8; 32]> {
+    let b: Binding = serde_json::from_slice(raw)?;
+    ensure!(
+        b.pool_id == pool
+            && b.service_id == service
+            && &b.agent_spki_sha256 == spki
+            && b.host_identity_sha256 != [0; 32],
+        "different boot assignment"
+    );
+    Ok(b.host_identity_sha256)
+}
+
 // The boot digest changes on every restart. Service state remains tied to
 // the authenticated pool key, approved OS and Service, independent of disks.
 pub(super) fn placement_digest(raw: &[u8]) -> Result<[u8; 32]> {

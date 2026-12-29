@@ -466,5 +466,8 @@ pub(super) fn prepare_service(
         registered_pool()? == (pool, *spki),
         "Agent changed during activation"
     );
-    agent::activate_broker(e)
+    agent::activate_broker(
+        e,
+        crate::fresh::confirmed_boot(binding, pool, e.service, spki)?,
+    )
 }

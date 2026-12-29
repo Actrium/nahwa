@@ -206,7 +206,10 @@ The boot-specific Agent configuration lives in `/run/actrium/agent/config.toml`.
 The Agent observes free space on every poll, including increases after
 cleanup. The system state partition never contributes to workload capacity.
 While waiting for the Broker, the Agent sends heartbeats without claiming
-tasks. The guest enables the OCI workload path only after verifying the
+tasks. The Agent reports the current boot digest and Service only when
+the local activation, data mount, Broker process and socket match. ASP
+checks that observation against the independently approved binding before
+accepting an existing Service start or restart. The guest enables the OCI workload path only after verifying the
 boot binding and starting the Broker.
 
 ## Confirm a boot

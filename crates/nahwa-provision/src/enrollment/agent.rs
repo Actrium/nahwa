@@ -200,7 +200,7 @@ fn client_identity(key: &[u8], certificate: &[u8]) -> Result<reqwest::Identity> 
 // A boot-local activation record admits only the authorized data mount. The
 // Agent keeps its original executable, state bind and process throughout.
 #[cfg(target_os = "linux")]
-pub(super) fn activate_broker(e: &Enrollment) -> Result<()> {
+pub(super) fn activate_broker(e: &Enrollment, host_identity_sha256: [u8; 32]) -> Result<()> {
     let owner = identity("asp-agent")?;
     let root = e.root();
     active(Path::new(POOL), AGENT, AGENT_BIN, owner)?;
@@ -222,24 +222,26 @@ pub(super) fn activate_broker(e: &Enrollment) -> Result<()> {
         checked(SYSTEMCTL, &["start", BROKER], &[])?;
         let socket = root.join("agent/control.sock");
         let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
+        let broker_pid = loop {
             use std::os::unix::fs::FileTypeExt;
-            active(&root, BROKER, "tools/launcher/actr", (0, 0))?;
+            let pid = active(&root, BROKER, "tools/launcher/actr", (0, 0))?;
             if let Ok(md) = socket.symlink_metadata()
                 && md.file_type().is_socket()
                 && md.uid() == 0
                 && md.gid() == owner.1
                 && md.mode() & 0o777 == 0o660
             {
-                break;
+                break pid;
             }
             ensure!(Instant::now() < deadline, "Broker not ready");
             thread::sleep(Duration::from_millis(100));
-        }
+        };
         active(Path::new(POOL), AGENT, AGENT_BIN, owner)?;
         std::os::unix::fs::symlink(&root, workload)?;
         let data = serde_json::to_vec(&serde_json::json!({
             "service":e.service,
+            "host_identity_sha256":host_identity_sha256,
+            "broker_pid":broker_pid,
             "device":fs::metadata(DATA)?.dev()
         }))?;
         exact(&marker, &data, 0o640, owner.1, true)?;
@@ -346,7 +348,7 @@ fn units(e: &Enrollment, agent: bool) -> Result<()> {
     Ok(())
 }
 
-fn active(root: &Path, name: &str, expected: &str, owner: (u32, u32)) -> Result<()> {
+fn active(root: &Path, name: &str, expected: &str, owner: (u32, u32)) -> Result<u32> {
     let pid = checked(
         SYSTEMCTL,
         &["show", "--value", "--property=MainPID", name],
@@ -364,7 +366,7 @@ fn active(root: &Path, name: &str, expected: &str, owner: (u32, u32)) -> Result<
             && fs::read_to_string(dir.join("cgroup"))? == format!("0::/system.slice/{name}\n"),
         "unexpected service identity"
     );
-    Ok(())
+    Ok(pid)
 }
 
 // The invitation must never reach the data volume, command line, environment
@@ -406,7 +408,7 @@ pub(super) fn start(e: &Enrollment) -> Result<()> {
         true,
     )?;
     units(e, true)?;
-    let verify = || active(root, AGENT, AGENT_BIN, owner);
+    let verify = || active(root, AGENT, AGENT_BIN, owner).map(drop);
     let running = |name| -> Result<bool> {
         let state = checked(
             SYSTEMCTL,

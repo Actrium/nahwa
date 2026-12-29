@@ -37,6 +37,8 @@ struct Control {
 #[serde(deny_unknown_fields)]
 struct Activation {
     service: Uuid,
+    host_identity_sha256: [u8; 32],
+    broker_pid: u32,
     device: u64,
 }
 
@@ -48,7 +50,9 @@ struct Workload<'a> {
 impl Activation {
     fn root(&self) -> Result<PathBuf> {
         ensure!(
-            !self.service.is_nil() && !self.service.is_max(),
+            !self.service.is_nil()
+                && !self.service.is_max()
+                && self.host_identity_sha256 != [0; 32],
             "invalid workload activation"
         );
         Ok(Path::new("/data").join(format!("nahwa-{}", self.service.simple())))
@@ -65,7 +69,10 @@ fn activation() -> Result<Activation> {
     let (device, _) = vm_capacity::mounted_data()?;
     let socket = root.join("agent/control.sock").symlink_metadata()?;
     ensure!(
-        device == current.device
+        current.broker_pid > 1
+            && std::fs::read_to_string(format!("/proc/{}/cgroup", current.broker_pid))?
+                == "0::/system.slice/actr-confidential-broker.service\n"
+            && device == current.device
             && std::fs::read_link(vm_capacity::WORKLOAD)? == root
             && root.canonicalize()? == root
             && socket.file_type().is_socket()
@@ -130,6 +137,14 @@ impl VmControl for Control {
 
     fn ready_for_tasks(&self) -> bool {
         activation().is_ok()
+    }
+
+    fn ready_boot(&self) -> Option<asp_protocol::ReadyBoot> {
+        let active = activation().ok()?;
+        Some(asp_protocol::ReadyBoot {
+            service_id: active.service,
+            host_identity_sha256: active.host_identity_sha256,
+        })
     }
 
     fn uses_live_storage(&self) -> bool {
@@ -267,6 +282,7 @@ mod tests {
         assert_eq!(control.storage_bytes(), Some(0));
         assert!(control.accepts_direct_deployments());
         assert!(!control.ready_for_tasks());
+        assert!(control.ready_boot().is_none());
         assert!(!control.accepts_authorizations());
         assert!(control.stage_authorizations(None).await.is_err());
         assert!(control.uses_live_storage());
@@ -288,12 +304,17 @@ mod tests {
     fn activation_only_selects_a_service_below_data() {
         let mut activation = Activation {
             service: Uuid::from_u128(8),
+            host_identity_sha256: [2; 32],
+            broker_pid: 42,
             device: 4,
         };
         assert_eq!(
             activation.root().unwrap(),
             Path::new("/data/nahwa-00000000000000000000000000000008")
         );
+        activation.host_identity_sha256 = [0; 32];
+        assert!(activation.root().is_err());
+        activation.host_identity_sha256 = [2; 32];
         activation.service = Uuid::nil();
         assert!(activation.root().is_err());
         activation.service = Uuid::max();
