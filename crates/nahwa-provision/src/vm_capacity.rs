@@ -1,4 +1,4 @@
-//! Shared by the measured provisioner and the unprivileged VM Agent.
+//! Shared by the measured provisioner, VM Agent and launcher.
 use anyhow::{Result, ensure};
 
 pub(crate) const BACKEND: &str = "vm";
@@ -6,6 +6,8 @@ pub(crate) const PROFILE: &str = "actr.container/1";
 pub(crate) const OCI_TEMPLATE: &str = "/run/actrium/agent/oci.toml";
 pub(crate) const WORKLOAD: &str = "/run/actrium/agent/workload";
 
+#[cfg(target_os = "linux")]
+pub(crate) const CACHE: &str = "/run/actrium/agent/cache.json";
 pub(crate) const CONFIG: &str = "/run/actrium/agent/config.toml";
 pub(crate) const DATA_DEVICE: &str = "/run/actrium/data-device";
 

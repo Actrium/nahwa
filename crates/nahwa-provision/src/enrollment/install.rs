@@ -72,7 +72,7 @@ fn prepare_dir(path: &Path, owner: Owner, mode: u32, create: bool, creator: Owne
     Ok(())
 }
 
-fn regular(path: &Path, max: u64) -> Result<File> {
+pub(super) fn regular(path: &Path, max: u64) -> Result<File> {
     let md = path.symlink_metadata()?;
     ensure!(
         md.is_file()

@@ -209,8 +209,18 @@ While waiting for the Broker, the Agent sends heartbeats without claiming
 tasks. The Agent reports the current boot digest and Service only when
 the local activation, data mount, Broker process and socket match. ASP
 checks that observation against the independently approved binding before
-accepting an existing Service start or restart. The guest enables the OCI workload path only after verifying the
-boot binding and starting the Broker.
+accepting an existing Service start or restart. The guest enables the OCI
+workload path only after verifying the boot binding and starting the Broker.
+
+ASP checks the current CPU, memory and storage budget again on approval,
+start, restart and task dispatch. A single read-only archive in the assigned
+Service's private spool can reduce the extra space required on that disk.
+ASP credits its bytes only when the Service, digest and signed size match.
+The instance storage limit still bounds the entire request. The Agent checks
+the budget before execution, and the launcher rechecks it after authenticating
+the package and before extraction and GPU acquisition. Missing or ambiguous
+cache metadata gives no credit. Stop and Delete remain available when a
+budget shrinks.
 
 ## Confirm a boot
 

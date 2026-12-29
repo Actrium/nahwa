@@ -552,6 +552,7 @@ impl Boot {
                     .is_some_and(|n| n <= r.resources.storage_bytes),
             "insufficient local disk budget"
         );
+        control::check_budget(&self.root, r)?;
         self.check()?;
         eprintln!("Archive metadata authenticated. Extracting the verified Guest code layer");
         package

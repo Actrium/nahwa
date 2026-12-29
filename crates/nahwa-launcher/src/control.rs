@@ -1,6 +1,7 @@
 //! Privileged VM control for one pre-approved Service. Peer credentials
 //! authenticate the Agent. Only the measured workload can publish readiness.
 mod files;
+pub(crate) use files::check_budget;
 mod unit;
 
 #[cfg(test)]

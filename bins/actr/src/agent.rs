@@ -147,6 +147,14 @@ impl VmControl for Control {
         })
     }
 
+    fn cached_archive(&self) -> Option<asp_protocol::CachedArchive> {
+        let data = packages::root_text(Path::new(vm_capacity::CACHE), 1024).ok()?;
+        let mut hint: asp_protocol::CachedArchive = serde_json::from_str(&data).ok()?;
+        // Always apply this boot's ceiling, including on a returning VM.
+        hint.storage_limit_bytes = self.budget.storage_limit_bytes;
+        Some(hint)
+    }
+
     fn uses_live_storage(&self) -> bool {
         true
     }

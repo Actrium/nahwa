@@ -23,7 +23,7 @@ nahwa-integrity = { path = "../nahwa-integrity" }
 nahwa-evidence = { path = "../nahwa-evidence" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 ring = "0.17"
-rustix = { workspace = true, features = ["net", "event", "mount"] }
+rustix = { workspace = true, features = ["net", "event", "mount", "system"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

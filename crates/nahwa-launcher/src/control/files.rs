@@ -17,6 +17,10 @@ use uuid::Uuid;
 #[path = "../../../nahwa-provision/src/asp_endpoint.rs"]
 mod asp_endpoint;
 
+#[allow(dead_code)]
+#[path = "../../../nahwa-provision/src/vm_capacity.rs"]
+mod vm_capacity;
+
 const MAX_DEPLOYMENT: u64 = 4 * 1024 * 1024;
 const MAX_CONTROL: u64 = 8192;
 const CREDENTIAL_NAME: &str = "realm-client.json";
@@ -240,10 +244,34 @@ pub(super) fn remove_credential(root: &Path, ticket: &Ticket) -> Result<()> {
     Ok(())
 }
 
+fn agent_config() -> Result<toml::Value> {
+    let config = read_root(Path::new(vm_capacity::CONFIG), false, 65536)?;
+    Ok(toml::from_str(std::str::from_utf8(&config)?)?)
+}
+
+// Called only after Package::open and manifest verification. The archive is
+// already on the selected filesystem, regardless of how it arrived.
+pub(crate) fn check_budget(root: &Path, release: &asp_protocol::local::Release) -> Result<()> {
+    let budget = vm_capacity::validate(&agent_config()?)?;
+    let (device, free) = vm_capacity::mounted_data()?;
+    ensure!(
+        root.metadata()?.dev() == device && free > 0,
+        "workload storage unavailable"
+    );
+    let needs = &release.resources;
+    ensure!(
+        (1..=budget.cpu_millis).contains(&needs.cpu_millis)
+            && (1..=budget.memory_bytes).contains(&needs.memory_bytes)
+            && (release.size..=budget.storage_bytes(free.saturating_add(release.size)))
+                .contains(&needs.storage_bytes),
+        "deployment exceeds current VM budget"
+    );
+    Ok(())
+}
+
 pub(super) fn asp_origin(root: &Path) -> Result<String> {
     let agent = root.join("agent");
-    let config = read_root(Path::new("/run/actrium/agent/config.toml"), false, 65536)?;
-    let config: toml::Value = toml::from_str(std::str::from_utf8(&config)?)?;
+    let config = agent_config()?;
     let url = config
         .get("asp_url")
         .and_then(|v| v.as_str())
