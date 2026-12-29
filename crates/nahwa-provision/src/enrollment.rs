@@ -3,7 +3,7 @@
 use crate::{fresh::Binding, state::POOL, vm_capacity};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -412,45 +412,87 @@ pub(super) fn read_fresh_endpoint(
     Ok((provider, port, ca_pem, budget))
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn assigned_service() -> Result<Option<Uuid>> {
-    let file = Path::new(POOL).join("control/assigned-service.id");
-    if !install::exists(&file)? {
-        return Ok(None);
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Assignment {
+    pub service_id: Uuid,
+    placement_sha256: [u8; 32],
+}
+
+impl Assignment {
+    fn load(pool: &Path, owner: (u32, u32)) -> Result<Option<Self>> {
+        let file = pool.join("assignment.json");
+        if !install::exists(&file)? {
+            return Ok(None);
+        }
+        let value: Self = serde_json::from_slice(&install::read(&file, owner, 0o600, 512)?)?;
+        ensure!(
+            !value.service_id.is_nil()
+                && !value.service_id.is_max()
+                && value.placement_sha256 != [0; 32],
+            "invalid local assignment"
+        );
+        Ok(Some(value))
     }
-    let id = Uuid::from_slice(&install::read(&file, (0, 0), 0o600, 16)?)?;
-    ensure!(!id.is_nil() && !id.is_max(), "invalid local Service");
-    Ok(Some(id))
+
+    fn pin(&self, pool: &Path, owner: (u32, u32)) -> Result<()> {
+        install::exact_owned(
+            &pool.join("assignment.json"),
+            &serde_json::to_vec(self)?,
+            0o600,
+            owner,
+            true,
+        )
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn release_service(service: Uuid) -> Result<()> {
+pub(super) fn assignment() -> Result<Option<Assignment>> {
+    Assignment::load(&Path::new(POOL).join("control"), (0, 0))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn release_service(expected: Assignment) -> Result<()> {
     let guard = File::open(POOL)?;
     guard.try_lock().context("pool enrollment busy")?;
-    ensure!(
-        assigned_service()? == Some(service),
-        "Service changed during release"
-    );
-    agent::remove_broker(service)?;
-    let root = Path::new(DATA).join(format!("nahwa-{}", service.simple()));
-    let pool_control = Path::new(POOL).join("control");
-    clear_placement(&pool_control, &root, service, (0, 0))?;
-    crate::boot::report("registered-awaiting-boot", "on")?;
-    // Remove the retry marker last, including after a partial cleanup.
-    fs::remove_file(pool_control.join("assigned-service.id"))?;
-    File::open(pool_control)?.sync_all()?;
-    Ok(())
+    let root = Path::new(DATA).join(format!("nahwa-{}", expected.service_id.simple()));
+    let pool = Path::new(POOL).join("control");
+    clear_placement(
+        &pool,
+        &root,
+        expected,
+        (0, 0),
+        || agent::remove_broker(expected.service_id),
+        || crate::boot::report("registered-awaiting-boot", "on"),
+    )
 }
 
-fn clear_placement(pool: &Path, root: &Path, service: Uuid, owner: (u32, u32)) -> Result<()> {
+fn clear_placement(
+    pool: &Path,
+    root: &Path,
+    expected: Assignment,
+    owner: (u32, u32),
+    stop: impl FnOnce() -> Result<()>,
+    report: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     ensure!(
-        install::read(&pool.join("assigned-service.id"), owner, 0o600, 16)? == service.as_bytes(),
+        Assignment::load(pool, owner)? == Some(expected),
         "Service changed during release"
     );
+    let service = expected.service_id;
     // Enrollment may have stopped before the workload directory was created.
     let control = root.join("control");
     if install::exists(root)? {
         install::directory(root, owner, 0o711, false)?;
+        if install::exists(&root.join(".enrollment"))? {
+            install::exact_owned(
+                &root.join(".enrollment"),
+                &expected.placement_sha256,
+                0o600,
+                owner,
+                false,
+            )?;
+        }
         if install::exists(&control)? {
             install::directory(&control, owner, 0o700, false)?;
             let id = control.join("service.id");
@@ -462,17 +504,16 @@ fn clear_placement(pool: &Path, root: &Path, service: Uuid, owner: (u32, u32)) -
             }
         }
     }
-    // Retain the pool identity, disk pin, archive, logs and device fences.
-    for (dir, name) in [
-        (control.as_path(), "boot-binding.json"),
-        (pool, "placement.sha256"),
-    ] {
-        let file = dir.join(name);
-        if install::exists(&file)? {
-            fs::remove_file(file)?;
-            File::open(dir)?.sync_all()?;
-        }
+    stop()?;
+    let boot = control.join("boot-binding.json");
+    if install::exists(&boot)? {
+        fs::remove_file(boot)?;
+        File::open(&control)?.sync_all()?;
     }
+    report()?;
+    // Retain the retry marker until all local cleanup is durable.
+    fs::remove_file(pool.join("assignment.json"))?;
+    File::open(pool)?.sync_all()?;
     Ok(())
 }
 
@@ -499,20 +540,13 @@ pub(super) fn prepare_service(e: &Enrollment, binding: &Binding) -> Result<()> {
         free > 0 && fs::metadata(DATA)?.dev() == device,
         "local storage unavailable"
     );
-    let placement = e.binding()?;
-    let pin = Path::new(POOL).join("control/placement.sha256");
-    let resume = install::exists(&pin)?;
-    if resume {
-        install::exact(&pin, &placement, 0o600, 0, false)?;
-    }
     let _volume = lock(e)?;
-    install::exact(
-        &Path::new(POOL).join("control/assigned-service.id"),
-        e.service.as_bytes(),
-        0o600,
-        0,
-        true,
-    )?;
+    let local = Assignment {
+        service_id: e.service,
+        placement_sha256: e.binding()?,
+    };
+    let resume = assignment()?.is_some();
+    local.pin(&Path::new(POOL).join("control"), (0, 0))?;
     install::prepare_workload(e, resume)?;
     let current = e.root().join("control/boot-binding.json");
     if resume {
@@ -529,7 +563,6 @@ pub(super) fn prepare_service(e: &Enrollment, binding: &Binding) -> Result<()> {
         )?;
     } else {
         install::exact(&current, &record, 0o600, 0, true)?;
-        install::exact(&pin, &placement, 0o600, 0, true)?;
     }
     ensure!(
         registered_pool()? == principal,

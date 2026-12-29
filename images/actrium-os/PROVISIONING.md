@@ -240,12 +240,18 @@ local hardware, prepares the Service directory and starts the Broker
 without restarting the Agent. There is no manual volume activation step.
 
 One Fresh VM can hold one Service at a time. Stop keeps its assignment.
-The provisioner checks ASP over mTLS every 15 seconds for release of the
-recorded Service. Only an explicit HTTP 204 for that Service after deletion
-and GPU cleanup permits removal of its Broker unit, boot record, workload
-link and placement pin. A timeout, missing approval or a failed Stop leaves
-the assignment intact. The pool identity, disk selection, logs, caches and
-device fences survive. A replacement Service requires its own approval.
+The provisioner polls the mTLS boot-binding endpoint every 15 seconds
+with a fresh nonce and the local Service ID from the root-only P5
+`control/assignment.json`. The response must echo the complete query.
+`waiting` preserves local state. `bound` must match this boot and any
+existing assignment. Only `released` for that exact Service after deletion
+and GPU cleanup permits local cleanup. A timeout, a missing approval or
+another Service's binding cannot clear the assignment.
+
+The provisioner confirms the workload is stopped, removes the Broker,
+workload link and boot record, then clears the assignment last. A returning
+VM clears a released Service before querying for its replacement. The pool
+identity, disk selection, logs, caches and device fences survive.
 
 ### Reboot with the same pool
 

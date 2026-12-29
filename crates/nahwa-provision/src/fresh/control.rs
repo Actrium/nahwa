@@ -1,5 +1,5 @@
 //! Privileged fresh-boot requests to the measured ASP mTLS authority.
-use super::{Binding, load};
+use super::{Binding, BootState, load};
 use crate::enrollment::{self, Enrollment};
 use anyhow::{Context, Result, ensure};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -186,58 +186,37 @@ fn request(
     request_with_options(ca_pem, provider, port, identity, path, query, true)
 }
 
-fn released(
-    provider: &str,
-    port: u16,
-    ca_pem: &str,
-    identity: &BootIdentity,
-    service: Uuid,
-) -> Result<bool> {
-    let url = format!(
-        "https://{provider}:{port}/v1/agent/{}/services/{service}/released",
-        identity.pool
-    );
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let response = client(ca_pem, &identity.tls)?.get(url).send().await?;
-            match response.status() {
-                reqwest::StatusCode::NO_CONTENT => Ok(true),
-                reqwest::StatusCode::NOT_FOUND => Ok(false),
-                _ => anyhow::bail!("ASP could not confirm Service release"),
-            }
-        })
-}
-
 pub(crate) fn sync_boot() -> Result<()> {
     let (_, free_bytes) = crate::vm_capacity::mounted_data()?;
     let profile = load()?.context("missing measured fresh ASP profile")?;
     let registration = Path::new(POOL);
     let (provider, port, ca_pem, mut budget) = enrollment::read_fresh_endpoint(registration)?;
     let identity = local_identity(registration)?;
-    // A missing approval or an unreachable server never releases local state.
-    if let Some(service) = enrollment::assigned_service()? {
-        if released(&provider, port, &ca_pem, &identity, service)? {
-            enrollment::release_service(service)?;
-            return Ok(());
+    let local = enrollment::assignment()?;
+    let service = local.map(|a| a.service_id);
+    let query = json!({
+        "pool_id":identity.pool, "agent_spki_sha256":identity.agent, "service_id":service,
+        "rootfs_sha256":identity.rootfs, "host_identity_sha256":identity.host, "nonce":nonce()?
+    });
+    let reply = request(&ca_pem, &provider, port, &identity, "boot-binding", &query)?;
+    let binding = match BootState::checked(
+        &reply,
+        service,
+        identity.pool,
+        identity.agent,
+        identity.rootfs,
+        identity.host,
+    )? {
+        BootState::Waiting => return Ok(()),
+        BootState::Released(_) => {
+            return enrollment::release_service(local.context("unassigned Service")?);
         }
-        if fs::read("/run/actrium/provision.state")? == b"registered\n" {
-            return Ok(());
-        }
+        BootState::Bound(binding) => binding,
+    };
+    if local.is_some() && fs::read("/run/actrium/provision.state")? == b"registered\n" {
+        return Ok(());
     }
     ensure!(free_bytes > 0, "no local storage capacity");
-    let query = json!({"rootfs_sha256":identity.rootfs,"host_identity_sha256":identity.host,"nonce":nonce()?});
-    let approval = request(&ca_pem, &provider, port, &identity, "boot-binding", &query)?;
-    let binding: Binding = serde_json::from_value(approval["binding"].clone())?;
-    ensure!(
-        binding.pool_id == identity.pool
-            && binding.agent_spki_sha256 == identity.agent
-            && binding.rootfs_sha256 == identity.rootfs
-            && binding.host_identity_sha256 == identity.host
-            && !binding.service_id.is_nil(),
-        "ASP confirmation does not match this boot"
-    );
     let (cpu_millis, memory_bytes) = profile.capacity()?;
     budget.cpu_millis = budget.cpu_millis.min(cpu_millis);
     budget.memory_bytes = budget.memory_bytes.min(memory_bytes);

@@ -141,6 +141,42 @@ impl Binding {
     }
 }
 
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum BootState {
+    Waiting,
+    Bound(Binding),
+    Released(Uuid),
+}
+
+// The mTLS request helper verifies the entire echoed query, including the
+// nonce, pool, Agent key and local Service. A different Service never releases it.
+impl BootState {
+    fn checked(
+        value: &serde_json::Value,
+        local: Option<Uuid>,
+        pool: Uuid,
+        agent: [u8; 32],
+        rootfs: [u8; 32],
+        host: [u8; 32],
+    ) -> Result<Self> {
+        let state: Self = serde_json::from_value(value["state"].clone())?;
+        match &state {
+            Self::Waiting => {}
+            Self::Released(id) => ensure!(Some(*id) == local, "unrelated release"),
+            Self::Bound(b) => ensure!(
+                b.pool_id == pool
+                    && b.agent_spki_sha256 == agent
+                    && b.rootfs_sha256 == rootfs
+                    && b.host_identity_sha256 == host
+                    && local.is_none_or(|id| id == b.service_id),
+                "ASP confirmation does not match this boot"
+            ),
+        }
+        Ok(state)
+    }
+}
+
 pub(super) struct Registration {
     pub enrollment: Enrollment,
     pub data_volume: Option<crate::volume::Volume>,
@@ -269,6 +305,62 @@ mod tests {
     use super::*;
     use crate::enrollment::TOOLS;
     use serde_json::{Value, json};
+
+    #[test]
+    fn only_an_explicit_matching_release_can_clear_a_local_assignment() -> Result<()> {
+        let old = Uuid::new_v4();
+        let b = Binding {
+            pool_id: Uuid::new_v4(),
+            service_id: Uuid::new_v4(),
+            agent_spki_sha256: [1; 32],
+            rootfs_sha256: [2; 32],
+            host_identity_sha256: [3; 32],
+        };
+        let check = |state, local| {
+            BootState::checked(
+                &json!({"state":state}),
+                local,
+                b.pool_id,
+                [1; 32],
+                [2; 32],
+                [3; 32],
+            )
+        };
+        assert_eq!(check(json!("waiting"), Some(old))?, BootState::Waiting);
+        assert!(check(json!({"bound":b}), Some(old)).is_err());
+        assert!(check(json!({"released":b.service_id}), Some(old)).is_err());
+        assert!(check(json!({"released":old}), None).is_err());
+        assert!(check(json!(null), Some(old)).is_err());
+        assert_eq!(
+            check(json!({"released":old}), Some(old))?,
+            BootState::Released(old)
+        );
+        assert_eq!(
+            check(json!({"bound":b}), None)?,
+            BootState::Bound(b.clone())
+        );
+        for invalid in [
+            Binding {
+                pool_id: old,
+                ..b.clone()
+            },
+            Binding {
+                host_identity_sha256: [9; 32],
+                ..b.clone()
+            },
+            Binding {
+                agent_spki_sha256: [9; 32],
+                ..b.clone()
+            },
+            Binding {
+                rootfs_sha256: [9; 32],
+                ..b.clone()
+            },
+        ] {
+            assert!(check(json!({"bound":invalid}), None).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn placement_keeps_the_authenticated_principal_across_boot_changes() -> Result<()> {
