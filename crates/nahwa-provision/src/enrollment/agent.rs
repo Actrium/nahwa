@@ -259,6 +259,57 @@ pub(super) fn activate_broker(e: &Enrollment, host_identity_sha256: [u8; 32]) ->
     result
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn remove_broker(service: Uuid) -> Result<()> {
+    let runtime = volatile_root()?.join("agent");
+    let root = Path::new(DATA).join(format!("nahwa-{}", service.simple()));
+    let workload = Path::new(vm_capacity::WORKLOAD);
+    if exists(workload)? {
+        ensure!(
+            fs::read_link(workload)? == root,
+            "workload link belongs to another Service"
+        );
+    }
+    let unit = format!("asp-workload@{service}.service");
+    let state = run(
+        SYSTEMCTL,
+        &["show", "--property=ActiveState,MainPID,LoadState", &unit],
+        &[],
+    )?;
+    let properties = std::str::from_utf8(&state.stdout)?;
+    let has = |value| properties.lines().any(|line| line == value);
+    ensure!(
+        has("MainPID=0")
+            && ((state.status.success()
+                && (has("ActiveState=inactive") || has("ActiveState=failed")))
+                || (state.status.code() == Some(4)
+                    && has("LoadState=not-found")
+                    && has("ActiveState=inactive"))),
+        "workload is still running or its state is unknown"
+    );
+    let marker = runtime.join("active.json");
+    if exists(&marker)? {
+        let owner = identity("asp-agent")?;
+        let current: serde_json::Value =
+            serde_json::from_slice(&read(&marker, (0, owner.1), 0o640, 1024)?)?;
+        ensure!(
+            current["service"] == service.to_string(),
+            "different active Service"
+        );
+        fs::remove_file(marker)?;
+    }
+    let unit = Path::new("/run/systemd/system").join(BROKER);
+    if exists(&unit)? {
+        checked(SYSTEMCTL, &["stop", BROKER], &[])?;
+        fs::remove_file(&unit)?;
+    }
+    checked(SYSTEMCTL, &["daemon-reload"], &[])?;
+    if exists(workload)? {
+        fs::remove_file(workload)?;
+    }
+    Ok(())
+}
+
 pub(super) fn render(template: &str, e: &Enrollment) -> Result<String> {
     let body = template
         .replace("@ROOT@", e.root().to_str().context("invalid root")?)

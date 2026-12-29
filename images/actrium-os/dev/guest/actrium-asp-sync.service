@@ -6,13 +6,11 @@ ConditionPathExists=/run/actrium/data-device
 ConditionPathExists=/dev/tdx_guest
 
 [Service]
-Type=oneshot
+Type=exec
 User=root
 Group=root
 UMask=0077
 LimitCORE=0
-TimeoutStartSec=3min
-ExecStart=/usr/local/libexec/nahwa-provision sync-boot
-RemainAfterExit=yes
+ExecStart=/usr/local/libexec/nahwa-provision watch-boot
 Restart=on-failure
 RestartSec=15s

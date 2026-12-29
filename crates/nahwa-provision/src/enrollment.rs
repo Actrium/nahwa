@@ -412,6 +412,70 @@ pub(super) fn read_fresh_endpoint(
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn assigned_service() -> Result<Option<Uuid>> {
+    let file = Path::new(POOL).join("control/assigned-service.id");
+    if !install::exists(&file)? {
+        return Ok(None);
+    }
+    let id = Uuid::from_slice(&install::read(&file, (0, 0), 0o600, 16)?)?;
+    ensure!(!id.is_nil() && !id.is_max(), "invalid local Service");
+    Ok(Some(id))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn release_service(service: Uuid) -> Result<()> {
+    let guard = File::open(POOL)?;
+    guard.try_lock().context("pool enrollment busy")?;
+    ensure!(
+        assigned_service()? == Some(service),
+        "Service changed during release"
+    );
+    agent::remove_broker(service)?;
+    let root = Path::new(DATA).join(format!("nahwa-{}", service.simple()));
+    let pool_control = Path::new(POOL).join("control");
+    clear_placement(&pool_control, &root, service, (0, 0))?;
+    crate::boot::report("registered-awaiting-boot", "on")?;
+    // Remove the retry marker last, including after a partial cleanup.
+    fs::remove_file(pool_control.join("assigned-service.id"))?;
+    File::open(pool_control)?.sync_all()?;
+    Ok(())
+}
+
+fn clear_placement(pool: &Path, root: &Path, service: Uuid, owner: (u32, u32)) -> Result<()> {
+    ensure!(
+        install::read(&pool.join("assigned-service.id"), owner, 0o600, 16)? == service.as_bytes(),
+        "Service changed during release"
+    );
+    // Enrollment may have stopped before the workload directory was created.
+    let control = root.join("control");
+    if install::exists(root)? {
+        install::directory(root, owner, 0o711, false)?;
+        if install::exists(&control)? {
+            install::directory(&control, owner, 0o700, false)?;
+            let id = control.join("service.id");
+            if install::exists(&id)? {
+                ensure!(
+                    install::read(&id, owner, 0o600, 36)? == service.to_string().as_bytes(),
+                    "different Service directory"
+                );
+            }
+        }
+    }
+    // Retain the pool identity, disk pin, archive, logs and device fences.
+    for (dir, name) in [
+        (control.as_path(), "boot-binding.json"),
+        (pool, "placement.sha256"),
+    ] {
+        let file = dir.join(name);
+        if install::exists(&file)? {
+            fs::remove_file(file)?;
+            File::open(dir)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn prepare_service(
     e: &Enrollment,
     pool: Uuid,
@@ -444,6 +508,13 @@ pub(super) fn prepare_service(
         install::exact(&pin, &placement, 0o600, 0, false)?;
     }
     let _volume = lock(e)?;
+    install::exact(
+        &Path::new(POOL).join("control/assigned-service.id"),
+        e.service.as_bytes(),
+        0o600,
+        0,
+        true,
+    )?;
     install::prepare_workload(e, resume)?;
     let current = e.root().join("control/boot-binding.json");
     if resume {

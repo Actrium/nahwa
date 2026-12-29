@@ -104,6 +104,17 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    if cmd == "watch-boot" && rustix::process::geteuid().is_root() {
+        let mut failed = false;
+        loop {
+            let unavailable = fresh::sync_boot().is_err();
+            if unavailable && !failed {
+                eprintln!("ACTRIUM_BOOT_BINDING_UNAVAILABLE");
+            }
+            failed = unavailable;
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        }
+    }
     if cmd == "sync-boot" && rustix::process::geteuid().is_root() {
         return match fresh::sync_boot() {
             Ok(()) => std::process::ExitCode::SUCCESS,

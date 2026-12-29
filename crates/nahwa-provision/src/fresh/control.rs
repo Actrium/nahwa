@@ -186,13 +186,47 @@ fn request(
     request_with_options(ca_pem, provider, port, identity, path, query, true)
 }
 
+fn released(
+    provider: &str,
+    port: u16,
+    ca_pem: &str,
+    identity: &BootIdentity,
+    service: Uuid,
+) -> Result<bool> {
+    let url = format!(
+        "https://{provider}:{port}/v1/agent/{}/services/{service}/released",
+        identity.pool
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let response = client(ca_pem, &identity.tls)?.get(url).send().await?;
+            match response.status() {
+                reqwest::StatusCode::NO_CONTENT => Ok(true),
+                reqwest::StatusCode::NOT_FOUND => Ok(false),
+                _ => anyhow::bail!("ASP could not confirm Service release"),
+            }
+        })
+}
+
 pub(crate) fn sync_boot() -> Result<()> {
     let (_, free_bytes) = crate::vm_capacity::mounted_data()?;
-    ensure!(free_bytes > 0, "no local storage capacity");
     let profile = load()?.context("missing measured fresh ASP profile")?;
     let registration = Path::new(POOL);
     let (provider, port, ca_pem, mut budget) = enrollment::read_fresh_endpoint(registration)?;
     let identity = local_identity(registration)?;
+    // A missing approval or an unreachable server never releases local state.
+    if let Some(service) = enrollment::assigned_service()? {
+        if released(&provider, port, &ca_pem, &identity, service)? {
+            enrollment::release_service(service)?;
+            return Ok(());
+        }
+        if fs::read("/run/actrium/provision.state")? == b"registered\n" {
+            return Ok(());
+        }
+    }
+    ensure!(free_bytes > 0, "no local storage capacity");
     let query = json!({"rootfs_sha256":identity.rootfs,"host_identity_sha256":identity.host,"nonce":nonce()?});
     let approval = request(&ca_pem, &provider, port, &identity, "boot-binding", &query)?;
     let binding: Binding = serde_json::from_value(approval["binding"].clone())?;

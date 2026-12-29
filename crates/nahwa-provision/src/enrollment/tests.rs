@@ -283,3 +283,46 @@ fn rejects_mismatched_vm_capacity_and_missing_oci_template() -> Result<()> {
     assert!(vm_capacity::validate(&changed).is_err());
     Ok(())
 }
+
+#[test]
+fn release_only_clears_matching_live_pins_and_can_retry() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let root = base.join("service");
+    let control = root.join("control");
+    let pool = base.join("pool");
+    for (dir, mode) in [(&pool, 0o700), (&root, 0o711), (&control, 0o700)] {
+        fs::create_dir(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
+    }
+    let md = root.metadata()?;
+    let owner = (md.uid(), md.gid());
+    let id = Uuid::new_v4();
+    let marker = pool.join("assigned-service.id");
+    let local = control.join("service.id");
+    fs::write(&marker, id.as_bytes())?;
+    fs::write(&local, id.to_string())?;
+    for file in [&marker, &local] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
+    }
+    let pin = pool.join("placement.sha256");
+    let boot = control.join("boot-binding.json");
+    let disk = pool.join("local-data.json");
+    for file in [&pin, &boot, &disk] {
+        fs::write(file, b"saved")?;
+    }
+    assert!(clear_placement(&pool, &root, Uuid::new_v4(), owner).is_err());
+    fs::write(&local, Uuid::new_v4().to_string())?;
+    assert!(clear_placement(&pool, &root, id, owner).is_err());
+    assert!(pin.exists() && boot.exists());
+    fs::write(&local, id.to_string())?;
+    for _ in 0..2 {
+        clear_placement(&pool, &root, id, owner)?;
+        assert!(!pin.exists() && !boot.exists());
+        assert_eq!(fs::read(&disk)?, b"saved");
+        assert_eq!(fs::read(&marker)?, id.as_bytes());
+        assert!(local.exists());
+    }
+    Ok(())
+}

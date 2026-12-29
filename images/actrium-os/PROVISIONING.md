@@ -227,6 +227,14 @@ response over mTLS and retries while waiting for approval. It then checks
 local hardware, prepares the Service directory and starts the Broker
 without restarting the Agent. There is no manual volume activation step.
 
+One Fresh VM can hold one Service at a time. Stop keeps its assignment.
+The provisioner checks ASP over mTLS every 15 seconds for release of the
+recorded Service. Only an explicit HTTP 204 for that Service after deletion
+and GPU cleanup permits removal of its Broker unit, boot record, workload
+link and placement pin. A timeout, missing approval or a failed Stop leaves
+the assignment intact. The pool identity, disk selection, logs, caches and
+device fences survive. A replacement Service requires its own approval.
+
 ### Reboot with the same pool
 
 1. Stop the Service, confirm GPU release and retain the original disks.

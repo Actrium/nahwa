@@ -301,7 +301,7 @@ class PrereleaseTests(unittest.TestCase):
         self.assertIn("After=actrium-provision.service", sync)
         self.assertIn("Requires=actrium-provision.service", sync)
         self.assertIn("ConditionPathExists=/run/actrium/data-device", sync)
-        self.assertIn("ExecStart=/usr/local/libexec/nahwa-provision sync-boot", sync)
+        self.assertIn("ExecStart=/usr/local/libexec/nahwa-provision watch-boot", sync)
         self.assertIn("Restart=on-failure", sync)
         self.assertTrue({"/usr/sbin/mke2fs", "/usr/sbin/sfdisk", "/usr/bin/partx"}
                         <= set(SPEC["base"]["mounts"]["commands"]))

@@ -336,7 +336,7 @@ fn check_pair(mut source: File, installed: &mut File, pin: &str) -> Result<()> {
 }
 
 // The volume has already been authenticated. An interrupted mkdir can
-// precede the atomic binding file, but no child or lease can precede it.
+// precede the atomic binding file, but no child can precede it.
 fn unbound(root: &Path, owner: Owner) -> Result<bool> {
     if !exists(root)? {
         return Ok(true);
@@ -388,9 +388,6 @@ pub(super) fn prepare_workload(e: &Enrollment, resume: bool) -> Result<()> {
     let leases = Path::new("/data/nahwa-device-leases");
     let fresh = unbound(&root, ROOT)?;
     ensure!(fresh != resume, "unexpected existing service state");
-    if fresh {
-        ensure!(!exists(leases)?, "unexpected existing lease directory");
-    }
     directory(&root, ROOT, 0o711, fresh)?;
     let identity = e.binding()?;
     exact(&root.join(".enrollment"), &identity, 0o600, 0, fresh)?;
@@ -399,7 +396,9 @@ pub(super) fn prepare_workload(e: &Enrollment, resume: bool) -> Result<()> {
         exact(&seal, &identity, 0o600, 0, false)?;
     }
     let create = !resume;
-    directory(leases, ROOT, 0o700, create)?;
+    // Device fences belong to the VM, not a single Service. Validate an
+    // existing directory without repairing or resetting its lease state.
+    directory(leases, ROOT, 0o700, create && !exists(leases)?)?;
     for d in [
         "control",
         "control/service-client",
